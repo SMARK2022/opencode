@@ -13,13 +13,10 @@ import path from "path"
 import { tmpdir } from "./fixture/tmpdir"
 
 test("compaction prompt preserves detailed work state and relevant files", () => {
-  const prompt = SessionCompaction.buildPrompt({ context: ["conversation history"] })
+  const prompt = SessionCompaction.buildPrompt({ context: [] })
 
-  expect(prompt).toStartWith(
-    "Here is the conversation so far:\n\n<conversation>\nconversation history\n</conversation>",
-  )
-  expect(prompt.indexOf("</conversation>")).toBeLessThan(prompt.indexOf("Create a new anchored summary"))
-  expect(prompt).toContain("conversation history in the <conversation> tags above")
+  expect(prompt).toContain("Create a new anchored summary")
+  expect(prompt).toContain("conversation messages above")
   expect(prompt).toContain("## Work State\n### Completed")
   expect(prompt).toContain("### Active")
   expect(prompt).toContain("### Blocked")
@@ -31,17 +28,21 @@ test("compaction prompt preserves detailed work state and relevant files", () =>
 
 test("compaction prompt gives update instructions for a prior summary", () => {
   const prompt = SessionCompaction.buildPrompt({
-    context: ["new conversation"],
+    context: ["retained prior context"],
     previousSummary: "existing summary",
   })
 
-  expect(prompt.indexOf("<conversation>")).toBeLessThan(prompt.indexOf("<prior-summary>"))
-  expect(prompt.indexOf("</prior-summary>")).toBeLessThan(prompt.indexOf("The <prior-summary> summarizes"))
+  expect(prompt.indexOf("retained prior context")).toBeLessThan(
+    prompt.indexOf("<prior-summary>"),
+  )
+  expect(prompt).toContain("<prior-summary>\nexisting summary\n</prior-summary>")
   expect(prompt).toContain(
     "Carry forward objectives, constraints, user directives, decisions, and parallel workstreams from the <prior-summary>",
   )
   expect(prompt).toContain('Move completed work from "Active" to "Completed".')
-  expect(prompt).toContain('Update "Objective" and "Next Move" to reflect the current work state.')
+  expect(prompt).toContain(
+    'Update "Objective" and "Next Move" to reflect the current work state.',
+  )
   expect(prompt).toContain("- Respond in the same language as the conversation.")
 })
 

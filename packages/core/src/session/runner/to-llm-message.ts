@@ -169,7 +169,9 @@ function toLLMMessage(message: SessionMessage.Message, model: Model): Message[] 
     case "synthetic":
       return [Message.make({ id: message.id, role: "user", content: message.text, metadata: message.metadata })]
     case "system":
-      return [Message.system(message.text)]
+      return [Message.make({
+        id: message.id, role: "system", content: message.text,
+      })]
     case "shell":
       return [
         Message.make({

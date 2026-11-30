@@ -144,7 +144,12 @@ const replacementModel = Model.make({ id: "replacement", provider: "fake", route
 const compactModel = Model.make({
   id: "compact",
   provider: "fake",
-  route: OpenAIChat.route.with({ limits: { context: 4_000, output: 50 } }),
+  route: OpenAIChat.route.with({
+    limits: {
+      context: 20_000,
+      output: 50,
+    },
+  }),
 })
 const recoveryModel = Model.make({
   id: "recovery",
@@ -273,7 +278,7 @@ const skillGuidance = Layer.mock(SkillGuidance.Service, {
     ),
 })
 const referenceGuidance = Layer.mock(ReferenceGuidance.Service, { load: () => Effect.succeed(SystemContext.empty) })
-const config = Layer.succeed(
+const makeConfig = (buffer: number) => Layer.succeed(
   Config.Service,
   Config.Service.of({
     entries: () =>
@@ -282,7 +287,7 @@ const config = Layer.succeed(
           type: "document",
           info: new Config.Info({
             compaction: new ConfigCompaction.Info({
-              buffer: 3_000,
+              buffer,
               keep: new ConfigCompaction.Keep({ tokens: 1_000 }),
             }),
           }),
@@ -290,6 +295,7 @@ const config = Layer.succeed(
       ]),
   }),
 )
+const config = makeConfig(3_000)
 // 内外两张runner图都替换MCP Service，纯用例不创建连接/OAuth清理链。
 const mcp = Layer.succeed(McpTools.Service, McpTools.Service.of({
   prepare: () => Effect.succeed(() => SystemContext.empty),
@@ -378,6 +384,7 @@ const testLayer = (configuration = config) =>
     ],
   ).pipe(Layer.provide(Layer.succeed(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown(environment))))
 const it = testEffect(testLayer())
+const compactionIt = testEffect(testLayer(makeConfig(19_000)))
 const sessionID = SessionV2.ID.make("ses_runner_test")
 const otherSessionID = SessionV2.ID.make("ses_runner_other")
 
@@ -2748,6 +2755,7 @@ describe("SessionRunnerLLM", () => {
       ]
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Keep recent tool turn" }), resume: false })
       yield* session.resume(sessionID)
+      const workingRequest = requests[requests.length - 1]
       requests.length = 0
       executions.length = 0
       const pending = yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Later queued request" }), delivery: "queue", resume: false })
@@ -2762,7 +2770,11 @@ describe("SessionRunnerLLM", () => {
       ]).run().pipe(Effect.orDie))
       yield* session.compact({ sessionID })
       expect(requests).toHaveLength(1)
-      expect(requests[0].tools).toEqual([])
+      expect(requests[0].tools).toEqual(workingRequest.tools)
+      expect(requests[0].system).toEqual(workingRequest.system)
+      expect(requests[0].messages.slice(0, -1))
+        .toEqual(workingRequest.messages.slice(0, 1))
+      expect(userTexts(requests[0]).at(-1)).toContain("## Work State")
       expect(requests[0].http?.headers?.["session-id"]).toBe(sessionID)
       expect(requests[0].http?.headers?.session_id).toBeUndefined()
       const context = yield* session.context(sessionID)
@@ -2815,7 +2827,7 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.live("automatically compacts into a completed summary and retained recent turn", () =>
+  compactionIt.live("automatically compacts into a completed summary and retained recent turn", () =>
     Effect.gen(function* () {
       yield* setup
       const session = yield* SessionV2.Service
@@ -2865,7 +2877,9 @@ describe("SessionRunnerLLM", () => {
           "X-Session-Id": sessionID,
         },
       ])
-      expect(userTexts(requests[0])[0]).toContain("## Objective")
+      expect(requests[0].system).toEqual(requests[1].system)
+      expect(requests[0].tools).toEqual(requests[1].tools)
+      expect(userTexts(requests[0]).at(-1)).toContain("## Objective")
       expect(userTexts(requests[1])).toHaveLength(1)
       expect(userTexts(requests[1])[0]).toContain("<summary>\n## Objective\n- Preserve the task\n</summary>")
       expect(userTexts(requests[1])[0]).toContain(`[User]: ${"Recent exact request ".repeat(180)}`)
@@ -2900,10 +2914,10 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
 
       expect(requests).toHaveLength(2)
-      expect(userTexts(requests[0])[0]).toContain(
+      expect(userTexts(requests[0]).at(-1)).toContain(
         "<prior-summary>\n## Objective\n- Preserve the task\n</prior-summary>",
       )
-      expect(userTexts(requests[0])[0]).toContain("Recent exact request")
+      expect(userTexts(requests[0]).at(-1)).toContain("Recent exact request")
       expect((yield* (yield* SessionStore.Service).context(sessionID))[0]).toMatchObject({
         type: "compaction",
         summary: "## Objective\n- Preserve the updated task",
@@ -2993,7 +3007,7 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("retains only complete serialized messages during compaction", () =>
+  compactionIt.effect("retains only complete serialized messages during compaction", () =>
     Effect.gen(function* () {
       yield* setup
       const session = yield* SessionV2.Service
@@ -3013,8 +3027,8 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
 
       expect(requests).toHaveLength(2)
-      const summary = userTexts(requests[0])[0]
-      const continuation = userTexts(requests[1])[0]
+      const summary = userTexts(requests[0]).join("\n")
+      const continuation = userTexts(requests[1])[0].split("<conversation-checkpoint>")[1]
       expect(summary.match(/EARLIER_BOUNDARY/g)).toHaveLength(1)
       expect(summary).toContain(`EARLIER_BOUNDARY ${"a".repeat(3_000)} EARLIER_END`)
       expect(summary).not.toContain("RECENT_BOUNDARY")
@@ -3106,7 +3120,11 @@ describe("SessionRunnerLLM", () => {
             compaction: new ConfigCompaction.Info({ buffer, keep: new ConfigCompaction.Keep({ tokens: 0 }) }),
           }) })],
         })
-        const request = LLM.request({ model: resolved, messages: [Message.user("x".repeat(size * 4))], generation: { maxTokens: output } })
+        const request = LLM.request({
+          model: resolved,
+          messages: [Message.user(preview.padEnd(size * 4, "x"))],
+          generation: { maxTokens: output },
+        })
         expect(yield* compaction.compactIfNeeded({ sessionID, entries: [recoveryEntry, ...entries], model: resolved, pricing: selected.cost, request })).toBe(expected)
         // 阈值触发只产生现有一次 summary turn；未触发和摘要预算拒绝都保持零 provider 调用。
         expect(streams).toBe(expected ? 1 : 0)
@@ -3121,7 +3139,10 @@ describe("SessionRunnerLLM", () => {
             inputEstimate: { bodyChars: 827_111, input: 128_159, confirmed: true },
             tokens: { input: 128_159, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
           } })
-          const learnedRequest = LLM.request({ model: resolved, messages: [Message.user("x".repeat(400_000))] })
+          const learnedRequest = LLM.request({
+            model: resolved,
+            messages: [Message.user(preview.padEnd(280_000, "x"))],
+          })
           // 实际压缩owner应在读取provider前使用确认密度；缺样本对照则触发一次摘要。
           expect(yield* compaction.compactIfNeeded({ sessionID, entries: learnedEntries, model: resolved, pricing: selected.cost, request: learnedRequest })).toBe(false)
           expect(streams).toBe(0)
@@ -3143,11 +3164,17 @@ describe("SessionRunnerLLM", () => {
         const compaction = SessionCompaction.make({ db: database.db, events, fs: fileSystem, worktree: "/project", todos: () => Effect.succeed([]),
           config: keep === undefined ? [] : [new Config.Document({ type: "document", info: new Config.Info({ compaction: new ConfigCompaction.Info({ keep: new ConfigCompaction.Keep({ tokens: keep }) }) }) })],
           llm: { stream: request => {
-            upload = userTexts(request)[0] ?? ""
+            upload = userTexts(request).join("\n")
             return Stream.fromIterable(fragmentFixture("text", "tail-budget", ["Budget summary"]).completeEvents)
           } },
         })
-        expect(yield* compaction.compact({ sessionID, entries: history, model: expanded, pricing: [], request: LLM.request({ model: expanded, prompt: "Summarize" }) })).toBe(true)
+        expect(yield* compaction.compact({
+          sessionID, entries: history, model: expanded, pricing: [],
+          request: LLM.request({
+            model: expanded,
+            messages: toLLMMessages(history.map(entry => entry.message), expanded),
+          }),
+        })).toBe(true)
         const latest = (yield* store.context(sessionID)).find(message => message.type === "compaction")
         if (!latest || latest.type !== "compaction") return yield* Effect.die("Missing real compaction projection")
         expect(upload).toContain("OLD_HEAD")
@@ -3159,7 +3186,7 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("summarizes an oversized newest message without retaining a fragment", () =>
+  compactionIt.effect("summarizes an oversized newest message without retaining a fragment", () =>
     Effect.gen(function* () {
       yield* setup
       const session = yield* SessionV2.Service
@@ -3167,7 +3194,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Earlier question" }), resume: false })
       yield* session.resume(sessionID)
 
-      const oversized = `OVERSIZED_BOUNDARY ${"x".repeat(4_500)} OVERSIZED_END`
+      const oversized = `OVERSIZED_BOUNDARY ${"x".repeat(18_000)} OVERSIZED_END`
       currentModel = compactModel
       requests.length = 0
       responses = [
@@ -3178,7 +3205,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
 
       expect(requests).toHaveLength(2)
-      const summary = userTexts(requests[0])[0]
+      const summary = userTexts(requests[0]).join("\n")
       const continuation = userTexts(requests[1])[0]
       expect(summary.match(/OVERSIZED_BOUNDARY/g)).toHaveLength(1)
       expect(summary).toContain(oversized)
@@ -3213,7 +3240,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
 
       expect(requests).toHaveLength(3)
-      expect(userTexts(requests[1])[0]).toContain("## Objective")
+      expect(userTexts(requests[1]).at(-1)).toContain("## Objective")
       expect(userTexts(requests[2])[0]).toContain("<summary>\n## Objective\n- Recover overflow\n</summary>")
       expect(yield* session.context(sessionID)).toMatchObject([
         { type: "compaction", summary: "## Objective\n- Recover overflow" },

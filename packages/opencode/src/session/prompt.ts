@@ -1612,6 +1612,65 @@ const layer = Layer.effect(
             model: input.model,
             auto: input.auto ?? false,
             overflow: input.overflow,
+            prepare: (request) => Effect.gen(function* () {
+              const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+              const agent = yield* agents.get(input.agent)
+              const proof = yield* MessageV2.promptWindowProof(input.sessionID).pipe(
+                Effect.provideService(Database.Service, database),
+              )
+              const user = MessageV2.latest(request.messages).user
+              const resolved = isDecideAgent(agent) ? { tools: {}, instructions: [] }
+                : yield* SessionTools.resolve({
+                agent, session, model: request.model,
+                processor: request.processor,
+                userTools: user?.tools,
+                bypassAgentCheck: false,
+                messages: request.messages,
+                promptOps: yield* ops(),
+                goalSvc,
+              }).pipe(
+                Effect.provideService(Plugin.Service, plugin),
+                Effect.provideService(Permission.Service, permission),
+                Effect.provideService(ToolRegistry.Service, registry),
+                Effect.provideService(MCP.Service, mcp),
+                Effect.provideService(Truncate.Service, truncate),
+                Effect.provideService(Session.Service, sessions),
+                Effect.provideService(RuntimeFlags.Service, flags),
+              )
+              const tools: Record<string, AITool> = resolved.tools
+              const [skills, env, instructions, mcpInstructions] = yield* Effect.all([
+                isDecideAgent(agent) ? Effect.succeed(undefined) : sys.skills(agent),
+                sys.environment({
+                  sessionID: input.sessionID, model: request.model,
+                  history: { boundary: proof.boundary, messageIDs: request.messages.map(message => message.info.id) },
+                }).pipe(Effect.orDie),
+                instruction.system().pipe(Effect.orDie),
+                isDecideAgent(agent) ? Effect.succeed(undefined) : sys.mcp(agent, session.permission),
+              ])
+              const system = [
+                ...env.system, ...instructions, ...resolved.instructions,
+                ...(mcpInstructions ? [mcpInstructions] : []),
+                ...(skills ? [skills] : []),
+              ]
+              if (user?.format?.type === "json_schema") {
+                system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
+                if (!isDecideAgent(agent)) tools.StructuredOutput = createStructuredOutputTool({
+                  schema: user.format.schema, onSuccess() {},
+                })
+              }
+              return {
+                user: {
+                  ...request.user,
+                  system: user?.system,
+                },
+                agent,
+                permission: session.permission,
+                tools,
+                system,
+                messages: yield* compactionMessages(request.messages, request.model,
+                  agent, session, system, env.updates, request.tail),
+              }
+            }),
           })
           return yield* lastAssistant(input.sessionID)
         }),
@@ -1663,6 +1722,64 @@ const layer = Layer.effect(
 
       // 历史全扫后仍无命中阈值：用最大可容纳或全量消毒
       return fallback ?? sanitized
+    })
+
+    const reminderMessage = (text: string) =>
+      ({ role: "user", content: `<system-reminder>\n${text}\n</system-reminder>` } satisfies ModelMessage)
+
+    const projectMessages = (
+      messages: SessionV1.WithParts[], blocks: ModelMessage[][],
+      updates: SessionContextEpoch.UpdatePlacement[], limit = messages.length,
+      extra: readonly ModelMessage[] = [],
+    ) => {
+      const at = (type: "before" | "after" | "end", id?: MessageID) => updates
+        .filter(update => update.placement.type === type &&
+          (update.placement.type === "end" || update.placement.id === id))
+        .map(update => reminderMessage(update.text))
+      return [...messages.slice(0, limit).flatMap((message, index) => [
+        ...at("before", message.info.id), ...blocks[index], ...at("after", message.info.id),
+      ]), ...(limit < messages.length
+        ? at("before", messages[limit].info.id) : [...at("end"), ...extra])]
+    }
+
+    const compactionMessages = Effect.fnUntraced(function* (
+      messages: SessionV1.WithParts[], model: Provider.Model,
+      agent: Agent.Info, session: Session.Info, system: string[],
+      updates: readonly SessionContextEpoch.Update[], tail: MessageID[],
+      extra: readonly ModelMessage[] = [],
+    ) {
+      const msgs = yield* SessionReminders.apply({ messages: structuredClone(messages), agent, session }).pipe(
+        Effect.provideService(RuntimeFlags.Service, flags),
+        Effect.provideService(FSUtil.Service, fsys),
+        Effect.provideService(Session.Service, sessions),
+      )
+      const user = msgs.findLast(message => message.info.role === "user")
+      const notice = disabledToolNotice(msgs, agent.permission, session.permission ?? [])
+      if (notice && user) user.parts.push({
+        id: PartID.ascending(),
+        messageID: user.info.id,
+        sessionID: user.info.sessionID,
+        type: "text",
+        text: notice,
+        synthetic: true,
+      })
+      if (!isDecideAgent(agent)) {
+        yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
+      }
+      const visible = MessageV2.visible(msgs)
+      const requestMsgs = isDecideAgent(agent) ? yield* selectDecideMessages({
+        messages: visible, model,
+        systemText: [(agent.prompt ? [agent.prompt] : SystemPrompt.provider(model)).join("\n"),
+          ...system, MessageV2.latest(messages).user?.system ?? ""].join("\n"),
+        contextReminders: updates.map(update => reminderMessage(update.message.text).content).join("\n"),
+      }) : visible
+      const boundary = requestMsgs.findIndex(message => tail.includes(message.info.id))
+      return projectMessages(requestMsgs,
+        yield* MessageV2.toModelMessageChunksEffect(requestMsgs, model),
+        SessionContextEpoch.projectUpdates({ updates,
+          canonicalIDs: messages.map(message => message.info.id),
+          retainedIDs: new Set(requestMsgs.map(message => message.info.id)),
+        }), boundary < 0 ? requestMsgs.length : boundary, extra)
     })
 
     const runLoop: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.run")(
@@ -2201,28 +2318,10 @@ const layer = Layer.effect(
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
             // 只选择发送窗口，原始历史和 prepared 统计仍由各自 owner 管理。
             const systemText = [(agent.prompt ? [agent.prompt] : SystemPrompt.provider(model)).join("\n"), ...system, lastUser.system ?? ""].join("\n")
-            // Anthropic不接纳历史中部system消息；只在wire投影为user reminder，不修改真实用户身份。
-            const reminderMessage = (text: string) => ({ role: "user", content: `<system-reminder>\n${text}\n</system-reminder>` } satisfies ModelMessage)
             const contextReminders = env.updates.map(update => reminderMessage(update.message.text).content)
             const requestMsgs = decide
               ? yield* selectDecideMessages({ messages: msgs, model, systemText, contextReminders: contextReminders.join("\n") })
               : msgs
-            const before = new Map<MessageID, ModelMessage[]>()
-            const after = new Map<MessageID, ModelMessage[]>()
-            const end: ModelMessage[] = []
-            for (const projected of SessionContextEpoch.projectUpdates({ updates: env.updates,
-              canonicalIDs: epochHistory.messageIDs, retainedIDs: new Set(requestMsgs.map(message => message.info.id)) })) {
-              const message = reminderMessage(projected.text)
-              if (projected.placement.type === "before") {
-                before.set(projected.placement.id, [...(before.get(projected.placement.id) ?? []), message])
-                continue
-              }
-              if (projected.placement.type === "after") {
-                after.set(projected.placement.id, [...(after.get(projected.placement.id) ?? []), message])
-                continue
-              }
-              end.push(message)
-            }
             const blocks = decide
               ? yield* MessageV2.toModelMessageChunksEffect(requestMsgs, model)
               : yield* Effect.gen(function* () {
@@ -2244,10 +2343,11 @@ const layer = Layer.effect(
                   ]
                 })
             // 按完整转换块插入，不能拆开tool-call/result；稳定块继续复用原缓存。
-            const modelMsgs = requestMsgs.flatMap((message, index) => [
-              ...(before.get(message.info.id) ?? []), ...(blocks[index] ?? []), ...(after.get(message.info.id) ?? []),
-            ])
-            modelMsgs.push(...end)
+            const modelMsgs = projectMessages(requestMsgs, blocks,
+              SessionContextEpoch.projectUpdates({ updates: env.updates,
+                canonicalIDs: epochHistory.messageIDs,
+                retainedIDs: new Set(requestMsgs.map(message => message.info.id)),
+              }))
             // 复用上一轮真实 prepared 快照作轻量预警；本轮硬溢出仍由 processor 的唯一准备入口判断。
             if (!isLastStep) {
               const prior = msgs.findLast(message => message.info.role === "assistant" && message.info.inputEstimate)?.info
@@ -2270,6 +2370,7 @@ const layer = Layer.effect(
               preDispatchGoal._tag === "Some" && preDispatchGoal.value.status === "active"
                 ? { goalID: preDispatchGoal.value.id, generation: preDispatchGoal.value.generation }
                 : undefined
+            if (isLastStep) modelMsgs.push({ role: "assistant", content: MAX_STEPS_PROMPT })
             const result = yield* handle.process({
               history: canonical,
               user: lastUser,
@@ -2286,10 +2387,7 @@ const layer = Layer.effect(
                 ...(skills ? [{ kind: "skills" as const, text: skills }] : []),
               ],
               system,
-              messages: [
-                ...modelMsgs,
-                ...(isLastStep ? [{ role: "assistant" as const, content: MAX_STEPS_PROMPT }] : []),
-              ],
+              messages: modelMsgs,
               tools,
               model,
               toolChoice: !decide && format.type === "json_schema" ? "required" : undefined,
@@ -2366,6 +2464,14 @@ const layer = Layer.effect(
                 model: lastUser.model,
                 auto: true,
                 overflow: !handle.message.finish,
+                prepare: (request) => Effect.gen(function* () {
+                  return {
+                    user: lastUser, agent, system, tools, permission: session.permission,
+                    messages: yield* compactionMessages(request.messages, request.model,
+                      agent, session, system, env.updates, request.tail,
+                      modelMsgs.slice(blocks.reduce((sum, block) => sum + block.length, 0) + env.updates.length)),
+                  }
+                }),
               })
               if (compacted === "stop") return "break" as const
             }

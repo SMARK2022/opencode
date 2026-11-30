@@ -1,7 +1,7 @@
 export * as SessionCompaction from "./compaction"
 
 import { InvalidProviderOutputReason, LLM, LLMError, LLMEvent, Message, type LLMRequest, type Model } from "@opencode-ai/llm"
-import { Cause, DateTime, Effect, Exit, Stream } from "effect"
+import { Array, Cause, DateTime, Effect, Exit, Stream } from "effect"
 import { and, eq, inArray } from "drizzle-orm"
 import type { Config } from "../config"
 import { EventV2 } from "../event"
@@ -180,16 +180,16 @@ const select = (
   entries: readonly Entry[],
   tokens: number,
   manual = false,
-): { readonly head: string; readonly recent: string } | undefined => {
+) => {
   const conversation = entries
     .filter((entry) => entry.message.type !== "compaction")
-    .map((entry) => serialize(entry.message))
-    .filter(Boolean)
+    .map((entry) => ({ id: entry.message.id, text: serialize(entry.message) }))
+    .filter((entry) => entry.text)
   if (conversation.length === 0) return
   let total = 0
   let split = conversation.length
   for (let index = conversation.length - 1; index >= 0; index--) {
-    const next = total + Token.estimate(conversation[index])
+    const next = total + Token.estimate(conversation[index].text)
     // 短会话也能手动摘要，但仍保留其余完整近期消息，而不是丢掉工具 tail。
     if (manual && index === 0) break
     if (next > tokens) break
@@ -197,14 +197,15 @@ const select = (
     split = index
   }
   return {
-    head: conversation.slice(0, split).join("\n\n"),
-    recent: conversation.slice(split).join("\n\n"),
+    head: conversation.slice(0, split).map((entry) => entry.text).join("\n\n"),
+    recent: conversation.slice(split).map((entry) => entry.text).join("\n\n"),
+    tail: conversation.slice(split).map((entry) => entry.id),
   }
 }
 
 // V1 与 V2 共用此入口，首次快照和前次摘要合并都使用同一模板，避免维护第二套 builder。
 export const buildPrompt = (input: { readonly previousSummary?: string; readonly context: readonly string[] }) => {
-  const conversation = `Here is the conversation so far:\n\n<conversation>\n${input.context.join("\n\n")}\n</conversation>`
+  const conversation = `Use the conversation messages above and the retained context below as <conversation>.\n\n${input.context.join("\n\n")}`
   if (!input.previousSummary)
     return [
       conversation,
@@ -254,12 +255,24 @@ export const make = (dependencies: Dependencies) => {
       rawUsers, Math.min(20_000, Math.max(0, Math.floor(usable * 0.2))))
     const summaryPrompt = buildPrompt({
       previousSummary: previousSummary?.type === "compaction" ? previousSummary.summary : undefined,
-      context: [previousSummary?.type === "compaction" ? previousSummary.recent : "", selected.head].filter(Boolean),
+      context: [previousSummary?.type === "compaction" ? previousSummary.recent : ""].filter(Boolean),
     })
     const summaryOutput = Math.min(output || SUMMARY_OUTPUT_TOKENS, SUMMARY_OUTPUT_TOKENS)
+    const request = LLM.updateRequest(input.request, {
+      messages: [
+        ...Array.takeWhile(input.request.messages, message =>
+          selected.tail.every(id => id !== message.id)),
+        Message.user(summaryPrompt),
+      ],
+      generation: { maxTokens: summaryOutput },
+    })
     const samples = Token.inputHistory(input.entries.map((entry) => entry.message), input.model)
     // 摘要上传也用同模型确认密度；tail选择仍保留原来的粗略大小启发式。
-    if (context !== undefined && context > 0 && Token.estimateRequest({ messages: [Message.user(summaryPrompt)] }, samples).input >
+    if (context !== undefined && context > 0 && Token.estimateRequest({
+      system: request.system,
+      messages: request.messages,
+      tools: request.tools,
+    }, samples).input >
       Math.min(input.model.route.defaults.limits?.input || context, context - summaryOutput)) return false
     const messageID = SessionMessage.ID.create()
     const startedEventID = EventV2.ID.create()
@@ -300,15 +313,7 @@ export const make = (dependencies: Dependencies) => {
       const chunks: string[] = []
       return dependencies.llm
         .stream(
-          LLM.request({
-            model: input.model,
-            http: input.request.http,
-            // 摘要继承本次真实请求的可信指令；conversation仍留在user正文。
-            providerOptions: input.request.providerOptions,
-            messages: [Message.user(summaryPrompt)],
-            tools: [],
-            generation: { maxTokens: summaryOutput },
-          }),
+          request,
           // 与普通上传复用真实compile回调，估算归压缩独立身份而不是当前用户输入。
           (body) => Effect.gen(function* () {
             yield* dependencies.events.publish(SessionEvent.RequestEstimated, {

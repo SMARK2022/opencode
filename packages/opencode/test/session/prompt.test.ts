@@ -1,5 +1,6 @@
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { Token } from "@opencode-ai/core/util/token"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionRequestUsage } from "@opencode-ai/core/session/request-usage"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -103,6 +104,15 @@ const ref = {
   providerID: ProviderV2.ID.make("test"),
   modelID: ModelV2.ID.make("test-model"),
 }
+
+const wireMessages = Schema.decodeUnknownSync(
+  Schema.Array(
+    Schema.Struct({
+      role: Schema.String,
+      content: Schema.Unknown,
+    }),
+  ),
+)
 
 function withSh<A, E, R>(fx: () => Effect.Effect<A, E, R>) {
   return Effect.acquireUseRelease(
@@ -1889,16 +1899,43 @@ it.instance("manual compaction stops after summarizing retained tool tail", () =
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
     // #137：显式 auto:false 走手动压缩终态分支
-    const compact = yield* SessionCompaction.Service
     const chat = yield* sessions.create({
       title: "Manual compact",
       permission: [{ permission: "*", pattern: "*", action: "allow" }],
     })
 
-    yield* seed(chat.id, { finish: "stop" })
+    const plugin = yield* Plugin.Service
+    const hooks = yield* plugin.list()
+    const hook: (typeof hooks)[number] = {
+      "experimental.chat.messages.transform": async (_input, output) => {
+        const id = MessageID.make("msg_plugin_prefix")
+        const info = { ...output.messages[0].info, id }
+        output.messages.unshift({ info, parts: [{
+          id: PartID.make("prt_plugin_prefix"), sessionID: info.sessionID,
+          messageID: id, type: "text", text: "Plugin prefix before the selected boundary",
+        }] })
+      },
+    }
+    hooks.push(hook)
+    yield* Effect.addFinalizer(() => Effect.sync(() => void hooks.splice(hooks.indexOf(hook), 1)))
+    const system = "Keep the working request system when compacting."
+    const format = new SessionV1.OutputFormatJsonSchema({
+      type: "json_schema", retryCount: 0,
+      schema: {
+        type: "object", properties: { answer: { type: "string" } }, required: ["answer"],
+      },
+    })
+    yield* llm.tool("StructuredOutput", { answer: "Earlier answer" })
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: ref,
+      system, format,
+      parts: [{ type: "text", text: "Earlier question" }],
+    })
     const keep = yield* seed(chat.id, { finish: "stop" })
+    yield* sessions.updateMessage({ ...keep.user, system, format })
     yield* addCompletedTool(chat.id, keep.assistant.id)
-    // #137：仅排队一次摘要响应，用于断言 hits===1
     yield* llm.text("summary")
 
     // #242：loop 的 compaction task 分支已移除——手动压缩经 compact 直调生产者，
@@ -1911,8 +1948,14 @@ it.instance("manual compaction stops after summarizing retained tool tail", () =
     })
     const filtered = yield* MessageV2.filterCompactedEffect(chat.id)
 
-    // #137：核心断言——手动压缩后 provider 只调用一次
-    expect(yield* llm.hits).toHaveLength(1)
+    const hits = yield* llm.hits
+    expect(hits).toHaveLength(2)
+    expect(hits[1].body.tools).toEqual(hits[0].body.tools)
+    const working = wireMessages(hits[0].body.messages)
+    const summarized = wireMessages(hits[1].body.messages)
+    expect(summarized.slice(0, working.length)).toEqual([...working])
+    expect(JSON.stringify(summarized.at(-1)?.content)).toContain("## Objective")
+    expect(JSON.stringify(summarized.at(-1)?.content)).toContain("CRITICAL: Respond with TEXT ONLY.")
     expect(result.info.role).toBe("assistant")
     // #137：返回摘要 assistant，而非新 build 回合
     if (result.info.role === "assistant") expect(result.info.summary).toBe(true)
@@ -1975,57 +2018,96 @@ noLLMServer.instance.skip(
 // #140：auto compact 后不得因 retained 旧 tail 用量再次压缩
 it.instance("auto compaction resumes without compacting retained old tail usage again", () =>
   Effect.gen(function* () {
+    const target = process.env.CI ? 600_000 : 60_000
+    const payload = "context ".repeat(6_000)
     const { llm } = yield* useServerConfig((url) => ({
       ...providerCfg(url),
-      compaction: { tail_turns: 1 },
+      provider: {
+        test: {
+          ...providerCfg(url).provider.test,
+          models: {
+            "test-model": {
+              ...providerCfg(url).provider.test.models["test-model"],
+              limit: { context: target + 40_000, input: target + 40_000, output: 16_000 },
+            },
+          },
+        },
+      },
+      compaction: { reserved: 40_000, tail_turns: 1 },
     }))
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
-    const compact = yield* SessionCompaction.Service
     const chat = yield* sessions.create({
       title: "Auto compact",
       permission: [{ permission: "*", pattern: "*", action: "allow" }],
     })
 
-    yield* seed(chat.id, { finish: "stop" })
-    const old = yield* seed(chat.id, { finish: "tool-calls" })
-    // #140：旧 assistant 巨量 tokens 模拟 retained tail
-    old.assistant.tokens = { input: 300_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
-    yield* sessions.updateMessage(old.assistant)
-    yield* addCompletedTool(chat.id, old.assistant.id)
-    yield* addStepFinish(chat.id, old.assistant.id, 12_000, 3_000)
-    // #242: run consumes the summary immediately; markers are not replayable work.
-    yield* llm.text("summary")
-    yield* llm.text("resumed")
-    const compacted = yield* compact.run({
-      sessionID: chat.id,
-      agent: "build",
-      model: ref,
-      auto: true,
+    const isSummary = (hit: { body: Record<string, unknown> }) =>
+      Array.isArray(hit.body.messages) && JSON.stringify(hit.body.messages.at(-1))
+        .includes("## Objective")
+    yield* llm.textMatch(isSummary, "compact snapshot sentinel")
+    yield* llm.textMatch(hit => JSON.stringify(hit.body.messages)
+      .includes("compact snapshot sentinel"), "resumed")
+    const inputs: MessageID[] = []
+    for (let index = 0; index < Math.ceil(target / Token.estimate(payload)) + 2; index++) {
+      const response = reply().stop().item()
+      yield* llm.pushMatch(hit => {
+        Object.assign(response, reply().text(payload).usage({
+          input: Token.estimateRequest(hit.body, []).input,
+          output: Token.estimate(payload),
+        }).stop().item())
+        return true
+      }, response)
+      const messageID = MessageID.ascending()
+      inputs.push(messageID)
+      yield* prompt.prompt({
+        sessionID: chat.id, messageID, model: ref, agent: "build",
+        parts: [{ type: "text", text: "Continue the context example " + index }],
+      })
+      if ((yield* llm.hits).some(isSummary)) break
+    }
+
+    const hits = yield* llm.hits
+    const summaryIndex = hits.findIndex(isSummary)
+    expect(summaryIndex).toBeGreaterThan(0)
+    const working = hits[summaryIndex - 1].body
+    const compacted = hits[summaryIndex].body
+    const before = JSON.stringify({ tools: working.tools, messages: working.messages })
+    const after = JSON.stringify({ tools: compacted.tools, messages: compacted.messages })
+    let prefix = 0
+    while (prefix < Math.min(before.length, after.length) && before[prefix] === after[prefix]) prefix++
+    const shared = Token.estimate(after.slice(0, prefix))
+    const total = Token.estimate(after)
+    const input = Token.estimateRequest(working, []).input
+    console.log("compaction-prefix", {
+      workingMode: working.tool_choice, compactionMode: compacted.tool_choice,
+      input, shared, total, ratio: shared / total,
     })
+    expect([working.tool_choice, compacted.tool_choice]).toEqual(["auto", "auto"])
+    expect(input).toBeGreaterThanOrEqual(target - Token.estimate(payload))
+    expect(shared / total).toBeGreaterThanOrEqual(0.85)
 
-    expect(compacted).toBe("continue")
-    const filtered = yield* MessageV2.filterCompactedEffect(chat.id)
-    expect(filtered.map((msg) => msg.info.id)).toContain(old.user.id)
-    expect(filtered.map((msg) => msg.info.id)).toContain(old.assistant.id)
-    expect(filtered.some(msg => msg.info.role === "user" && msg.parts.some(part => part.type === "text" && part.metadata?.compaction_continue === true))).toBe(true)
-
-    const result = yield* prompt.loop({ sessionID: chat.id })
-    if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
     const all = yield* sessions.messages({ sessionID: chat.id })
-    const compactions = all.flatMap((msg) => msg.parts).filter((part) => part.type === "compaction")
-
-    // #140：摘要 + 恢复共 2 次 LLM；仅 1 个 compaction part
-    expect(yield* llm.hits).toHaveLength(2)
-    expect(compactions).toHaveLength(1)
-    expect(result.info.role).toBe("assistant")
-    if (result.info.role === "assistant") {
+    const oldUser = all.findLast(message => inputs.includes(message.info.id))
+    const oldAssistant = all.findLast(message => message.info.role === "assistant" &&
+      message.info.parentID === oldUser?.info.id && !message.info.summary)
+    const filtered = yield* MessageV2.filterCompactedEffect(chat.id)
+    expect(filtered.map(message => message.info.id)).toEqual(
+      expect.arrayContaining([oldUser?.info.id, oldAssistant?.info.id]),
+    )
+    expect(filtered.some(message => message.parts.some(part => part.type === "text" &&
+      part.metadata?.compaction_continue === true))).toBe(true)
+    expect(all.flatMap(message => message.parts).filter(part => part.type === "compaction"))
+      .toHaveLength(1)
+    const result = all.at(-1)
+    expect(result?.info.role).toBe("assistant")
+    if (result?.info.role === "assistant") {
+      expect(result.info.error).toBeUndefined()
       expect(result.info.agent).toBe("build")
-      expect(result.parts.some((part) => part.type === "text" && part.text === "resumed")).toBe(true)
+      expect(result.parts.some(part => part.type === "text" && part.text === "resumed")).toBe(true)
     }
   }),
 )
-
 
 it.instance("static loop returns assistant text through local provider", () =>
   Effect.gen(function* () {
@@ -6471,13 +6553,12 @@ it.instance(
       const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { tail_turns: 0 } }))
       const prompt = yield* SessionPrompt.Service
       const sessions = yield* Session.Service
-      const compaction = yield* SessionCompaction.Service
       const revert = yield* SessionRevert.Service
       const chat = yield* sessions.create({ title: "Compaction cache" })
       yield* textTurn(chat.id, "history before compaction", "first response")
       yield* llm.text("canonical compacted summary")
-      // compaction.run 写入真实 marker/summary/tail boundary，不直接操纵 cache entry。
-      expect(yield* compaction.run({ sessionID: chat.id, agent: "build", model: ref, auto: true })).toBe("continue")
+      expect((yield* prompt.compact({ sessionID: chat.id, agent: "build", model: ref, auto: true })).info)
+        .toMatchObject({ role: "assistant", summary: true })
       // tools:false 与新 user 一起落盘，但不改变 summary boundary 的 admission 结果。
       yield* prompt.prompt({
         sessionID: chat.id,
@@ -6494,7 +6575,8 @@ it.instance(
       expect(JSON.stringify((yield* llm.inputs).at(-1)?.tools)).not.toContain('"bash"')
 
       yield* llm.text("second compacted summary")
-      expect(yield* compaction.run({ sessionID: chat.id, agent: "build", model: ref, auto: true })).toBe("continue")
+      expect((yield* prompt.compact({ sessionID: chat.id, agent: "build", model: ref, auto: true })).info)
+        .toMatchObject({ role: "assistant", summary: true })
       const second = (yield* sessions.messages({ sessionID: chat.id })).findLast(
         (message) => message.info.role === "assistant" && message.info.summary,
       )

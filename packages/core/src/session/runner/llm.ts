@@ -8,6 +8,7 @@ import {
   SystemPart,
   TransportReason,
   isContextOverflowFailure,
+  type Model,
   type ProviderErrorEvent,
 } from "@opencode-ai/llm"
 import { Cause, DateTime, Effect, Fiber, FiberSet, Layer, Option, Semaphore, Stream } from "effect"
@@ -222,6 +223,27 @@ const layer = Layer.effect(
       }
     })
 
+    const requestSystem = (
+      model: Model, agent: AgentV2.Selection, baseline: string, guidance: string,
+      context: readonly SessionMessage.Message[], names: readonly string[] | undefined,
+    ) => {
+      // 根据本轮实际工具表提示历史调用的可用性，不另建权限判断或持久化提醒。
+      const available = new Set(names ?? [])
+      const disabled = names ? [...new Set(context.flatMap(message => message.type === "assistant" ? message.content.flatMap(part => part.type === "tool" && part.provider?.executed !== true ? [part.name] : []) : []))].filter(name => !available.has(name)) : []
+      const notice = disabled.map(name => {
+        const substitutes = name === "apply_patch" ? ["edit", "write"].filter(tool => available.has(tool)) : []
+        return `${name} is not available in this session. Use ${substitutes.length ? substitutes.join(" or ") : "an available tool"} instead.`
+      }).join("\n")
+      // 模型身份随当前选择变化，不能固定进 default-agent baseline 或首次 Environment 快照。
+      const cutoff = SystemContextBuiltIns.knowledgeCutoff(String(model.id))
+      return [
+        guidance, agent.info?.system ?? SessionPrompts.provider(String(model.id), String(model.provider)), baseline,
+        ...(notice ? [`<system-reminder>${notice}</system-reminder>`] : []),
+        ...(agent.id === "decide" ? [DECIDE_PROMPT] : []),
+        `You are powered by the model named ${model.id}. The exact model ID is ${model.provider}/${model.id}${cutoff ? `\nKnowledge cutoff: ${cutoff}` : ""}`,
+      ].filter(part => part.length > 0).map(SystemPart.make)
+    }
+
     // 仅当前 drain 持有待注入目标；不新增调度器或崩溃后自动恢复。
     type GoalContinuation = {
       goal?: SessionGoal.Goal & { viewMode: "continue" | "replan" | "block-check"; maxTurns: number }; turns: number
@@ -351,24 +373,11 @@ const layer = Layer.effect(
       const toolMaterialization = isLastStep || decide ? undefined : prepared.materialization
       // 指引只引用本轮真实可见工具；内部修复定义不算用户能力，空列表明确提示无工具。
       const toolGuidance = SystemContextBuiltIns.toolUsage(toolMaterialization?.definitions.map((tool) => tool.name).filter(ToolSelection.isUserConfigurable) ?? [])
-      // 根据本轮实际工具表提示历史调用的可用性，不另建权限判断或持久化提醒。
-      const available = new Set(toolMaterialization?.definitions.map((tool) => tool.name) ?? [])
-      const disabled = toolMaterialization ? [...new Set(context.flatMap(message => message.type === "assistant" ? message.content.flatMap(part => part.type === "tool" && part.provider?.executed !== true ? [part.name] : []) : []))].filter(name => !available.has(name)) : []
-      const notice = disabled.map(name => {
-        const substitutes = name === "apply_patch" ? ["edit", "write"].filter(tool => available.has(tool)) : []
-        return `${name} is not available in this session. Use ${substitutes.length ? substitutes.join(" or ") : "an available tool"} instead.`
-      }).join("\n")
-      // 模型身份随当前选择变化，不能固定进 default-agent baseline 或首次 Environment 快照。
-      const cutoff = SystemContextBuiltIns.knowledgeCutoff(String(model.id))
       // 普通提醒逐轮生成，实验计划沿既有synthetic持久化；两者都不新增用户admission或放宽权限。
       const reminders = decide ? [] : yield* buildReminders(agent.id, session.id, context)
       const promptCacheKey = /^ses_[0-9a-f]{64}$/.test(session.id) ? session.id.slice(4) : session.id
-      const systemParts = [toolGuidance, agent.info?.system ?? SessionPrompts.provider(String(model.id), String(model.provider)), system.baseline,
-        ...(notice ? [`<system-reminder>${notice}</system-reminder>`] : []),
-        ...(decide ? [DECIDE_PROMPT] : []),
-        `You are powered by the model named ${model.id}. The exact model ID is ${model.provider}/${model.id}${cutoff ? `\nKnowledge cutoff: ${cutoff}` : ""}`]
-        .filter((part): part is string => part !== undefined && part.length > 0)
-        .map(SystemPart.make)
+      const systemParts = requestSystem(model, agent, system.baseline, toolGuidance,
+        context, toolMaterialization?.definitions.map(tool => tool.name))
       const prior = context.findLast(message => message.type === "assistant" && message.inputEstimate)
       const estimatedInput = prior?.type === "assistant" ? prior.inputEstimate?.input ?? 0 : 0
       const usableTokens = compaction.inputBudget({ model })
@@ -821,14 +830,32 @@ const layer = Layer.effect(
         const system = initialized ?? (yield* SessionContextEpoch.prepare(db, events, prepared.context, session.id))
         const entries = yield* SessionHistory.entriesForRunner(db, session.id, system.baselineSeq)
         if (entries.length === 0) return
+        const context = entries.map(entry => entry.message)
         const selection = yield* models.resolve(session)
+        const definitions = prepared.materialization?.definitions ?? []
+        const systemParts = requestSystem(
+          selection.model, agent, system.baseline,
+          SystemContextBuiltIns.toolUsage(definitions.map(tool => tool.name).filter(ToolSelection.isUserConfigurable)),
+          context, prepared.materialization?.definitions.map(tool => tool.name),
+        )
         const request = LLM.request({
           model: selection.model,
-          messages: [],
+          messages: yield* normalizeImages([
+            ...(agent.id === "decide"
+              ? toDecideMessages(context, selection.model,
+                  systemParts.map(part => part.text).join("\n"),
+                  Config.latest(configuration, "compaction")?.buffer)
+              : toLLMMessages(context, selection.model)),
+            ...(agent.id === "decide" ? []
+              : yield* buildReminders(agent.id, session.id, context))
+              .map(text => Message.user(text)),
+          ], image),
+          system: selection.openaiOAuth ? undefined : systemParts,
+          tools: definitions,
           // 手动摘要没有普通turn request，仍从现有可信agent与epoch构造指令。
-          ...(selection.openaiOAuth ? { providerOptions: { openai: { instructions: [
-            agent.info?.system ?? SessionPrompts.provider(String(selection.model.id), String(selection.model.provider)), system.baseline,
-          ].filter(Boolean).join("\n") } } } : {}),
+          ...(selection.openaiOAuth ? { providerOptions: { openai: {
+            instructions: systemParts.map(part => part.text).join("\n"),
+          } } } : {}),
           http: { headers: {
             "x-session-affinity": session.id,
             // 手动摘要独立构造请求，也沿用所选OpenAI模型的完整会话亲和身份。

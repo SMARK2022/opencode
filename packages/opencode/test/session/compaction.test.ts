@@ -59,6 +59,25 @@ const ref = {
   modelID: ModelV2.ID.make("test-model"),
 }
 
+const prepare: Parameters<SessionCompaction.Interface["process"]>[0]["prepare"] = (input) =>
+  Effect.gen(function* () {
+    const boundary = input.messages.findIndex(message => input.tail.includes(message.info.id))
+    return {
+      user: input.user,
+      agent: {
+        name: input.user.agent,
+        mode: "primary" as const,
+        options: {},
+        permission: [],
+      },
+      system: [],
+      tools: {},
+      messages: yield* MessageV2.toModelMessagesEffect(
+        input.messages.slice(0, boundary === -1 ? undefined : boundary), input.model,
+      ),
+    }
+  })
+
 const usage = (input: ConstructorParameters<typeof Usage>[0]) => new Usage(input)
 
 const basicUsage = () => usage({ inputTokens: 1, outputTokens: 1, totalTokens: 2 })
@@ -495,6 +514,7 @@ itCompaction.instance("uses current disk state for inspected file freshness", ()
     yield* createSummaryCompaction(session.id)
     const messages = yield* ssn.messages({ sessionID: session.id })
     yield* SessionCompaction.use.process({
+      prepare,
       parentID: messages.at(-1)!.info.id, messages, sessionID: session.id, auto: false,
     })
     const compacted = (yield* ssn.messages({ sessionID: session.id }))
@@ -1066,6 +1086,7 @@ describe("session.compaction.process", () => {
           const user = yield* createUserMessage(session.id, `compact with auto=${auto}`)
 
           const result = yield* SessionCompaction.use.run({
+            prepare,
             sessionID: session.id,
             agent: "build",
             model: ref,
@@ -1096,6 +1117,7 @@ describe("session.compaction.process", () => {
       const user = yield* createUserMessage(session.id, "summary overflow")
 
       const result = yield* SessionCompaction.use.run({
+        prepare,
         sessionID: session.id,
         agent: "build",
         model: ref,
@@ -1152,7 +1174,13 @@ describe("session.compaction.process", () => {
           const session = yield* ssn.create({})
           const user = yield* createUserMessage(session.id, "interrupt during marker part publication")
           const fiber = yield* SessionCompaction.use
-            .run({ sessionID: session.id, agent: "build", model: ref, auto: false })
+            .run({
+              prepare,
+              sessionID: session.id,
+              agent: "build",
+              model: ref,
+              auto: false,
+            })
             .pipe(Effect.forkChild)
 
           // readiness 位于 marker message 已持久化但 create 尚未返回的真实窗口。
@@ -1190,7 +1218,13 @@ describe("session.compaction.process", () => {
         const session = yield* ssn.create({})
         const user = yield* createUserMessage(session.id, "interrupt after summary persistence")
         const fiber = yield* SessionCompaction.use
-          .run({ sessionID: session.id, agent: "build", model: ref, auto: false })
+          .run({
+            prepare,
+            sessionID: session.id,
+            agent: "build",
+            model: ref,
+            auto: false,
+          })
           .pipe(Effect.forkChild)
         yield* Effect.addFinalizer(() => Fiber.interrupt(fiber))
 
@@ -1271,6 +1305,7 @@ describe("session.compaction.process", () => {
           const requestBefore = yield* usage.get({ sessionID: session.id, requestID: user.id })
 
           const result = yield* SessionCompaction.use.run({
+            prepare,
             sessionID: session.id,
             agent: "build",
             model: ref,
@@ -1319,6 +1354,7 @@ describe("session.compaction.process", () => {
 
       const exit = yield* Effect.exit(
         SessionCompaction.use.process({
+          prepare,
           parentID: reply.id,
           messages: msgs,
           sessionID: session.id,
@@ -1358,6 +1394,7 @@ describe("session.compaction.process", () => {
       yield* Effect.addFinalizer(() => unsub)
 
       const result = yield* SessionCompaction.use.process({
+        prepare,
         parentID: msg.id,
         messages: msgs,
         sessionID: session.id,
@@ -1385,6 +1422,7 @@ describe("session.compaction.process", () => {
       const msgs = yield* ssn.messages({ sessionID: session.id })
 
       yield* SessionCompaction.use.process({
+        prepare,
         parentID: msg.id,
         messages: msgs,
         sessionID: session.id,
@@ -1422,10 +1460,24 @@ describe("session.compaction.process", () => {
       const msgs = yield* ssn.messages({ sessionID: session.id })
       const prepared = yield* Deferred.make<void>()
       const release = yield* Deferred.make<void>()
-      const fiber = yield* SessionCompaction.use.process({ parentID: msg.id, messages: msgs, sessionID: session.id, auto: false })
+      const pluginLayer = autocontinue(true, true)
+      const fiber = yield* Effect.gen(function* () {
+        const plugin = yield* Plugin.Service
+        return yield* SessionCompaction.use.process({
+          prepare: (input) => Effect.gen(function* () {
+            const messages = structuredClone(input.messages)
+            yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages })
+            return yield* prepare({ ...input, messages: MessageV2.visible(messages) })
+          }),
+          parentID: msg.id,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
+      })
         .pipe(
           withCompaction({
-            plugin: autocontinue(true, true),
+            plugin: pluginLayer,
             llm: Layer.succeed(LLM.Service, LLM.Service.of({
               stream: (input) => Stream.unwrap(
                 (input.onRequestPrepared?.({ messages: input.messages }) ?? Effect.void).pipe(
@@ -1440,6 +1492,7 @@ describe("session.compaction.process", () => {
               ),
             })),
           }),
+          Effect.provide(pluginLayer),
           Effect.forkChild,
         )
       // 准备回调提交后仍阻塞首个流事件，数据库快照必须已包含摘要请求的估算。
@@ -1487,6 +1540,7 @@ describe("session.compaction.process", () => {
       const msgs = yield* ssn.messages({ sessionID: session.id })
 
       const result = yield* SessionCompaction.use.process({
+        prepare,
         parentID: msg.id,
         messages: msgs,
         sessionID: session.id,
@@ -1517,7 +1571,13 @@ describe("session.compaction.process", () => {
         const ledger = yield* SessionRequestUsage.Service
         const chat = yield* ssn.create({ title: "Confirmed usage before summary overflow" })
         const parent = yield* createUserMessage(chat.id, "Overflow after a confirmed step")
-        const result = yield* SessionCompaction.use.process({ parentID: parent.id, messages: yield* ssn.messages({ sessionID: chat.id }), sessionID: chat.id, auto: false })
+        const result = yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent.id,
+          messages: yield* ssn.messages({ sessionID: chat.id }),
+          sessionID: chat.id,
+          auto: false,
+        })
         expect(result).toBe("stop")
         const summary = (yield* ssn.messages({ sessionID: chat.id })).find(message => message.info.role === "assistant" && message.info.summary)
         if (!summary || summary.info.role !== "assistant") return yield* Effect.die("Missing overflow summary")
@@ -1541,6 +1601,7 @@ describe("session.compaction.process", () => {
       const msgs = yield* ssn.messages({ sessionID: session.id })
 
       const result = yield* SessionCompaction.use.process({
+        prepare,
         parentID: msg.id,
         messages: msgs,
         sessionID: session.id,
@@ -1577,6 +1638,7 @@ describe("session.compaction.process", () => {
       const parent = msgs.at(-1)?.info.id
       expect(parent).toBeTruthy()
       yield* SessionCompaction.use.process({
+        prepare,
         parentID: parent!,
         messages: msgs,
         sessionID: session.id,
@@ -1603,6 +1665,7 @@ describe("session.compaction.process", () => {
       const parent = msgs.at(-1)?.info.id
       expect(parent).toBeTruthy()
       yield* SessionCompaction.use.process({
+        prepare,
         parentID: parent!,
         messages: msgs,
         sessionID: session.id,
@@ -1648,7 +1711,13 @@ describe("session.compaction.process", () => {
         const msgs = yield* ssn.messages({ sessionID: session.id })
         const parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         const part = yield* readCompactionPart(session.id)
         expect(part?.type).toBe("compaction")
@@ -1692,7 +1761,13 @@ describe("session.compaction.process", () => {
         const msgs = yield* ssn.messages({ sessionID: session.id })
         const parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
         // #256：auto:false 手动驱动 process——memento 在 select 之后写入 part
 
         const filtered = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
@@ -1748,7 +1823,13 @@ describe("session.compaction.process", () => {
         const msgs = yield* ssn.messages({ sessionID: session.id })
         const parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         const modelMessages = yield* MessageV2.toModelMessagesEffect(
           MessageV2.filterCompacted(yield* MessageV2.stream(session.id)),
@@ -1799,7 +1880,13 @@ describe("session.compaction.process", () => {
         let parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
         // #257：第二次压缩基于第一次压缩后的尾部——memento 只携带尚未被压缩边界覆盖的原始指令
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         const latest = yield* createUserMessage(session.id, "latest request after prior compaction")
         yield* createAssistantMessage(session.id, latest.id, test.directory)
@@ -1808,7 +1895,13 @@ describe("session.compaction.process", () => {
         msgs = yield* ssn.messages({ sessionID: session.id })
         parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         const compactionPart = yield* readCompactionPart(session.id)
         // #257：readCompactionPart 读最近一次压缩边界——两次压缩后取第二次的 memento
@@ -1892,7 +1985,13 @@ describe("session.compaction.process", () => {
         const msgs = yield* ssn.messages({ sessionID: session.id })
         const parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         const modelMessages = yield* MessageV2.toModelMessagesEffect(
           MessageV2.filterCompacted(yield* MessageV2.stream(session.id)),
@@ -1936,13 +2035,20 @@ describe("session.compaction.process", () => {
         const msgs = yield* ssn.messages({ sessionID: session.id })
         const parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         const part = yield* readCompactionPart(session.id)
         expect(part?.type).toBe("compaction")
         expect(part?.tail_start_id).toBeUndefined()
         expect(captured).toContain("recent image turn")
-        expect(captured).toContain("Attached image/png: big.png")
+        expect(captured).toContain('"filename":"big.png"')
+        expect(captured).toContain(`data:image/png;base64,${"a".repeat(4_000)}`)
       }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 100 }) }))
     },
     { git: true },
@@ -1981,7 +2087,13 @@ describe("session.compaction.process", () => {
         const msgs = yield* ssn.messages({ sessionID: session.id })
         const parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         const part = yield* readCompactionPart(session.id)
         expect(part?.type).toBe("compaction")
@@ -2008,6 +2120,7 @@ describe("session.compaction.process", () => {
       const msgs = yield* ssn.messages({ sessionID: session.id })
 
       const result = yield* SessionCompaction.use.process({
+        prepare,
         parentID: msg.id,
         messages: msgs,
         sessionID: session.id,
@@ -2051,6 +2164,7 @@ describe("session.compaction.process", () => {
       const msgs = yield* ssn.messages({ sessionID: session.id })
 
       const result = yield* SessionCompaction.use.process({
+        prepare,
         parentID: msg.id,
         messages: msgs,
         sessionID: session.id,
@@ -2079,6 +2193,7 @@ describe("session.compaction.process", () => {
       const msgs = yield* ssn.messages({ sessionID: session.id })
 
       const result = yield* SessionCompaction.use.process({
+        prepare,
         parentID: msg.id,
         messages: msgs,
         sessionID: session.id,
@@ -2138,6 +2253,7 @@ describe("session.compaction.process", () => {
 
         const fiber = yield* SessionCompaction.use
           .process({
+            prepare,
             parentID: msg.id,
             messages: msgs,
             sessionID: session.id,
@@ -2177,6 +2293,7 @@ describe("session.compaction.process", () => {
           const msgs = yield* ssn.messages({ sessionID: session.id })
           const fiber = yield* SessionCompaction.use
             .process({
+              prepare,
               parentID: msg.id,
               messages: msgs,
               sessionID: session.id,
@@ -2217,7 +2334,13 @@ describe("session.compaction.process", () => {
               yield* Deferred.await(release)
             }))
             yield* Effect.addFinalizer(() => off)
-            const fiber = yield* SessionCompaction.use.process({ parentID: parent.id, messages: yield* ssn.messages({ sessionID: chat.id }), sessionID: chat.id, auto: false }).pipe(Effect.forkChild)
+            const fiber = yield* SessionCompaction.use.process({
+              prepare,
+              parentID: parent.id,
+              messages: yield* ssn.messages({ sessionID: chat.id }),
+              sessionID: chat.id,
+              auto: false,
+            }).pipe(Effect.forkChild)
             yield* Deferred.await(gate).pipe(Effect.timeout("1 second"))
             const rescue = yield* Effect.sleep("2 seconds").pipe(Effect.andThen(Deferred.succeed(release, void 0)), Effect.forkChild)
             yield* Fiber.interrupt(fiber)
@@ -2251,6 +2374,7 @@ describe("session.compaction.process", () => {
         yield* createUserMessage(session.id, "hello")
 
         const result = yield* SessionCompaction.use.run({
+          prepare,
           sessionID: session.id,
           agent: "build",
           model: ref,
@@ -2286,6 +2410,7 @@ describe("session.compaction.process", () => {
           yield* createUserMessage(session.id, "hello")
           const fiber = yield* SessionCompaction.use
             .run({
+              prepare,
               sessionID: session.id,
               agent: "build",
               model: ref,
@@ -2330,6 +2455,7 @@ describe("session.compaction.process", () => {
         const msg = yield* createUserMessage(session.id, "hello")
         const msgs = yield* ssn.messages({ sessionID: session.id })
         yield* SessionCompaction.use.process({
+          prepare,
           parentID: msg.id,
           messages: msgs,
           sessionID: session.id,
@@ -2370,7 +2496,13 @@ describe("session.compaction.process", () => {
         const session = yield* ssn.create({})
         const msg = yield* createUserMessage(session.id, "hello")
         const msgs = yield* ssn.messages({ sessionID: session.id })
-        yield* SessionCompaction.use.process({ parentID: msg.id, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: msg.id,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         const summary = (yield* ssn.messages({ sessionID: session.id })).find(
           (item) => item.info.role === "assistant" && item.info.summary,
@@ -2408,6 +2540,7 @@ describe("session.compaction.process", () => {
         const parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
         yield* SessionCompaction.use.process({
+          prepare,
           parentID: parent!,
           messages: msgs,
           sessionID: session.id,
@@ -2415,17 +2548,16 @@ describe("session.compaction.process", () => {
         })
 
         const captured = JSON.stringify(messages)
-        expect(messages).toHaveLength(1)
+        expect(messages).toHaveLength(2)
         expect(messages[0]?.role).toBe("user")
-        expect(captured).toContain("Here is the conversation so far:")
+        expect(captured).toContain("Use the conversation messages above")
         expect(captured).toContain("<conversation>")
-        expect(captured.indexOf("[User]: older context")).toBeLessThan(
+        expect(captured.indexOf("older context")).toBeLessThan(
           captured.indexOf("Create a new anchored summary"),
         )
-        expect(captured).toContain("[User]: older context")
+        expect(captured).toContain("older context")
         expect(captured).not.toContain("keep this turn")
         expect(captured).not.toContain("and this one too")
-        // #255：tail 轮数翻倍（config tail_turns:4）后第三/四轮也进入保留窗——压缩输入不得包含它们
         expect(captured).not.toContain("third retained turn")
         expect(captured).not.toContain("fourth retained turn")
         expect(captured).not.toContain("What did we do so far?")
@@ -2462,7 +2594,13 @@ describe("session.compaction.process", () => {
         let msgs = yield* ssn.messages({ sessionID: session.id })
         let parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         yield* createUserMessage(session.id, "latest turn")
         yield* createCompactionMarker(session.id)
@@ -2472,13 +2610,19 @@ describe("session.compaction.process", () => {
         msgs = yield* ssn.messages({ sessionID: session.id })
         parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         expect(captured).toContain("<prior-summary>")
         expect(captured).toContain("summary one")
-        expect(captured.match(/summary one/g)?.length).toBe(1)
+        expect(captured.match(/summary one/g)?.length).toBe(2)
         expect(captured.indexOf("latest turn")).toBeLessThan(captured.indexOf("<prior-summary>"))
-        expect(captured).toContain("summary of the conversation before the <conversation> above")
+        expect(captured).toContain("The <prior-summary> summarizes everything")
         expect(captured).toContain("## Important Details")
         expect(captured).toContain("## Work State")
       }).pipe(withCompaction({ llm: stub.llmLayer }))
@@ -2487,13 +2631,13 @@ describe("session.compaction.process", () => {
   )
 
   itCompaction.instance(
-    "keeps plugin context outside the serialized conversation",
+    "keeps plugin context in the appended summary instructions",
     () => {
       const stub = llm()
-      let captured = ""
+      let captured: LLM.StreamInput["messages"] = []
       stub.push(
         reply("summary", (input) => {
-          captured = JSON.stringify(input.messages)
+          captured = input.messages
         }),
       )
 
@@ -2509,16 +2653,15 @@ describe("session.compaction.process", () => {
         const parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
         yield* SessionCompaction.use.process({
+          prepare,
           parentID: parent!,
           messages: msgs,
           sessionID: session.id,
           auto: false,
         })
 
-        expect(captured).toContain("Prioritize unresolved migration details")
-        expect(captured.indexOf("</conversation>")).toBeLessThan(
-          captured.indexOf("Prioritize unresolved migration details"),
-        )
+        expect(JSON.stringify(captured.at(-1))).toContain("Prioritize unresolved migration details")
+        expect(JSON.stringify(captured.slice(0, -1))).not.toContain("Prioritize unresolved migration details")
       }).pipe(
         withCompaction({
           llm: stub.llmLayer,
@@ -2560,7 +2703,13 @@ describe("session.compaction.process", () => {
       const messages = yield* ssn.messages({ sessionID: session.id })
       const parentID = messages.at(-1)?.info.id
       if (!parentID) throw new Error("Expected compaction marker")
-      yield* SessionCompaction.use.process({ parentID, messages, sessionID: session.id, auto: false })
+      yield* SessionCompaction.use.process({
+        prepare,
+        parentID,
+        messages,
+        sessionID: session.id,
+        auto: false,
+      })
       expect(captured).toContain("parent-aggregate")
       expect(captured).toContain("interrupted task")
       expect(captured).toContain("Partial execution")
@@ -2572,10 +2721,11 @@ describe("session.compaction.process", () => {
   }, { git: true })
 
   itCompaction.instance(
-    "serializes repeated compaction history as one user message",
+    "keeps normal compaction messages before the summary instructions",
     () => {
       const stub = llm()
       let captured: LLM.StreamInput["messages"] = []
+      const output = "file contents ".repeat(400)
       stub.push(
         reply("summary two", (input) => {
           captured = input.messages
@@ -2598,7 +2748,7 @@ describe("session.compaction.process", () => {
           state: {
             status: "completed",
             input: { filePath: "src/index.ts" },
-            output: "file contents",
+            output,
             title: "src/index.ts",
             metadata: {},
             time: { start: Date.now(), end: Date.now() },
@@ -2628,13 +2778,22 @@ describe("session.compaction.process", () => {
         const msgs = yield* ssn.messages({ sessionID: session.id })
         const parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
-        expect(captured).toHaveLength(1)
+        expect(captured.map(message => message.role)).toContain("tool")
         expect(captured[0]?.role).toBe("user")
-        expect(JSON.stringify(captured)).toContain('[Assistant tool call]: read({\\"filePath\\":\\"src/index.ts\\"})')
-        expect(JSON.stringify(captured)).toContain("[Tool result]: file contents")
-        expect(JSON.stringify(captured)).not.toContain('\\"role\\":\\"assistant\\"')
+        expect(captured.at(-1)?.role).toBe("user")
+        expect(JSON.stringify(captured.at(-1))).toContain("## Objective")
+        expect(JSON.stringify(captured)).toContain('"filePath":"src/index.ts"')
+        expect(JSON.stringify(captured)).toContain('"toolName":"read"')
+        expect(JSON.stringify(captured)).toContain(output)
+        expect(captured.map(message => message.role)).toContain("assistant")
       }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 0 }) }))
     },
     { git: true },
@@ -2644,11 +2803,11 @@ describe("session.compaction.process", () => {
     "updates compacted summaries without replaying already summarized head",
     () => {
       const stub = llm()
-      let captured = ""
+      let captured: LLM.StreamInput["messages"] = []
       stub.push(reply("PREVIOUS SUMMARY"))
       stub.push(
         reply("UPDATED SUMMARY", (input) => {
-          captured = JSON.stringify(input.messages)
+          captured = input.messages
         }),
       )
 
@@ -2658,11 +2817,7 @@ describe("session.compaction.process", () => {
         const session = yield* ssn.create({})
         const old = yield* createUserMessage(session.id, "OLD_HEAD_USER_SHOULD_NOT_REAPPEAR")
         const oldReply = yield* createAssistantMessage(session.id, old.id, test.directory)
-        // #251：旧 head 里的大 tool result 模拟真实会话中已被 summary 覆盖的工具历史；
-        // 第二次压缩必须只基于 compacted active window 更新 summary，不能把这段
-        // #328：预算注释同步更新——引用新常量名避免读者按旧单一预算理解断言。
-        // 审计/恢复用的 raw 历史重新上传，否则每条工具输出会按 head/tail 预算
-        // 再次截断并累计，重新膨胀本应被压缩的上下文。
+        // 旧 head 只供审计，重复压缩仍上传正常活动窗口。
         yield* ssn.updatePart({
           id: PartID.ascending(),
           messageID: oldReply.id,
@@ -2693,7 +2848,13 @@ describe("session.compaction.process", () => {
         let msgs = yield* ssn.messages({ sessionID: session.id })
         let parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
         yield* createUserMessage(session.id, "LATEST_TAIL_SHOULD_STAY_OUT_OF_SUMMARY")
         yield* createCompactionMarker(session.id)
@@ -2701,19 +2862,24 @@ describe("session.compaction.process", () => {
         msgs = yield* ssn.messages({ sessionID: session.id })
         parent = msgs.at(-1)?.info.id
         expect(parent).toBeTruthy()
-        yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+        yield* SessionCompaction.use.process({
+          prepare,
+          parentID: parent!,
+          messages: msgs,
+          sessionID: session.id,
+          auto: false,
+        })
 
-        // #251：双条目锁定 active window 语义——prior summary 与本轮 tail 都在，
-        // 已总结 head 与未纳入 tail 的新消息都必须缺席
-        expect(captured).toContain("<prior-summary>")
-        expect(captured).toContain("PREVIOUS SUMMARY")
+        const text = JSON.stringify(captured)
+        expect(text).toContain("<prior-summary>")
+        expect(text).toContain("PREVIOUS SUMMARY")
         // 公开附录可回放，但不得进入下轮 prior-summary 再被模型重复总结。
-        expect(captured).not.toContain("## Evidence Handoff")
-        expect(captured).toContain("ACTIVE_TAIL_SHOULD_REMAIN")
-        expect(captured).toContain("ACTIVE_TAIL_REPLY_SHOULD_REMAIN")
-        expect(captured).not.toContain("OLD_HEAD_USER_SHOULD_NOT_REAPPEAR")
-        expect(captured).not.toContain("OLD_HEAD_TOOL_OUTPUT_SHOULD_NOT_REAPPEAR")
-        expect(captured).not.toContain("LATEST_TAIL_SHOULD_STAY_OUT_OF_SUMMARY")
+        expect(JSON.stringify(captured.at(-1))).not.toContain("## Evidence Handoff")
+        expect(text).toContain("ACTIVE_TAIL_SHOULD_REMAIN")
+        expect(text).toContain("ACTIVE_TAIL_REPLY_SHOULD_REMAIN")
+        expect(text).not.toContain('"text":"OLD_HEAD_USER_SHOULD_NOT_REAPPEAR"')
+        expect(text).not.toContain("OLD_HEAD_TOOL_OUTPUT_SHOULD_NOT_REAPPEAR")
+        expect(text).not.toContain("LATEST_TAIL_SHOULD_STAY_OUT_OF_SUMMARY")
       }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 10_000 }) }))
     },
     { git: true },
@@ -2735,7 +2901,13 @@ describe("session.compaction.process", () => {
       let msgs = yield* ssn.messages({ sessionID: session.id })
       let parent = msgs.at(-1)?.info.id
       expect(parent).toBeTruthy()
-      yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+      yield* SessionCompaction.use.process({
+        prepare,
+        parentID: parent!,
+        messages: msgs,
+        sessionID: session.id,
+        auto: false,
+      })
 
       const u4 = yield* createUserMessage(session.id, "four")
       yield* createCompactionMarker(session.id)
@@ -2746,7 +2918,13 @@ describe("session.compaction.process", () => {
       msgs = yield* ssn.messages({ sessionID: session.id })
       parent = msgs.at(-1)?.info.id
       expect(parent).toBeTruthy()
-      yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+      yield* SessionCompaction.use.process({
+        prepare,
+        parentID: parent!,
+        messages: msgs,
+        sessionID: session.id,
+        auto: false,
+      })
 
       const filtered = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
       const ids = filtered.map((msg) => msg.info.id)
@@ -2809,7 +2987,13 @@ describe("session.compaction.process", () => {
       const msgs = yield* ssn.messages({ sessionID: session.id })
       const parent = msgs.at(-1)?.info.id
       expect(parent).toBeTruthy()
-      yield* SessionCompaction.use.process({ parentID: parent!, messages: msgs, sessionID: session.id, auto: false })
+      yield* SessionCompaction.use.process({
+        prepare,
+        parentID: parent!,
+        messages: msgs,
+        sessionID: session.id,
+        auto: false,
+      })
 
       const part = yield* readCompactionPart(session.id)
       expect(part?.type).toBe("compaction")

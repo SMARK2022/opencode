@@ -9,6 +9,7 @@ import { MessageV2 } from "./message-v2"
 // #194：改用 TokenEstimate 统一上传估算
 import { TokenEstimate } from "@/token/estimate"
 import { SessionProcessor } from "./processor"
+import type { LLM } from "./llm"
 import { Agent } from "@/agent/agent"
 import { Plugin } from "@/plugin"
 import { Config } from "@/config/config"
@@ -34,13 +35,6 @@ export const Event = SessionCompactionEvent
 
 export const PRUNE_MINIMUM = 20_000
 export const PRUNE_PROTECT = 40_000
-// 压缩回放时旧 tool 输出的 head/tail 双向截断预算。
-// head=400 保 shell 头部的截断 notice（path 属性排在 guidance 前，长路径下
-// 即使切到 notice 中段也能保住 path 前缀）；tail=2000 保 tool 末尾的截断
-// notice 完整含 path，避免模型压缩后丢失恢复文件路径。
-// #328：400/2000 的不对称是刻意设计——头部只需容纳 notice 的 path 前缀，尾部要装完整恢复指引。
-const TOOL_OUTPUT_HEAD_CHARS = 400
-const TOOL_OUTPUT_TAIL_CHARS = 2_000
 // [local-smark] read 输出也受 prune 保护：compaction 后模型最常复用的是文件内容，
 // 丢 read 证据会迫使模型重新读盘；skill 此前已受保护。
 const PRUNE_PROTECTED_TOOLS = ["skill", "read"]
@@ -70,53 +64,6 @@ type CompletedCompaction = {
   userIndex: number
   assistantIndex: number
   summary: string | undefined
-}
-
-const truncate = (value: string) =>
-  // #328：head/tail 双向截断——head=400 保 notice 的 path 前缀（path 属性排在 guidance 前），
-  // tail=2000 保 tool 末尾 notice 完整含 path，压缩回放不丢恢复文件路径。
-  value.length <= TOOL_OUTPUT_HEAD_CHARS + TOOL_OUTPUT_TAIL_CHARS
-    ? value
-    : `${value.slice(0, TOOL_OUTPUT_HEAD_CHARS)}\n[truncated]\n...\n${value.slice(-TOOL_OUTPUT_TAIL_CHARS)}`
-
-const serialize = (message: SessionV1.WithParts) => {
-  if (message.info.role === "user") {
-    const text = message.parts
-      .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
-      .map((part) => part.text)
-      .filter(Boolean)
-      .join("\n")
-    const files = message.parts.flatMap((part) =>
-      part.type === "file" ? [`[Attached ${part.mime}: ${part.filename ?? "file"}]`] : [],
-    )
-    return [...(text ? [`[User]: ${text}`] : []), ...files].join("\n")
-  }
-  return message.parts
-    .flatMap((part) => {
-      if (part.type === "text") return part.text ? [`[Assistant]: ${part.text}`] : []
-      if (part.type === "reasoning") return part.text ? [`[Assistant reasoning]: ${part.text}`] : []
-      if (part.type !== "tool") return []
-      // 压缩消费父聚合回执；子正文仍保存在会话中供文件归因和审计使用。
-      if (typeof part.metadata?.executeParent === "string") return []
-      const call = `[Assistant tool call]: ${part.tool}(${JSON.stringify(part.state.input)})`
-      if (part.state.status === "completed") {
-        const attachments = (part.state.attachments ?? []).map(
-          (item) => `[Attached ${item.mime}: ${item.filename ?? "file"}]`,
-        )
-        const output = part.state.time.compacted
-          ? "[Old tool result content cleared]"
-          : truncate([part.state.output, ...attachments].join("\n"))
-        return [call, `[Tool result]: ${output}`]
-      }
-      if (part.state.status === "error") {
-        // Task 恢复身份与已完成清单属于错误回执，压缩后也须保留。
-        const partial = part.tool === "execute" && typeof part.state.metadata?.output === "string"
-          ? `\n${truncate(part.state.metadata.output)}` : ""
-        return [call, `[Tool error]: ${part.state.error}${partial}`]
-      }
-      return [call]
-    })
-    .join("\n")
 }
 
 function summaryText(message: SessionV1.WithParts) {
@@ -280,6 +227,16 @@ function splitTurn(input: {
   })
 }
 
+type Prepare = (input: {
+  user: SessionV1.User
+  messages: SessionV1.WithParts[]
+  tail: MessageID[]
+  model: Provider.Model
+  processor: SessionProcessor.Handle
+}) => Effect.Effect<
+  Pick<LLM.StreamInput, "user" | "agent" | "permission" | "system" | "tools" | "messages">
+>
+
 export interface Interface {
   readonly isOverflow: (input: {
     tokens: SessionV1.Assistant["tokens"]
@@ -292,6 +249,7 @@ export interface Interface {
     model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
     auto: boolean
     overflow?: boolean
+    prepare: Prepare
   }) => Effect.Effect<"continue" | "stop">
   readonly process: (input: {
     parentID: MessageID
@@ -299,6 +257,7 @@ export interface Interface {
     sessionID: SessionID
     auto: boolean
     overflow?: boolean
+    prepare: Prepare
   }) => Effect.Effect<"continue" | "stop">
   readonly create: (input: {
     sessionID: SessionID
@@ -460,6 +419,7 @@ const layer = Layer.effect(
       sessionID: SessionID
       auto: boolean
       overflow?: boolean
+      prepare: Prepare
     }) {
       const parent = input.messages.findLast((m) => m.info.id === input.parentID)
       if (!parent || parent.info.role !== "user") {
@@ -467,6 +427,10 @@ const layer = Layer.effect(
       }
       const userMessage = parent.info
       const compactionPart = parent.parts.find((part): part is SessionV1.CompactionPart => part.type === "compaction")
+      const withoutMarker = (messages: SessionV1.WithParts[]) =>
+        compactionPart && messages.at(-1)?.info.id === input.parentID
+          ? messages.slice(0, -1)
+          : messages
 
       let messages = input.messages
       let replay:
@@ -514,11 +478,7 @@ const layer = Layer.effect(
           variant: userMessage.model.variant,
         })
       const own = yield* SessionProcessor.ownAssistant({ sessionID: input.sessionID, requestID: input.parentID }, { events, db })
-      const rawHistory = compactionPart && messages.at(-1)?.info.id === input.parentID ? messages.slice(0, -1) : messages
-      // #251：压缩上传必须和普通 prompt 共用同一个 active replay window：数据库里的 raw history
-      // 会保留已被 summary 覆盖的旧 head 作为审计/恢复数据，但这些旧 tool results 不能在
-      // 后续 summary 更新时再次进入 provider 请求；否则每条工具输出会按 head/tail 预算
-      // 重新截断并累计，导致本应压缩的可见会话膨胀成远超模型窗口的压缩请求。
+      const rawHistory = withoutMarker(messages)
       const history = MessageV2.filterCompacted(rawHistory)
       const prior = completedCompactions(history)
       const hidden = new Set(prior.flatMap((item) => [item.userIndex, item.assistantIndex]))
@@ -544,23 +504,10 @@ const layer = Layer.effect(
         { sessionID: input.sessionID },
         { context: [], prompt: undefined },
       )
-      const msgs = structuredClone(selected.head)
-      yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
-      // #553：Compaction plugin 与普通 prompt 共用 visible head，序列化 conversation 不能消费已隐藏的 transformed history。
-      // transformed clone 是唯一上传历史；raw history 仍仅服务审计和 bounded memento。
-      const visibleMsgs = MessageV2.visible(msgs)
-      const conversation = visibleMsgs.map(serialize).filter(Boolean).join("\n\n")
-      const nextPrompt =
-        compacting.prompt ??
-        [
-          buildPrompt({
-            previousSummary,
-            context: [conversation],
-          }),
-          ...compacting.context,
-        ]
-          .filter(Boolean)
-          .join("\n\n")
+      const content =
+        compacting.prompt === undefined
+          ? [buildPrompt({ previousSummary, context: [] }), ...compacting.context].filter(Boolean).join("\n\n")
+          : compacting.prompt
       const ctx = yield* InstanceState.context
       const msg: SessionV1.Assistant = {
         id: MessageID.ascending(),
@@ -596,28 +543,19 @@ const layer = Layer.effect(
         sessionID: input.sessionID,
         model,
       })
+      const prepared = yield* input.prepare({
+        user: userMessage, model, processor,
+        messages: MessageV2.filterCompacted(withoutMarker(input.messages)),
+        tail: [...visibleHistory.slice(selected.head.length), ...input.messages.slice(messages.length)]
+          .map(message => message.info.id),
+      })
       const result = yield* processor.process({
         history: input.messages,
-        user: userMessage,
-        agent,
+        ...prepared,
         sessionID: input.sessionID,
-        tools: {},
-        system: [],
         messages: [
-          {
-            role: "user",
-            content: [
-              {
-                type: "text",
-                text: [
-                  nextPrompt,
-                  ...(compacting.prompt ? ["The following is the conversation history:", conversation] : []),
-                ]
-                  .filter(Boolean)
-                  .join("\n\n"),
-              },
-            ],
-          },
+          ...prepared.messages,
+          { role: "user", content: [agent.prompt, content].filter(Boolean).join("\n\n") },
         ],
         model,
       })
@@ -859,6 +797,7 @@ const layer = Layer.effect(
       model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
       auto: boolean
       overflow?: boolean
+      prepare: Prepare
     }) {
       // #538：ID 必须先于 marker 的首次 durable write 归属 run；create 中任一 yield
       // 被中断时，finalizer 仍能精确定位本次 scratch，而不会扫描或猜测 latest。
@@ -871,6 +810,7 @@ const layer = Layer.effect(
           sessionID: input.sessionID,
           auto: input.auto,
           overflow: input.overflow,
+          prepare: input.prepare,
         })
       }).pipe(
         Effect.onExit((exit) => {
