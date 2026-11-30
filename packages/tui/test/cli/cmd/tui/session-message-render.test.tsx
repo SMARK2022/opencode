@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test"
 import { MouseButton, Renderable, ScrollBoxRenderable, engine } from "@opentui/core"
 import {
+  BoxRenderable,
   MarkdownRenderable,
   SyntaxStyle,
   TextTableRenderable,
@@ -817,6 +818,22 @@ test("selection dragged across screens keeps the traversed range alive for copy"
       expect(released(app, "msg_window_user_06")).toBe(true)
     })
   })
+})
+
+test("appended transcript content is measured at its displayed column width", async () => {
+  const fixture = windowFixture("viewport")
+  await withRenderedSession(fixture.messages, fixture.parts, async (app) => {
+    await waitForFrame(app, (frame) => frame.includes("viewport assistant 23"))
+    const row = new BoxRenderable(app.renderer, { flexShrink: 0 })
+    const widths = new Set<number>()
+    row.getLayoutNode().setMeasureFunc((width) => {
+      widths.add(Math.round(width))
+      return { width: 10, height: 1 }
+    })
+    messageRoot(app, fixture.messages[fixture.messages.length - 1].id).add(row)
+    await pumpFrames(app, 3)
+    expect([...widths]).toEqual([row.width])
+  }, undefined, undefined, true)
 })
 
 test("resize naturally reflows mounted content and remeasures shelled roots in batches", async () => {

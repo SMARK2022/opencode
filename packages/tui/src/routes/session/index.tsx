@@ -1819,6 +1819,12 @@ export function Session() {
                 // 裁剪与粘底跟随独立，布局后仍同步原有跟随信号。
                 viewportCulling={viewportCulling()}
                 viewportOptions={{
+                  // 视口大小由外层分配，避免流式输出时为推算视口宽度重复测量历史正文。
+                  position: "absolute",
+                  top: 0,
+                  right: 0,
+                  bottom: 0,
+                  left: 0,
                   // #144：滚动条占位，避免消息贴到 scrollbar 轨道
                   paddingRight: showScrollbar() ? 1 : 0,
                 }}
