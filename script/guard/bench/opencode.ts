@@ -334,6 +334,8 @@ async function main() {
         throw new Error("未找到本次压缩摘要")
       return { compactMs }
     },
+    compactWarm: (base, side) =>
+      SCENARIOS.compact(base, side),
     revert: async (base, side) => {
       const s = await call("POST", base, "/session", { title: "bench revert" }) as { id: string }
       const url = `/session/${s.id}`
@@ -432,6 +434,9 @@ async function main() {
       if (only.length && !only.includes(name)) continue
       const fresh = (t: Side): Side => ({
         ...t,
+        warm: name === "compactWarm" ? async (base) => {
+          assertReply(await prompt(base, long.id, "bench:warm"))
+        } : undefined,
         prepare() {
           const dir = mkdtempSync(path.join(os.tmpdir(), "opencode-bench-run-"))
           temporary.add(dir)

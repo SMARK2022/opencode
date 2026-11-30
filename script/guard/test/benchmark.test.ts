@@ -384,3 +384,26 @@ describe("基准报告的完成状态", () => {
     }
   })
 })
+
+test("dependency warmup completes before scenario CPU sampling", async () => {
+  let cpu = 0
+  const result = await runOnce({
+    label: "warm dependency fixture",
+    healthPath: "/health",
+    start: () => Bun.spawn([
+      process.execPath, "-e",
+      'const s = Bun.serve({hostname:"127.0.0.1",port:0,fetch:()=>new Response("ok")});' +
+        'console.log("opencode server listening on http://127.0.0.1:"+s.port)',
+    ], { stdout: "pipe", stderr: "inherit" }),
+    warm: async () => { cpu += 1000 },
+  }, async () => {
+    const prepared = cpu
+    cpu += 10
+    return { prepared }
+  }, 5000, {
+    rssMb: async () => 1,
+    cpuMs: async () => cpu,
+  })
+  expect({ cpu: result.cpuMs, prepared: result.extra?.prepared })
+    .toEqual({ cpu: 10, prepared: 1000 })
+})

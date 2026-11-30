@@ -1,10 +1,10 @@
 # Canonical Implementation Plan: Compaction 缓存前缀复用
 
-> Status: implementation-audited
+> Status: approved
 >
-> Revision: R7
+> Revision: R8
 >
-> Approved revision: R7
+> Approved revision: R8
 >
 > Audit mode: full-scope
 >
@@ -12,11 +12,11 @@
 >
 > Implementation allowed: no further material changes without revision or rework
 >
-> Last updated: 2026-11-30
+> Last updated: 2026-12-01
 >
 > Fixed baseline: `4a160bef087afeb8261a0369ae1acee1215e9c68`
 
-本文件是本项目唯一方案。旧 `cached-context-compaction` PR 和其他模板、归档方案不属于本项目。当前 R7 按用户明确的选定前缀和 85% 请求前缀验收设计，旧批准不适用于本轮。生产代码新增行数与删除行数之和相对固定基线不得超过 400。
+本文件是本项目唯一方案。旧 `cached-context-compaction` PR 和其他模板、归档方案不属于本项目。当前 R8 保留完整前缀方案，只修新增手动准备的多余查询、同步既有投影断言，并增加用户要求的线上依赖已加载对照；批准前不可修改仓库实现。生产代码新增行数与删除行数之和相对固定基线不得超过最新授权的 420。
 
 ## 1. Verbatim Requirement
 
@@ -90,7 +90,27 @@
 
 > 先审计，审计完没问题，Commit Commit完之后进行HTTP测试以及Push，也就是先Push，Push的同时它会进行preflight，同时在本地进行HTTP加API测试就OK了。
 
+R8独立实现审计通过后，本次提交被权限检查以先前单次授权已使用为由拒绝；未执行提交。随后用户对以下操作明确选择“授权本轮提交与推送 (Recommended)”：
+
+> 是否授权提交当前已审计的 R8 改动，并普通 Push 触发 preflight，同时运行本地完整 HTTP/API？若 preflight 通过，再普通 Push 发布同一候选；全过程保留 hooks，不 force push。
+
+该授权只覆盖当前本任务7个改动文件及同一候选的上述推送流程，其他人的暂存内容保持。
+
 提交门禁报告 `prompt.ts` 净增 106 行超过单文件 100 行后，用户选择“允许现有规模例外 (Recommended)”。授权仅使用已有 `Guard-Allow-Large` 提交说明，保留已审计的生产增删 398 行；Guard 规则及 hooks 保持。
+
+线上发现两处实际失败后，用户选择“追加两项复审 (Recommended)”，授权再进行一轮完整方案审计和一轮完整实现审计；当时400行、测试新增不超过9个、Guard和性能阈值保持不变。新增方案审计额度已用于R8第八轮，实现复审额度已用于R8第五轮；最新生产上限420见后续原话。
+
+用户随后强调：
+
+> 有个问题，如果有退化的话，那说明你的问题，而不是基线的问题。所以如果是你新引入的问题，你应当检查并且调整。如果不是你引入的问题，那按理来说它不会发生退化。
+
+用户选择“手动也保持完整前缀”，随后更新预算与证明要求：
+
+> 最多一共给你420行的预算。我认为当前进行compaction的时候应该很清晰很简单呐，就是直接复用system那条路线不就OK了吗？你非得去搞那么麻烦干什么？当然，如果这个东西它真的有退化，那我能够去接受必要的退化。但我不是能够特别接受那种，你没有考虑详细清楚，但是就引入了一些额外的不该有的这种退化。我觉得你应该是把逻辑搞复杂了。按照正确的逻辑的话，我不认为当前会有这么大的一个问题。
+
+> 然后与此同时冷启动的话，我能够理解说整体的这个system的加载会造成退化。但你如果说这部分加载会造成退化，那请你证明，去掉对应的依赖之后，你的所设计的各类东西是没有任何的退化。否则我仍然只能认为你所引入的逻辑产生了退化。
+
+因此先做基线/候选与冷依赖/已加载依赖的匹配对照，区分必要初始化成本和新增组装成本。该归因实验不授权移除生产依赖、跳过引用、修改 Guard、修改性能阈值或跳过 push hook。手动和自动的完整前缀要求保持。
 
 本轮 GOAL 原文还明确最终交付：
 
@@ -116,14 +136,15 @@
 | R2 | 只修请求组装以复用缓存前缀：“仅实现Compaction的缓存命中”“附加在整个Messages的末尾进行请求”。 |
 | R3 | 其余既有行为保持：“之前所有内容都不变”“保留成之前那一套逻辑”。 |
 | R4 | 临时请求消息自然结束：“这个消息它不需要去落库”“测试文件你不需要去约束什么什么消失”。 |
-| R5 | 生产增删合计 <=400：“修改生产代码行数控制在400行以内”。 |
+| R5 | 生产增删合计 <=420，最新原话：“最多一共给你420行的预算”。 |
 | R6 | 禁止附加策略：“不要实现任何用户没有要求你增加的各种各样的分支逻辑”。 |
-| R7 | 沿用测试和夹具：“不允许新增测试和测试文件，可以改基线”。 |
+| R7 | 优先沿用既有测试；最新上限为“整体测试数量增加不得超过9个测试”，断言保持克制。 |
 | R8 | 完整 messages 前缀保留：“一组messages在进行compaction的时候，前缀全部都是保持的”“compaction逻辑下不要进行这种裁切”。 |
 | R9 | 复用正常组装，无新存储：“不需要额外新建变量来储存，让compaction的组装逻辑遵从正常的messages组装逻辑即可”。 |
 | R10 | 用户更换 agent/model 时不要求缓存命中：“当然用户更换了agent和模型咋补要求”“则不要求”。 |
 | R11 | 沿用选定边界，仅上传其前缀：“选完 tail start ID 之后，那这个 tail start ID 之前的所有消息都要包含”。 |
 | R12 | 约 600K 模拟会话自然触发自动压缩，请求前缀可复用比例 >=85%：“或者说百分之八十五”；用户明确选择“请求前缀可复用比例”。 |
+| R13 | 手动也保持完整前缀；修复自己引入的多余成本，并用依赖已加载的对照证明剩余逻辑没有未解释退化。原话：“去掉对应的依赖之后，你的所设计的各类东西是没有任何的退化”。 |
 
 ## 2. Explicit Non-Goals
 
@@ -132,7 +153,7 @@
 - 不添加摘要格式门禁、补交摘要、重试次数、缩窗重试、兼容开关或新成功出口。
 - 不为临时指令分配持久消息 ID、写数据库、发布业务事件、注册清理或建立跨请求状态。
 - 不新增“消息消失”、落库、清理、取消、OAuth、异常输入等测试要求或断言；原有无关断言保留。
-- 不修改 Guard、CI、SDK、HTTP、存储 Schema、插件 hook Schema，也不搬入上游其他压缩改造。
+- 不修改 Guard 判定规则、现有预算数值、CI workflow、SDK、HTTP、存储 Schema、插件 hook Schema。只为 R13 在既有基准夹具增加同预算暖机对照；原冷启动场景和失败判定保留。
 - 不改普通工作请求的业务判断，不顺带清理邻近代码，不以改写排版、加长代码行来降低行数。
 - 不保存 lastRequest/lastMessages，不增加缓存槽、跨请求数组或用于模型/agent 切换的判断开关。切换例外约束验收范围，不形成新运行时分支。
 
@@ -153,8 +174,8 @@
 
 | Evidence | Relevance | Evidence class |
 | --- | --- | --- |
-| `core/src/session/compaction.ts:171-194,233-255` | 原 selector 计算 head/recent，当前候选上传完整 request.messages，尚未应用边界；下文包路径均以 `packages/` 为前缀。 | observed |
-| `core/src/session/runner/llm.ts:226-235,343-416,819-864` | 正常请求及手动准备；手动当前传空 notice，普通请求已有 notice producer。 | reachable |
+| `core/src/session/compaction.ts:171-194,233-255` | 历史中间候选证据：原 selector 计算 head/recent，曾上传完整 request.messages；当前已有 retained 边界。下文包路径均以 `packages/` 为前缀。 | observed |
+| `core/src/session/runner/llm.ts:226-235,343-416,819-864` | 历史中间候选证据：手动曾传空 notice；当前已共用正常 system 准备。 | reachable |
 | `core/src/session/runner/to-llm-message.ts:152-240,281-315` | 正常消息转换的唯一实现，包括工具结果、媒体、原摘要与当前正常 decide 选择。压缩复用该结果，不再选择第二遍。 | reachable |
 | `opencode/src/session/compaction.ts:289-309,352-398,496-623,625-704,855-884` | V1 选窗、插件、摘要模型、processor 和 run/process 两层入参。 | reachable |
 | `opencode/src/session/prompt.ts:1602-1619,2134-2296,2359-2369` | 两处生产 run 调用；普通请求已经持有工作 agent、system、工具与消息块。 | reachable |
@@ -175,6 +196,11 @@
 | `opencode/src/session/prompt.ts:1719-1788,2194-2230,2303-2378,2455-2460` | 消息装饰、完整转换块、日期更新和末尾附加内容；本轮恢复普通装饰路径的原位置和 dirty boundary。 | reachable |
 | `opencode/test/lib/llm-server.ts:671-719,743-753` | 已有匹配回复及完整 HTTP 请求捕获，不需要新测试服务器。 | observed |
 | `D:/Temp/opencode/compaction-r6-probe.ts`、`compaction-v1-probe.ts` | 仅临时脚本/内存投影；R7_PROBE 仅为临时脚本开关，Git 实测本轮候选 399 行。小规模前缀对照及插件插入问题的 red/green 见第 18 节。 | observed |
+| `opencode/src/session/session.ts:523-526`、`core/src/session/info.ts:22-190` | `get` 默认投影请求用量；新手动 prepare 只消费基础 Session 信息，已有 `request:false` 能避免无用的统计查询。 | observed |
+| `opencode/src/session/message-v2.ts:1726-1799`、`core/src/session/compaction-boundary.ts` | manual 只消费 proof.boundary，完整 proof 还读取并压缩全部窗口行；改用相同 `CompactionBoundary.latest` 和相同 JSON 编码。 | reachable |
+| `core/test/session-runner-message.test.ts:258-332` | 线上失败为既有完整 system 消息断言缺少现在保留的 ID；单例已实际 red。 | observed |
+| `script/guard/bench/harness.ts:188-240`、`opencode.ts:323-335,431-491`、`budgets.ts:18-41` | 原 A/B 各样本启动新进程；添加单独暖机样本前准备步骤，不改变冷样本采样或任何预算数值。 | observed |
+| `D:/Temp/opencode/compaction-causal-probe.ts`、`compaction-r8-probe.ts` | 复用既有真实手动入口做匹配诊断；R8 候选及计量夹具仅在 TEMP 内存验证。 | observed |
 
 ## 5. Current Behavior
 
@@ -183,9 +209,9 @@ Harness 触发 -> 私有文本序列化/摘要请求重建
             -> LLM 输出文本 -> 原摘要、留尾与收尾
 ```
 
-固定基线的 Core 摘要请求没有继承工作 system/tools，V1 使用专用 compaction system；两代都把原历史压平成文本并再次截短上传工具结果。当前工作区候选改用正常结构化 messages，但误将整个活动窗口上传，包含本应保留的 tail。手动准备仍漏掉部分正常 system/tools 字段。
+固定基线的 Core 摘要请求没有继承工作 system/tools，V1 使用专用 compaction system；两代都把原历史压平成文本并再次截短上传工具结果。已提交候选使用正常结构化前缀和原选界，并恢复正常 system/tools 字段；本轮保留这些行为。
 
-固定基线的自动压缩隔离用例经正常 SessionPrompt 连续追加，工作请求估算输入为 55,478；摘要输入与之仅有 1 个估算 token 的共同前缀。当前候选的 Core 手动隔离用例则多上传五条 tail 消息。两种错误都出在摘要请求组装，不在缓存服务或传输层。
+固定基线的自动压缩隔离用例经正常 SessionPrompt 连续追加，工作请求估算输入为 55,478；摘要输入与之仅有 1 个估算 token 的共同前缀。曾出现的整窗上传及手动字段遗漏已经修正，证据保留于审计记录。当前新手动准备额外读取了不消费的请求统计和完整窗口 proof；TEMP 实测请求统计查询约44ms，已有基础信息读取约0.6ms。冷启动的正常 system/引用服务初始化另外存在，不能将全部性能差额归于这一项。
 
 临时模型请求本来就不是用户消息入箱入口。原 marker、摘要、用量、memento、file evidence、Context Epoch 和失败处理保持其既有 owner。
 
@@ -209,9 +235,10 @@ Harness 触发 -> 私有文本序列化/摘要请求重建
 | I2 | 同一 agent/model 下，摘要输入是正常组装结果中原选界之前的完整连续前缀，再追加末条压缩指令。前缀内的角色、顺序、正文、工具调用/结果、媒体和已有更新保持；工作 system/tools 同样复用。 | R2/R8/R9/R11 | 既有入口比较选定的完整前缀及长工具输出 |
 | I3 | 沿用原 selector 的预算、选界、留尾表示、收尾、失败和取消路径。选界决定上传范围；禁止对该范围内的正常消息再次压平、裁短工具结果或替换媒体。 | R3/R8/R11 | 原自动、手动及重复压缩用例 |
 | I4 | 新行为仅为请求值的构造；无新增持久化、清理、格式检查和恢复分支。 | R4/R6 | 差异审阅；不新增生命周期断言 |
-| I5 | 生产增删 <=400；每个改动意图及改动断言都能对应第 1 节原话。 | R5/R6/R7 | diff 统计和逐 hunk 对照 |
+| I5 | 生产增删 <=420；每个改动意图及改动断言都能对应第 1 节原话。 | R5/R6/R7 | diff 统计和逐 hunk 对照 |
 | I6 | 用户切换 agent/model 后沿用正常请求的新组装结果，不保存旧请求以强行命中。 | R9/R10 | 原切换用例继续验证正常行为，不新增跨模型命中断言 |
 | I7 | 同一 Session 正常追加至约 600K tokens 并自动压缩，压缩请求与紧邻的上一轮实际工作请求具有至少 85% 的连续共同输入前缀；按输入规模计量，分母包含末尾压缩指令。 | R12 | 改造既有自动压缩集成用例，在线上 CI 验收 |
+| I8 | 不增加准备阶段不消费的查询；依赖已加载后的剩余成本须用同机、同输入条件的 A/B 数据核对，原冷启动结果继续报告。 | R13 | 线上 compact 与 compactWarm；暖机完成后才采样的单个确定性夹具测试 |
 
 ## 8. First Divergence and Root Cause
 
@@ -219,9 +246,10 @@ Harness 触发 -> 私有文本序列化/摘要请求重建
 | --- | --- | --- | --- |
 | I2 | Core 在 `.stream(LLM.request(...))` 重建摘要请求，丢掉工作 system/tools。 | Core compaction | `compaction.ts:303-310` |
 | I2 | V1 使用 compaction agent 的 system 和空工具表。 | V1 compaction 请求组装 | `compaction.ts:599-605`；`llm/request.ts:68-75` |
-| I2/I3 | 当前 Core/V1 在追加模板时忽略已有选界，把保留 tail 一起上传。 | 两处 compaction | Core `compaction.ts:233-255`、V1 `compaction.ts:495-499,545-558`；Core 真实手动入口隔离检查已红。 |
+| I2/I3 | 中间整窗候选曾在追加模板时忽略已有选界，把保留 tail 一起上传；目标必须消费原 retained/replay 边界。 | 两处 compaction | Core `compaction.ts:233-255`、V1 `compaction.ts:495-499,545-558`；Core 真实手动入口隔离检查已红。 |
 | I2 | 固定基线 V1 在选定 head 上使用专用 transform/serialize/truncate，改变正常请求表示。 | V1 compaction 与 prompt 准备边界 | 固定基线自动压缩请求共同前缀比率 0.0027%；正常路径与摘要的消息生产者不同。 |
 | I2 | Core 手动 system 使用空 notice；V1 手动使用 marker 的 tools/格式，未继承真实工作用户的格式准备。 | runner/prompt 请求 producer | Core `runner/llm.ts:832-836`；V1 `prompt.ts:1621-1663`；既有手动 HTTP 用例的格式夹具实际缺 StructuredOutput 定义。 |
+| I8 | 新手动 callback 调用默认 `sessions.get` 生成未使用的请求账本投影；只取 boundary 却构建整个窗口 proof。 | V1 新增 manual prepare | `session.ts:523-526`、`message-v2.ts:1726-1799`；TEMP 分段计时把约44ms 定位到 Session.get，改用已有基础读取后约0.6ms。 |
 
 本轮已经执行 red-capable 的真实入口隔离 probe；没有运行真实付费模型或 Benchmark。先修复 messages 的生产和交付，再复用原适配器发送，不在协议层补偿被裁掉的正文。
 
@@ -234,6 +262,8 @@ Harness 触发 -> 私有文本序列化/摘要请求重建
 | 工作 system 和工具定义 | 现有 runner/prompt 与其 producer | 复用已有值或已有准备函数，不保存上一请求，不造缓存状态。 |
 | 临时摘要指令 | 两处 compaction 请求组装 | 构造最后一条 user 消息。 |
 | 协议编码、摘要收尾 | 现有 LLM/processor/event owner | 沿用原路径。 |
+| 请求统计与边界读取 | 现有 Session.get / CompactionBoundary | 新手动调用只读其消费的数据，复用既有接口，不改变数据来源和写入。 |
+| 冷/暖配对与指标计量 | 既有 benchmark Target/runOnce 和场景夹具 | 增加受控暖机样本；应用不承担测量、预热或缓存责任。 |
 
 ## 10. Single Approved Primary-Path Design
 
@@ -273,7 +303,7 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 
 自动 callback 复用当前已有 system/tools/user/agent；当前工作请求的 near-overflow/MAX_STEPS 消息从已有 `modelMsgs` 的正常末尾交付，原转换块数量及原更新数量给出该末尾位置。MAX_STEPS 的原追加移到当前 `modelMsgs`，发送内容不变，不增加快照变量或跨请求状态。压缩对其使用相同位置规则；手动没有进行中的工作轮，不重建过去轮次的临时状态。
 
-手动 callback 仍在原 exclusive 内使用原 SessionTools、environment、instruction、skills/MCP producer；从真实工作 user 交付其 tools/system/format。已有 json_schema 分支继续使用 `createStructuredOutputTool` 及原 system 指令；摘要执行仍归原 processor，不增加新的工具执行、格式校验或重试。
+手动 callback 仍在原 exclusive 内使用原 SessionTools、environment、instruction、skills/MCP producer；从真实工作 user 交付其 tools/system/format。Session 基础信息通过已有 `sessions.get(sessionID, { request:false })` 读取，消费者只使用 id/permission 等原字段，不查询或发布请求用量。边界使用同一数据库上的 `JSON.stringify(CompactionBoundary.latest(sync, sessionID) ?? null)`，与原 proof.boundary 同源同编码；messageIDs 继续取当前 request.messages。已有 json_schema 分支继续使用 `createStructuredOutputTool` 及原 system 指令；摘要执行仍归原 processor，不增加新的工具执行、格式校验或重试。
 
 删除 `compaction.ts` 仅供上传的 serialize、truncate、400/2000 字符常量和媒体占位路径。正常准备后的选定前缀直接交给原摘要 processor，再追加最后一条 user。marker、memento、replay、留尾及结果收尾保持原路径。
 
@@ -287,15 +317,24 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 
 只构造新的请求数组；不走 session.updateMessage、Prompt admission 或事件发布。没有需要实现的“消失”步骤，也没有相应测试任务。
 
+### 10.5 成本归因对照
+
+应用仍走同一正常 system/tools 准备路径，不修改共享 SystemPrompt、LocationServiceMap、插件或 Reference 生命周期，不使用配置为空的捷径。完整保留原 cold `compact` 基准、现有阈值和所有其他场景。
+
+既有基准增加一个 `compactWarm` 对照，直接复用 `compact` 场景和同一个预算数组。每一侧仍从原相同种子启动独立进程；在计时及 CPU/RSS 初值采集前，先在对应长会话完成同一条普通模拟模型请求，再调用原 summarize。两侧都多出相同的一轮历史，不能把冷暖绝对差额直接等同于唯一 system 成本；线上暖机 A/B 用于检查新组装逻辑的剩余退化，源头分段计时用于归因。
+
+测量器只增加可选 `Target.warm(base)` 准备步骤，位于原 waitHealthy 后、场景采样前。只有新增对照提供该步骤，原冷场景保持原路径。步骤使用已有普通 prompt 和回复检查，不删除依赖，不冻结生产请求，也不修改原失败出口。新增一个确定性单元用例，以虚拟 CPU 计数验证预备步骤发生在初值采样之前；只增加一个对象断言，不断言机器耗时。冷场景失败仍会使原 preflight 失败，不通过暖机场景替换它。
+
 ## 11. Secondary and Replacement Path Inventory
 
 | Path | Classification | Disposition |
 | --- | --- | --- |
 | 既有手动、自动、overflow 入口 | primary-contract branch | 原条件、触发和错误结果保留；仅参数准备变化。 |
 | 原 provider 重试、空摘要处理、失败/取消收尾 | existing compatibility / primary-contract branch | 不修改。 |
+| 额外 compactWarm 基准 | diagnostic，测试夹具 | 只产出独立测量，原冷失败保持；不进入应用成功或失败路径。 |
 | 旧参数缺失回退、第二个摘要模型路径、新裁剪/补交/格式门禁 | forbidden fallback | 不引入。 |
 
-新增替代成功路径 0；新增诊断分支 0。请求值投影不增加业务决策规则。
+新增替代成功路径0；应用诊断决策面0。新增暖机分支只在基准夹具中，测试不计入应用决策面；请求值投影不增加业务决策规则。
 
 ## 12. Workaround Deletion and Replacement
 
@@ -311,11 +350,12 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 | R4 | 请求数组局部构造 | diff 确认无额外持久化/清理；不新增测试断言 |
 | R5 | 第 15/19 节文件及总差异 | 相对固定基线统计新增+删除 |
 | R6 | 仅第 10 节数据传递和投影 | 每 hunk、每改动断言对照原话 |
-| R7 | 只调整既有四个测试文件 | 用例数、测试文件数不增加 |
+| R7 | 沿用现有文件；新增一个计量单元用例及一个暖机基准场景 | 按保守口径新增2项，低于9项；不新增文件 |
 | R9 | 共享正常组装 owner，当前调用的 prepare | diff 检查无新 lastRequest/缓存状态，原正常请求回归保持 |
 | R10 | 原当前 agent/model 选择 | 缓存对照固定相同选择；原切换用例保留，不增加切换检测 |
 | R11 | 原 selector -> 正常消息投影中的选定前缀 -> 末尾压缩指令 | 既有留尾用例对照实际摘要请求，tail 继续按原逻辑保留 |
 | R12 | 同一 Session 正常追加 -> 自动压缩 -> 既有 HTTP 捕获 | 约 600K 输入，按连续相同输入前缀的规模断言比例 >=0.85 |
+| R13 | 新手动 prepare 的基础 Session/边界读取；既有基准的冷暖匹配对照 | 精确回复和留尾回归；线上冷/暖 A/B 与其他原场景原样报告 |
 
 ## 14. Reverse Traceability
 
@@ -328,6 +368,8 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 | buildPrompt 只生成末尾压缩消息 | “附加在整个Messages的末尾”“保留成之前那一套逻辑” / R2/R3/R8 | 原 history 字符串导致重建前缀；旧滚动摘要材料继续位于末条消息，不能因正常窗口省略 checkpoint 而丢失。 |
 | Core system 消息保留已有源 ID | “tail start ID 之前的所有消息都要包含” / R11 | 其他有内容的首转换块已有 ID，system 是当前缺口；保留原 ID 以映射既有边界，不新增状态或协议字段。 |
 | 复用已有 notice/format 准备规则 | “遵从正常的messages组装逻辑” / R9 | 当前手动候选遗漏真实正常 producer 的输出；仅复用该规则，不创建第二个权限或格式策略。 |
+| 只读所需 Session 字段与边界 | “额外的不该有的这种退化” / R13 | 当前调用额外生成未消费的账本投影和消息 proof；已有 get 选项和边界 owner 足够，不新增数据源。 |
+| 单独的暖机 A/B 及采样前 hook | “去掉对应的依赖之后” / R13 | 原基准每次新起进程，只能观察冷启动；增加对照而非覆盖原冷结果，复用同一场景、数据种子、阈值与统计方法。 |
 
 除此之外的接线、判断、配置、状态、校验或测试要求都没有本项目授权，不能以“顺便”“审计要求”加入。
 
@@ -336,16 +378,21 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 | File | Change | Expected additions + deletions |
 | --- | --- | --- |
 | `packages/core/src/session/compaction.ts` | 原选界交付 retained IDs，取原正常前缀后追加模板；原 recent 表示保持 | 43（隔离候选） |
-| `packages/core/src/session/runner/llm.ts` | 手动正常转换及 system/tools，共用原 notice 生成 | 66（隔离候选） |
+| `packages/core/src/session/runner/llm.ts` | 手动正常转换及 system/tools，共用原 notice 生成 | 65（隔离候选） |
 | `packages/core/src/session/runner/to-llm-message.ts` | system 首块保留已有消息 ID | 4（隔离候选） |
 | `packages/opencode/src/session/compaction.ts` | prepare 交付正常来源和原 retained/replay ID；删除私有上传 serializer | 128（隔离候选） |
-| `packages/opencode/src/session/prompt.ts` | 按完整正常投影定位原边界，复用工作准备，恢复原正常装饰位置 | 158（隔离候选） |
+| `packages/opencode/src/session/prompt.ts` | 按完整正常投影定位原边界，复用工作准备；只读取手动准备实际需要的元数据和边界 | 158（隔离候选） |
 | `packages/core/test/session-compaction.test.ts` | 只同步末尾模板；恢复仅因中间 recent 表示变化而改动的断言 | 仅既有用例 |
 | `packages/core/test/session-runner.test.ts` | 原手动/自动用例观察选定的正常前缀及末尾指令，保留原结果 | 仅既有用例 |
 | `packages/opencode/test/session/compaction.test.ts` | 原输入夹具使用正常转换；更新旧压平/占位/裁短预期，保留结果回归 | 仅既有用例 |
 | `packages/opencode/test/session/prompt.test.ts` | 原手动入口核对正常 system/tools/格式，原自动入口承接 600K/85% | 仅既有用例 |
+| `packages/core/test/session-runner-message.test.ts` | 同步现有完整 system 投影断言中的原消息 ID | 6；既有用例，断言数不变 |
+| `script/guard/bench/harness.ts` | 可选暖机准备步骤位于正式采样之前 | 2 |
+| `script/guard/bench/opencode.ts` | 同场景的暖机对照，预备一轮真实普通请求 | 5 |
+| `script/guard/bench/budgets.ts` | 新对照引用原 compact 预算数组，现有数值不改 | 3 |
+| `script/guard/test/benchmark.test.ts` | 验证预热在 CPU 初值采样前完成 | 23；新增1用例、1对象断言 |
 
-隔离候选经 Git 逐文件实测增删合计 399 行，包含从固定基线保留的全部改动；该数字是预算证据，尚未代表实施或放行。实施继续以实际 Git diff 验证，不能压长行、缩小前缀要求或移动基线。
+应用生产差异为398行；把三个基准执行文件也保守计入则共408行，低于420。统计包含从固定基线保留的全部改动，不代表实施放行。所有文件已存在，不扩展业务接口、CI workflow 或共享 Location 初始化。
 
 ## 16. TDD Behavior Slices
 
@@ -357,10 +404,12 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 | 2 | Core `SessionV2.compact`、原自动压缩用例 | 固定 agent/model，比较选定前缀的角色与正文；基线压平、当前候选多上传 tail 均不能通过。 |
 | 3 | V1 service 原捕获用例 | 原版丢角色、媒体并截短工具输出；改为正常模型消息与末条指令，保留原摘要/留尾结果断言。 |
 | 4 | V1 `prompt.test.ts` 既有 manual/auto compaction 用例 | 手动夹具承接 json_schema 和插件前插消息，沿用原 system/tools/正常前缀断言；自动用例经正常追加验证约 600K/85%，保留结果与留尾观察。 |
+| 5 | Core 既有 top-level message 投影用例 | 线上及本地已因缺 system.id 而 red；只同步同一个完整对象预期，TEMP 下14个原投影用例通过。 |
+| 6 | 导出的 runOnce 计量入口 | TEMP 下不提供 warm 支持时 prepared=0，单个对象断言 red；支持采样前 warm 后，全文件18个用例通过。 |
 
 第 4 片继续使用现有真实入口及完整 HTTP 请求字段。长工具正文仍在原 service 用例观察，原重复压缩用例保留 summary/recent 合并材料。撤回依赖整窗上传的断言：tail 中的最新用户、工具或刚完成回复不再被要求同时出现在摘要输入中。保留原摘要结果、留尾、重复压缩和错误语义观察；不新增 decide 专用用例。
 
-只改上述行为敏感的预期，不增加“提示词不落库/消失”的断言，不增加新用例或文件，不将旧实现中不存在的假想错误写进测试。
+只增加上述一个计量用例和一个明确请求的暖机基准场景；不新增测试文件，不增加“提示词不落库/消失”的断言，不将假想错误写进测试。
 
 ### 600K 前缀验收
 
@@ -411,6 +460,9 @@ R7 的同一小规模自动用例也已重跑：1 pass / 0 fail、13 expect、4.
 | `bun typecheck` | 分别在 `packages/core`、`packages/opencode` | 类型与所有调用点 |
 | `bun run script/httpapi-exercise.ts --mode effect --fail-on-missing --fail-on-skip` | `packages/opencode` | 按最新顺序在 Commit 后与 Push/preflight 并行，原摘要成功断言保持 |
 | `git diff --check`、固定基线的五文件 `git diff --numstat` | 仓库根目录 | 空白问题和生产增删总量 |
+| `bun test --timeout 30000 --only-failures test/benchmark.test.ts` | `script/guard` | 原计量、失败判定与新增暖机采样边界 |
+| `bun run test test/session-runner-message.test.ts` | `packages/core` | 同步原 system 完整对象预期，其他投影用例保持 |
+| `git push origin dev1-smark` | 仓库根目录 | 原pre-push启动线上A/B；保留cold、增加compactWarm并复用同一预算，其他场景保持 |
 | 逐 hunk / 改动断言对照第 1 节 | 差异审阅 | 无用户原话依据的增量删除 |
 
 全量、重型门禁与 600K 验收继续交给现有线上 preflight。按最新原文先独立实现审计，再 Commit，随后 Push 触发 preflight，并行本地完整 HTTP/API。Windows 完整 HTTP 测试使用已有环境入口 `TMPDIR=D:/Temp/opencode`。用户选择请求前缀可复用比例，因此沿用既有模拟 HTTP 夹具和 CI 测试命令，不新增真实模型调用、密钥配置或 CI 工作流。
@@ -421,18 +473,18 @@ R7 的同一小规模自动用例也已重跑：1 pass / 0 fail、13 expect、4.
 | --- | --- |
 | 新增/删除生产文件 | 0 / 0 |
 | 修改生产文件 | 5 个，限第 15 节；新增触碰 to-llm-message.ts 的现有 system ID 字段 |
-| 生产总差异 | 新增+删除 <=400，空行、注释、import、移动及格式调整均计入 |
-| 测试 | 修改 4 个已有文件；不新增用例/文件；只改本需求涉及的预期 |
+| 生产总差异 | 新增+删除 <=420，空行、注释、import、移动及格式调整均计入 |
+| 测试 | 修改已有测试文件；新增1个计量用例和1个暖机基准场景，不新增文件，合计低于9项 |
 | 生成文件、配置、迁移、依赖 | 0 |
 | 文档 | 仅本 canonical plan |
 
-统计针对固定基线与最终候选，涵盖全部本项目提交及未提交差异，不能拆提交规避。超出 400 必须先缩减方案；不能扩大授权、压缩代码行或更改统计口径。沿用用户此前的行宽要求：新增内容每行平均长度不得超过旧完整文件平均长度的 1.2 倍，空行和注释计入。
+统计针对固定基线与最终候选，涵盖全部本项目提交及未提交差异，不能拆提交规避。超出 420 必须先缩减方案；不能扩大授权、压缩代码行或更改统计口径。沿用用户此前的行宽要求：新增内容每行平均长度不得超过旧完整文件平均长度的 1.2 倍，空行和注释计入。
 
 ## 20. Real Risks and Open Decisions
 
-没有待用户决定的新产品规则。隔离实验已覆盖原始症状、选界交付、正常手动字段、日期/decide 回归及小规模自动前缀比例；600K 终态证据仍须由线上 CI 提供。私有类型和最终行数继续由实施 typecheck 与 Git 检查核对。
+没有新产品规则。当前单例计时只用于定位多余工作，不能证明统计上的“无任何退化”。本轮仍须取得线上同机配对冷/暖结果和其他原场景结果，完整报告原始数值；任何未解释的剩余退化继续返工。用户有条件接受必要的 system 冷加载成本，不等于已经接受具体结果，也不授权改变原性能阈值或绕过 hook。
 
-用户已授权第七轮完整方案审计。N-03 已由第 1 节最新原文确定：先审计，审计通过后 Commit，随后 Push 触发现有 preflight，并行运行本地 HTTP/API；全部通过再作最终验收。不修改 Guard 或 hook 规则。
+用户已追加授权一轮完整方案审计和一轮完整实现审计。N-03 已由第 1 节原文确定：先审计，审计通过后 Commit，随后 Push 触发现有 preflight，并行运行本地 HTTP/API。原冷场景若仍触发 gate，原样保留失败并报告具体成本；不得自行修改规则或绕过 hook。
 
 原 overflow 路径是真实可达入口。完整正常前缀加模板仍受原模型输入上限约束；本方案保留原预算和失败出口，不能为凑入窗口恢复本轮明确禁止的裁短、缩窗重试或自动换模型。正常适配器的协议编码与缓存标记位置仍按原规则执行，Compaction 不增加协议层补丁。
 
@@ -448,7 +500,7 @@ R7 的同一小规模自动用例也已重跑：1 pass / 0 fail、13 expect、4.
 
 独立审计只接收用户原文、本文路径、仓库根目录和 plan 模式，完整重建当前路径。每个阻断意见必须说明对应原话、实际源代码、基线行为和本方案引入的具体后果。用户没有要求的新业务规则、边界判断和生命周期测试不能借审计进入范围。
 
-审计同时检查需求完整性与越界：只有请求组装和直接必需的数据传递可以变化；生产总差异 <=400；不改变既有压缩决策；不添加摘要格式门禁、重试、切片策略或替代成功路径。临时消息自然不入库，不为此追加测试。新增无原话依据的限制、处理或断言应要求移除。
+审计同时检查需求完整性与越界：应用只改变请求组装和直接必需的数据传递，测试夹具仅支持用户要求的成本归因；保守计算应用与基准执行代码总差异 <=420。不改变既有压缩决策，不添加摘要格式门禁、重试、切片策略或替代成功路径。原冷基准、数值预算和失败判定不变。临时消息自然不入库，不为此追加测试；无原话依据的限制、处理或断言应要求移除。
 
 ## 22. Revision Delta and Plan Audit Record
 
@@ -461,6 +513,7 @@ R7 的同一小规模自动用例也已重跑：1 pass / 0 fail、13 expect、4.
 | R5 | §10、16、22-24 | B-02：明确 Core 原合并材料同时包含 checkpoint.summary 与 checkpoint.recent；两者只移至末条压缩消息，不新增字段、历史源或存在性检查。原重复压缩断言继续覆盖两份材料。 |
 | R6 | §1、3-20、22-24 | 纳入原选界前缀及模拟 600K/85% 验收；取消整窗上传，恢复 Core 原 recent 表示及 V1 普通装饰位置，移除 workingMessages 包装。Core 在现有 system 字段保留源 ID；V1 prepare 交付原 head。B-01 共用原 notice；B-02 按正常位置交付当前末尾消息；B-03 复用真实工作 user 的 tools/system/format。隔离候选生产增删 400 行，小规模原始症状已 red/green；600K 留在线上。追加一轮实现复审已获授权。 |
 | R7 | §4、10、14-16、18、20、22-23 | B-04：撤掉非 head ID 判界，改为原 retained/replay ID 的正向定位；插件前插消息在正常前缀中自然保留。原选择、投影和收尾不变，无兼容分支。既有手动用例原前缀断言已隔离 red/green；生产候选 399 行。N-03 的候选提交/线上验收顺序等待流程授权。 |
+| R8 | §1-21、23 | 用户要求手动完整前缀、上限420行及排除依赖冷加载后的性能证明。新手动准备改用已有基础 Session 读取和原边界 owner，同步既有 system.id 断言；原冷基准之外增加同预算暖机对照和一个计量用例。应用398行，含基准执行代码保守408行；原Guard判定与数值预算保持。 |
 
 | Round | Audited revision | Full scope? | Findings | Result | Invocation |
 | --- | --- | --- | --- | --- | --- |
@@ -685,9 +738,149 @@ R7 的同一小规模自动用例也已重跑：1 pass / 0 fail、13 expect、4.
 
 记录前已核对上述 plan blob 一致；本次只记录审计结论及批准元数据，不修改设计。
 
+### 第八轮完整方案审计
+
+Audited revision: R8。Full scope: yes。Invocation: `ses_dd2b69774ffebHSN9WXWuP0qV4`。本轮使用用户追加的方案审计额度，实现复审额度尚未使用。审计原文如下。
+
+```text
+## Blocking findings
+
+No blocking findings.
+
+## Non-blocking findings
+
+**N-04：部分证据描述仍停留在中间版本。**
+`docs/plans/compaction-cache-prefix.md:171-172` 仍写着“尚未应用边界”“手动当前传空 notice”。当前源码已包含 retained 边界和共用 system 准备，见 `packages/core/src/session/compaction.ts:262-267`、`packages/core/src/session/runner/llm.ts:836-840`。这些记录宜标为历史状态；R8 正文的目标和修改位置已经明确，此项不影响实施放行。
+
+此前的插件前插消息、手动 system/格式准备、末尾提醒交付问题保持已解决。R8 没有撤回这些修复。
+
+## Follow-up
+
+无新增 Follow-up。
+
+**R8 的性能验收仍属于本项目必需工作。** 已直接读取原始 benchmark artifact：R7 的 compact 场景确有 CPU **640 → 1020ms**、compactMs **325 → 537.4ms** 的退化。R8 的方案放行不将这项失败记为已解决；修复后的冷／暖配对结果仍按计划验收。
+
+## Rejected speculation
+
+- 不增加摘要格式门禁、补交、缩窗重试、备用模型或跨请求缓存。
+- 不增加临时提示落库、消失及清理断言。
+- 不增加摘要工具执行拦截：原 processor 在执行器调用前已有 summary 检查，见 `packages/opencode/src/session/processor.ts:715,1195-1197`。
+- 不将一般化的并发、异常输入或未来插件行为扩展为新修复要求。
+
+## Requirement and traceability coverage
+
+本轮覆盖完整 R8、原始需求、相对固定基线保留的全部改动，以及手动、自动、overflow、重复压缩和新增基准路径；同时核对了历史审计记录与 R8 Revision Delta。
+
+| 要求 | 审计结论 |
+|---|---|
+| Harness 控制压缩，末尾追加模板 | 两代均保留原摘要入口、文本消费与收尾。 |
+| 正常 system/tools 和完整选定前缀 | Core 使用正常 request；V1 通过正常转换及原 tail ID 定位连续前缀。上传专用压平和二次裁短被删除。 |
+| 原选界、留尾和滚动摘要 | 原 selector、预算及结果 owner 保持；前次 summary/recent 材料继续交付。 |
+| 手动准备减少无用查询 | `Session.get` 已有 `request:false` 接口；该路径消费者使用基础字段。见 `packages/opencode/src/session/session.ts:523-526`。 |
+| 边界读取保持语义 | 原 proof 的 boundary 就是 `JSON.stringify(CompactionBoundary.latest(...) ?? null)`；R8 直接复用同一 owner 和编码。见 `packages/opencode/src/session/message-v2.ts:1726-1730`。 |
+| 冷／暖性能归因 | 新暖机步骤位于采样前，复用原 compact 场景和预算；原冷场景、失败判定与清理路径保留。 |
+| 600K／85% 与测试敏感性 | 既有真实 SessionPrompt 用例按请求正文增长触发压缩，比较完整 HTTP 输入的连续前缀；能检出固定基线的历史压平问题。 |
+| 修改预算与测试数量 | 独立 Git 统计隔离候选：应用 **398 行**，基准执行代码 **10 行**，合计 **408/420 行**。计划新增一个计量用例及一个暖机场景，低于九项上限。 |
+
+本轮完成源码、隔离候选、原始性能 artifact 和只读 Git 核查；未重新执行测试。计划中的 R8 测试通过数字仍需在实际实现审计时核对，最终差异也须重新检查平均行长限制。
+
+## Primary-path and fallback verdict
+
+主路径保持：
+
+**正常请求组装 → 原选界对应的连续前缀 → 末条压缩指令 → 原摘要消费与收尾。**
+
+新增替代成功路径为 **0**，应用诊断决策面为 **0**。暖机逻辑只承担测试计量，不参与应用成功判定。
+
+计划级代码质量检查通过。R8 使用已有基础查询和边界接口删除未消费的工作，没有引入新的生产缓存、配置或恢复策略。新增测量能力对应用户明确要求的性能归因，原性能门禁保持有效。
+
+## Release verdict
+
+**APPROVE — R8，第八轮全范围方案审计通过。**
+
+放行仅绑定：
+
+- Canonical plan：`docs/plans/compaction-cache-prefix.md`
+- Plan blob：`828f12e42703ec051dfa9e33699baef448185eb1`
+- 固定基线：`4a160bef087afeb8261a0369ae1acee1215e9c68`
+
+本次放行允许实施该方案。最终完成仍须取得当前候选的独立实现审计、必要测试与类型检查、差异／均长核查，以及用户指定顺序下的 HTTP/API、线上 600K／85% 和冷／暖 preflight 结果。
+```
+
 ## 23. Implementation Evidence
 
-### Current R7 Implementation
+### Post-Commit Verification and Repair Investigation
+
+R7 已隔离提交为 `6c70a33070f4776b399b3eeb02e6fdf1bf6c119f`，仅包含本项目十个路径。普通 `git push origin dev1-smark` 经原 hooks 启动 preflight：<https://github.com/SMARK2022/opencode/actions/runs/46436461676>。preflight 未通过，远端 `dev1-smark` 仍为 `b532a24593275efb55850856375e51121ebc7215`；当前本地领先一个提交，未绕过门禁推送。
+
+- 提交后完整 HTTP/API：`D:/Temp/opencode/compaction-r7-postcommit-http.stdout.log:4037-4038`，225 pass、0 fail、0 skip、missing=0、extra=0、`HTTPAPI_EXIT=0`；stderr 为空。
+- 线上 opencode 全量通过，包含当前 CI 600K/85% 自动压缩用例；成功套件的原始数值未随失败日志 artifact 导出，不虚填比例。
+- 线上 Core 全量：1283 pass、9 skip、1 fail。`test/session-runner-message.test.ts:318` 仍预期不带 ID 的 `Message.system(...)`；当前正常 system 投影按 R7 保留 `id: msg_system`。本地只运行该既有用例已复现同一 red，0 pass、1 fail、899ms。修正应同步这一既有完整对象断言，不新增用例、文件或断言。
+- 性能 artifact：`D:/Temp/opencode/compaction-r7-bench/bench.json`，仅 compact 场景退化；30 对样本，CPU 中位数 640 -> 1020ms，compactMs 325 -> 537.4ms，p=9.313225746154785e-10。这是本次新增代码路径的成本，不调整比较基线、阈值或 Guard。
+- benchmark 走重启后的 `/session/{sessionID}/summarize` 手动入口。线上 extended 原始日志 `C:/Users/Lenovo/.local/share/opencode/tool-output/tool_22cdd0298001fO2hXRB3BJpg5m:10881-10906` 显示新请求在 processor 前启动 shell、watcher、project-copy refresh 和 Location 服务；processor 本身约59ms，旧请求约64ms。额外耗时位于新加入的正常请求准备。
+
+TEMP 单个既有用例诊断脚本：`D:/Temp/opencode/compaction-preparation-probe.ts`。仅内存加载改造现有 retained-window 用例，先直接写入原 seed，再调用真实手动入口，以对应重启后第一次压缩；未运行本地全量或重型 Benchmark。仓库生产和测试仍为已提交 R7。
+
+执行命令（cwd `packages/opencode`）：`bun test --timeout 30000 --only-failures --preload D:/Temp/opencode/compaction-preparation-probe.ts test/session/prompt.test.ts -t 'rebuilds a retained window after Compaction and its undo'`。冷调用正常准备约3932ms，进程 CPU user 907000us / system 2031000us；其中 references 初始化约2655ms。热调用约79ms。另一轮细分：LayerNode hoist/compile 约1.6ms，Location layer build 约3120ms；因此没有把代价归因于图编译。
+
+已核对的链路是新手动 prepare -> `SystemPrompt.environment` -> `Reference.Service.list` 的 `locations.get` -> 完整 Location graph 构造。`location-services.ts` 的 group 包含 ProjectCopy.refresh、Watcher、Runner 等；`Reference.list` 实际只读取已物化信息。Reference 同时接受配置和插件 transform，不能为性能直接跳过 reference 内容或另建未经验证的数据源。
+
+已排除的 TEMP 候选：将新手动准备中的工具、skills、environment、instructions、MCP 并行。现有用例仍通过，但冷准备约6832ms，CPU user 1500000us / system 2875000us，未减少产生的工作，因此不进入生产方案。该候选仅由临时环境 `COMPACTION_PREP_PARALLEL=1` 启用，没有仓库开关。
+
+R8 修复限定为新手动准备的多余统计/proof 查询，不更改共享初始化。原样保留正常 system/tools 和冷基准；再以独立暖机对照确认剩余成本。以下是已执行的隔离证据，最终仍须由同一候选线上 A/B 和完整原测试给出结论。
+
+### R8 Isolated Evidence
+
+`D:/Temp/opencode/compaction-causal-probe.ts` 在既有 retained-window/undo 用例中只改变临时夹具：相同8轮、每轮16K字符，种子预置相同Git上下文。`CAUSAL_SIDE=base` 从线上比较基线 `b532a24593275efb55850856375e51121ebc7215` 以内存方式加载本任务五个生产源；head 为已提交候选。warm 在独立会话完成同一条普通请求，只用于排除冷初始化；没有在仓库中缓存请求。诊断命令是包目录的 `bun test --timeout 30000 --only-failures --preload D:/Temp/opencode/compaction-causal-probe.ts test/session/prompt.test.ts -t 'rebuilds a retained window after Compaction and its undo'`。
+
+| Diagnostic | Wall / CPU ms | Scope |
+| --- | --- | --- |
+| base / cold | 876.2 / 1172 | 同一已持久历史，直接手动压缩 |
+| head / cold | 4141.7 / 3797 | 新正常准备首次初始化，不能据此认定全部差额必要 |
+| base / warm | 87.3 / 93；84.2 / 78；88.3 / 110 | 原流程、相同匹配夹具；单次结果波动如实保留 |
+| head / warm | 162.2 / 171；153.7 / 172 | 排除冷启动后仍有新增开销，否定“只有冷加载退化”的解释 |
+| head / 冻结依赖输出 | 153.2 / 203 | 仅TEMP在测量前保存真实正常system/tools输出，仍慢，故继续定位新增逻辑 |
+| request:false / warm | 109.5 / 110；99.3 / 94 | 唯一manual锚点改成已有基础读取；Session.get由约44ms降至0.6-1.7ms |
+| request:false / 冻结依赖输出 | 110.4 / 78 | 不足以宣称统计上的全部无退化；线上同机配对仍是必要证据 |
+
+最初一次metadata原型替换命中了另一处get调用，不能用作修复样本；已收紧到唯一manual锚点后得到表中修复结果。单独改boundary的暖机测量170.6/188未消除主要差额，完整proof约1.5-4ms；删除它是去掉未消费的工作，不宣称它解决全部性能问题。
+
+原线上artifact已重新逐场景解析：list/open/stream/abort/continue/tools/revert/tui各15对样本，无regressed指标且无执行错误；compact的30对样本仍是CPU和compactMs退化。不能用其他场景通过代替本轮新增暖机对照。
+
+最终隔离候选为 `D:/Temp/opencode/compaction-r8-probe.ts`。它只在内存改变第15节对应增量；原冷基准、预算数值和CI workflow均保持。
+
+| Command | Directory | Observed result |
+| --- | --- | --- |
+| `R8_WARM_BASELINE=1` 下 `bun test --timeout 30000 --only-failures --preload D:/Temp/opencode/compaction-r8-probe.ts test/benchmark.test.ts -t 'dependency warmup completes before scenario CPU sampling'` | `script/guard` | 0 pass / 1 fail；prepared预期1000、实际0，CPU断言仍为10 |
+| `bun test --timeout 30000 --only-failures --preload D:/Temp/opencode/compaction-r8-probe.ts test/benchmark.test.ts` | `script/guard` | 18 pass、0 fail、106 expect，3.14s；暖机计量用例只1个对象断言 |
+| `bun test --timeout 30000 --only-failures --preload D:/Temp/opencode/compaction-r8-probe.ts test/session-runner-message.test.ts` | `packages/core` | 14 pass、0 fail、96 expect，1.13s；用例和断言数不增加 |
+| `bun test --timeout 30000 --only-failures --preload D:/Temp/opencode/compaction-r8-probe.ts test/session/prompt.test.ts -t 'session context:|decide sends|decide starts|manual compaction stops|auto compaction resumes|rebuilds a retained window after Compaction and its undo'` | `packages/opencode` | 8 pass、0 fail、55 expect；Auto/Auto输入55478、共享55441、总56260、比例0.9854425879843584 |
+| `bun D:/Temp/opencode/compaction-r8-probe.ts` | 仓库根 | 固定基线下应用398行、基准执行代码10行、保守合计408/420；最大新增行均长比1.176 |
+
+上述单例计时不替代线上性能判定。本地不运行A/B Benchmark套件；本轮Commit后由普通Push触发原preflight，extended自动包含新增暖机对照，仍比较原远端基线及同一候选。实际工作区实施后再跑相同定点测试、两包typecheck、Guard必要静态检查和独立完整实现审计。
+
+### Current R8 Implementation
+
+已按批准范围落地，与审计隔离候选逐文件字节对照一致。R8相对已提交R7仅6个代码文件，43新增/6删除；相对固定基线的完整14文件diff位于 `D:/Temp/opencode/compaction-r8-implementation.patch`，blob为 `e67dbe834f0594c2681ae60da132921b18a406f3`。应用仍398行，含基准执行代码共408/420；全部14文件新增行均长比低于1.2，最大1.176。没有新增生产缓存、条件回退、配置、Schema或共享初始化；未触碰他人暂存内容。
+
+现有Core system映射用例先由原工作树复现red，改同一预期后全文件green。新增计量用例已在实际工作树先red：prepared预期1000、实际0；随后添加已批准的采样前warm步骤，全文件green。总新增1个Bun用例、1个基准场景，新增1个expect对象断言及暖机沿用的正常回复检查。N-04的两处历史证据描述已更正，无设计变化。
+
+| Actual command | Directory | Result |
+| --- | --- | --- |
+| `bun test --timeout 30000 --only-failures test/benchmark.test.ts -t 'dependency warmup completes before scenario CPU sampling'` | `script/guard` | 实施warm前0 pass、1 fail，单断言检出prepared=0 |
+| `bun test --timeout 30000 --only-failures test/benchmark.test.ts` | `script/guard` | 18 pass、0 fail、106 expect，4.96s |
+| `bun run test test/session-compaction.test.ts test/session-runner.test.ts test/session-runner-message.test.ts` | `packages/core` | 124 pass、0 fail、1343 expect，76.04s |
+| `bun run test test/session/compaction.test.ts` | `packages/opencode` | 76 pass、1个既有skip、0 fail、336 expect，119.64s |
+| `bun run test test/session/prompt.test.ts -t 'session context:|decide sends|decide starts|manual compaction stops|auto compaction resumes|rebuilds a retained window after Compaction and its undo'` | `packages/opencode` | 8 pass、0 fail、55 expect，22.25s；Auto/Auto共享55440/总56259=98.5442% |
+| `bun typecheck` | `packages/core`、`packages/opencode` 分别运行 | 均exit 0 |
+| `bun run lint packages/core/src/session/compaction.ts packages/core/src/session/runner/llm.ts packages/core/src/session/runner/to-llm-message.ts packages/opencode/src/session/compaction.ts packages/opencode/src/session/prompt.ts packages/core/test/session-compaction.test.ts packages/core/test/session-runner.test.ts packages/core/test/session-runner-message.test.ts packages/opencode/test/session/compaction.test.ts packages/opencode/test/session/prompt.test.ts script/guard/bench/harness.ts script/guard/bench/opencode.ts script/guard/bench/budgets.ts script/guard/test/benchmark.test.ts` | 仓库根 | 14文件、156 warnings、0 errors；原始输出 `C:/Users/Lenovo/.local/share/opencode/tool-output/tool_22d55e0a1001SSZjCDpkpDLsXo` |
+| `bun script/guard/check.ts . --files packages/core/src/session/compaction.ts,packages/core/src/session/runner/llm.ts,packages/core/src/session/runner/to-llm-message.ts,packages/opencode/src/session/compaction.ts,packages/opencode/src/session/prompt.ts,packages/core/test/session-compaction.test.ts,packages/core/test/session-runner.test.ts,packages/core/test/session-runner-message.test.ts,packages/opencode/test/session/compaction.test.ts,packages/opencode/test/session/prompt.test.ts,script/guard/bench/harness.ts,script/guard/bench/opencode.ts,script/guard/bench/budgets.ts,script/guard/test/benchmark.test.ts` | 仓库根 | 规则器检查10个package文件，0 errors、2个defensive-check提示；基准夹具由上列测试/lint验证 |
+| `$env:R8_ACTUAL='1'; bun D:/Temp/opencode/compaction-r8-probe.ts` | 仓库根 | 逐文件与批准隔离候选一致；398+10=408行，均长全部通过 |
+| `git diff --check` | 仓库根 | 通过；审计记录中的Markdown行尾双空格已去掉 |
+
+原始线上性能反馈仍未关闭。按用户顺序，完整实现审计后先Commit，再Push触发原preflight，并行完整HTTP/API；新候选的600K、冷/暖配对及其他场景结果尚未产生。R7的线上失败保持原样，不以本地功能测试或计量夹具通过替代性能证明。
+
+### Previous R7 Implementation
 
 当前候选包含第 15 节五个生产文件、四个既有测试文件。相对固定基线新增生产 239 行、删除 159 行，合计 **398 行**。测试用例新增 0 个，三个 Core 用例仅改用原夹具的不同配置；测试文件新增 0 个。四个测试文件的 expect 调用静态净增 13，包含原比较的调整；未增加消息生命周期等额外断言。
 
@@ -800,6 +993,97 @@ Core 初次三例 red 原始输出：`C:/Users/Lenovo/.local/share/opencode/tool
 R2 原始执行日志保留在 D:/Temp/opencode/compaction-r2-*.log，旧代码差异在 D:/Temp/opencode/compaction-cache-r2-implementation.patch。它们仅说明旧候选当时通过其测试，不能代替本轮完整消息前缀验收。
 
 ## 24. Implementation Audit Record
+
+### 第五轮完整实现审计（R8）
+
+Invocation: `ses_dd2b69774ffebHSN9WXWuP0qV4`。Full original scope: yes。使用用户追加的一轮实现复审额度；独立执行核验在同轮完成。记录前已核对plan与diff指纹。依用户指定顺序，当前候选获准Commit，最终verified仍待提交后的HTTP/API与线上结果。原文如下。
+
+```text
+## Blocking findings
+
+No blocking findings.
+
+## Non-blocking findings
+
+无新增非阻断发现。此前的执行证据缺口已解除：本轮获准的七项独立检查全部完成，退出码均为 **0**。
+
+验证前后，十四个代码文件、canonical plan 和完整 diff 的指纹一致。本结论继续属于同一轮完整实现审计。
+
+## Follow-up
+
+无新增 Follow-up。
+
+冷／暖性能证明仍是本项目的最终验收项，按用户规定在 Commit 后由 Push 触发线上 preflight 完成。
+
+## Rejected speculation
+
+- 不增加摘要格式门禁、补交、缩窗重试、备用模型或跨请求缓存。
+- 不增加临时提示落库、消失及清理测试。
+- 不增加工具执行拦截：现有 summary processor 已在调用实际执行器前检查，见 `packages/opencode/src/session/processor.ts:715,1195-1197`。
+- 不将与当前改动无关的既有问题扩展为本轮修复要求。
+
+## Requirement and traceability coverage
+
+审计覆盖原始需求、完整 R8、相对固定基线的十四文件 diff，以及手动、自动、overflow、重复压缩和新增暖机计量路径。
+
+| 要求 | 审计结果 |
+|---|---|
+| Harness 控制压缩，正常前缀后追加指令 | 两代保留原入口和摘要收尾；请求组装符合批准方案。见 `packages/core/src/session/compaction.ts:256-268`、`packages/opencode/src/session/compaction.ts:546-561`。 |
+| 正常 system/tools、原选界及完整消息块 | 保留正常转换结果，通过原 retained/replay ID 定位连续前缀；上传专用压平和二次裁短已删除。 |
+| 手动准备减少无用工作 | 使用已有 `request:false` 基础查询和同源边界读取，没有新数据源或缓存。见 `packages/opencode/src/session/prompt.ts:1616-1620`。 |
+| 原留尾、滚动摘要及错误语义 | 原 selector、summary/recent 材料、消费和失败路径保持。 |
+| 依赖已加载的性能对照 | 暖机发生在 CPU/RSS 和场景采样之前；复用原 compact 场景及预算，保留冷场景判定。见 `script/guard/bench/harness.ts:201-205`、`script/guard/bench/opencode.ts:337-338,437-439`。 |
+| Auto/Auto 前缀复用 | 本地同一路径实测 **98.5443%**，超过 85%。600K 规模留在线上验收。 |
+| 改动与测试数量 | 应用 **398 行**，计入基准执行代码后 **408/420 行**；新增一个 Bun 用例和一个基准场景，低于九项上限。 |
+
+已核对测试对原始缺陷的敏感性：真实请求前缀断言能够检出基线的专用 system 和历史压平；新增计量断言能够检出暖机未执行或被计入场景 CPU 的错误。
+
+## Primary-path and fallback verdict
+
+主路径保持：
+
+**正常请求组装 → 原选界对应的连续前缀 → 末条压缩指令 → 原摘要消费与收尾。**
+
+新增替代成功路径为 **0**，应用诊断决策面为 **0**。暖机仅用于测试计量，不参与应用成功判定。完整实现未发现超出 R8 的生产概念或额外恢复策略。
+
+## Code quality verdict
+
+**通过本阶段代码质量与执行验证门禁。**
+
+| 独立核验项 | 结果 |
+|---|---|
+| Core 三个相关测试文件 | 124 pass、0 fail、1343 expect |
+| V1 compaction 测试 | 76 pass、1 个既有 skip、0 fail、336 expect |
+| V1 八个指定 prompt 回归 | 8 pass、0 fail、55 expect |
+| Benchmark 计量夹具 | 18 pass、0 fail、106 expect |
+| Core `bun typecheck` | 通过 |
+| Opencode `bun typecheck` | 通过 |
+| 静态 Guard | 0 errors、2 个非阻断提示 |
+| 完整任务 `git diff --check` | 通过 |
+| 独立差异及平均行长计算 | 408/420 行；十四文件均通过，最大均长比 **1.176226 < 1.2** |
+
+此前已直接核对十四文件 lint 原始输出：**156 warnings、0 errors**。
+
+本轮实际捕获的前缀数据：
+
+- 上一轮工作输入：**55,478**
+- 连续共同前缀：**55,441**
+- 压缩总输入：**56,260**
+- 两次请求模式：**auto / auto**
+- 比例：**0.9854425879843584**
+
+## Release verdict
+
+**APPROVE — 当前 R8 实现通过本轮完整实现审计，可进入用户指定的 Commit 后验证流程。**
+
+放行仅绑定：
+
+- 固定基线：`4a160bef087afeb8261a0369ae1acee1215e9c68`
+- 当前 canonical plan blob：`9ce4bd76b23be0a81d4d584d86f4cfbf09e2c795`
+- 完整实现 diff blob：`e67dbe834f0594c2681ae60da132921b18a406f3`
+
+**最终完成状态仍待验收。** 按用户规定，后续由 Push 触发原 preflight，并行执行完整 HTTP/API；必须取得当前候选的线上 600K／85%、冷／暖配对及其他原场景结果。R7 已观察到的性能退化继续保持未关闭状态，直到这些结果完成核验。
+```
 
 前两轮属于 R2 历史候选；第三轮绑定 R5 首轮实现，旧 APPROVE 不适用于当前返工。
 

@@ -38,4 +38,7 @@ export const GROUPS: Record<string, Record<string, Budget[]>> = {
   },
 }
 
+GROUPS.extended.compactWarm =
+  GROUPS.extended.compact
+
 export const SCENARIO_BUDGETS: Record<string, Budget[]> = Object.assign({}, ...Object.values(GROUPS))

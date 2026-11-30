@@ -315,7 +315,11 @@ describe("toLLMMessages", () => {
     )
 
     expect(messages.map((message) => message.role)).toEqual(["system", "user", "user", "user", "user"])
-    expect(messages[0]).toEqual(Message.system("Updated context\n\nOther context"))
+    expect(messages[0]).toEqual(Message.make({
+      id: id("system"),
+      role: "system",
+      content: "Updated context\n\nOther context",
+    }))
     expect(messages[1]).toEqual(
       Message.make({
         id: id("user"),

@@ -22,6 +22,7 @@ export type Target = {
   release?: () => Promise<void>
   start: () => Bun.Subprocess
   healthPath: string
+  warm?: (base: string) => Promise<void>
 }
 type ProcessMetrics = { rssMb: (pid: number) => Promise<number>; cpuMs: (pid: number) => Promise<number> }
 export type Measurement = Sample & { error?: string; extra?: Record<string, number> }
@@ -199,6 +200,7 @@ export async function runOnce<T extends Target>(
   try {
     const base = await listening(proc)
     const startupMs = await waitHealthy(base + target.healthPath, 60_000, proc).then(() => performance.now() - t0)
+    await target.warm?.(base)
     const rss0 = await metrics.rssMb(proc.pid)
     const cpu0 = await metrics.cpuMs(proc.pid)
     stopRss = startRssSampler(proc.pid, 50, async (pid) => {

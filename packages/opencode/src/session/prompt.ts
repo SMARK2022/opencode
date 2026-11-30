@@ -1,3 +1,4 @@
+import { CompactionBoundary } from "@opencode-ai/core/session/compaction-boundary"
 import { SessionGoalProgress } from "@opencode-ai/core/session/goal-progress"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
@@ -1613,11 +1614,10 @@ const layer = Layer.effect(
             auto: input.auto ?? false,
             overflow: input.overflow,
             prepare: (request) => Effect.gen(function* () {
-              const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+              const session = yield* sessions.get(input.sessionID, { request: false }).pipe(Effect.orDie)
               const agent = yield* agents.get(input.agent)
-              const proof = yield* MessageV2.promptWindowProof(input.sessionID).pipe(
-                Effect.provideService(Database.Service, database),
-              )
+              const boundary = yield* Database.withSync(database, sync =>
+                JSON.stringify(CompactionBoundary.latest(sync, input.sessionID) ?? null))
               const user = MessageV2.latest(request.messages).user
               const resolved = isDecideAgent(agent) ? { tools: {}, instructions: [] }
                 : yield* SessionTools.resolve({
@@ -1642,7 +1642,7 @@ const layer = Layer.effect(
                 isDecideAgent(agent) ? Effect.succeed(undefined) : sys.skills(agent),
                 sys.environment({
                   sessionID: input.sessionID, model: request.model,
-                  history: { boundary: proof.boundary, messageIDs: request.messages.map(message => message.info.id) },
+                  history: { boundary, messageIDs: request.messages.map(message => message.info.id) },
                 }).pipe(Effect.orDie),
                 instruction.system().pipe(Effect.orDie),
                 isDecideAgent(agent) ? Effect.succeed(undefined) : sys.mcp(agent, session.permission),
