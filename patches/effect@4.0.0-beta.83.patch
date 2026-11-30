@@ -91,3 +91,27 @@ diff --git a/src/Deferred.ts b/src/Deferred.ts
    }
    return true
  }
+diff --git a/dist/Pool.js b/dist/Pool.js
+--- a/dist/Pool.js
++++ b/dist/Pool.js
+@@ -247,6 +247,8 @@
+     if (self.state.invalidated.has(item)) {
+       return invalidatePoolItem(self, item);
+     }
+     self.state.available.add(item);
++    // 归还也会使资源可用，不能只依赖扩容任务通知等待者。
++    self.state.availableLatch.openUnsafe();
+     return Effect.void;
+   }), () => self.state.semaphore.release(1)));
+diff --git a/src/Pool.ts b/src/Pool.ts
+--- a/src/Pool.ts
++++ b/src/Pool.ts
+@@ -452,6 +452,8 @@
+                   if (self.state.invalidated.has(item)) {
+                     return invalidatePoolItem(self, item)
+                   }
+                   self.state.available.add(item)
++                  // 归还也会使资源可用，不能只依赖扩容任务通知等待者。
++                  self.state.availableLatch.openUnsafe()
+                   return Effect.void
+                 }),

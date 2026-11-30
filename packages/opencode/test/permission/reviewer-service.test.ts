@@ -73,6 +73,13 @@ const CUSTOM_PROVIDER_ID = ProviderV2.ID.make("custom-openai")
 // #261：测试哨兵 header——证明 reviewer 路径经过 chat.headers hook，非断言实现结构
 const REVIEWER_HOOK_HEADER = "x-reviewer-hook"
 const sessionLayer = Layer.mock(Session.Service)({})
+const evidence = testEffect(AppNodeBuilder.build(
+  LayerNode.group([Session.node, EventV2Bridge.node, SessionProjector.node, Database.node, CrossSpawnSpawner.node, InstanceStore.node]),
+  [
+    [RuntimeFlags.node, RuntimeFlags.layer({ experimentalWorkspaces: false })],
+    [InstanceStore.bootstrapNode, Layer.succeed(InstanceBootstrap.Service, InstanceBootstrap.Service.of({ run: Effect.void }))],
+  ],
+))
 // #327：带 sessionID 的 review 会经 MessageV2.page 读 transcript——最小 drizzle 链 mock；
 // 空消息窗 + 存在的 session 行让 reviewer 视为空历史并正常返回决策。
 const emptyReviewerDb = (model: Session.Info["model"]) => {
@@ -587,28 +594,19 @@ describe("permission reviewer service", () => {
   // metadata.command 写出可渲染的 input.command，不能停在历史 { raw } 形状。
   // 常见 tool-call-first 路径上 SessionPrompt 集成断言往往已绿，故此 fixture 才是 owner 级红测。
   // 夹具强制 pending-at-review：不依赖 AI SDK 调度竞态，稳定复现 reviewing 窗 raw-only 缺陷。
-  const pendingCommandFixture = parentToolPartReviewFixture(
-    parentToolPartSeedMessage("call_pending_command", "pending", "cat id_rsa"),
-  )
-  const structuredKeepFixture = parentToolPartReviewFixture(
-    parentToolPartSeedMessage("call_structured_keep", "running", "git push origin dev"),
-  )
-  const pendingCommand = testEffect(pendingCommandFixture.layer)
-  const structuredKeep = testEffect(structuredKeepFixture.layer)
-
-  pendingCommand.effect("promotes pending parent ToolPart using metadata.command as structured input", () =>
+  evidence.instance("promotes pending parent ToolPart using metadata.command as structured input", () =>
     Effect.gen(function* () {
-      const reviewer = yield* PermissionReviewer.Service
+      const fixture = yield* parentToolPartReviewFixture(parentToolPartSeedMessage("call_pending_command", "pending", "cat id_rsa"))
       // tool 字段必须带 messageID/callID，否则 updateToolAutoReview 直接 no-op。
-      const decision = yield* reviewer.review({
+      const decision = yield* PermissionReviewer.Service.use(reviewer => reviewer.review({
         ...reviewInput("review_pending_command", { command: "cat id_rsa" }),
-        sessionID: SessionID.make("session_parent_tool"),
-        tool: { messageID: "msg_tool_seed", callID: "call_pending_command" },
-      })
+        sessionID: fixture.parent.id,
+        tool: { messageID: fixture.messageID, callID: "call_pending_command" },
+      })).pipe(Effect.provide(fixture.layer))
       // decision allow 证明 reviewer 全链走通，提升写不是被静默跳过
       expect(decision.action).toBe("allow")
       // 捕获数组含 reviewing 与 allowed 两次 durable 写——终态断言必须取最后一次
-      const part = pendingCommandFixture.captured.findLast(
+      const part = fixture.captured.findLast(
         (item): item is MessageV2.ToolPart => item.type === "tool" && item.callID === "call_pending_command",
       )
       expect(part?.state.status).toBe("running")
@@ -622,16 +620,16 @@ describe("permission reviewer service", () => {
 
   // #531 regression：已 structured 的 running input 在 merge autoReview 时不得被 { raw } 覆盖。
   // 该序在旧代码上常已绿，仍锁定 INV-02，防止选择逻辑回退。
-  structuredKeep.effect("keeps structured running input when merging autoReview status", () =>
+  evidence.instance("keeps structured running input when merging autoReview status", () =>
     Effect.gen(function* () {
-      const reviewer = yield* PermissionReviewer.Service
-      yield* reviewer.review({
+      const fixture = yield* parentToolPartReviewFixture(parentToolPartSeedMessage("call_structured_keep", "running", "git push origin dev"))
+      yield* PermissionReviewer.Service.use(reviewer => reviewer.review({
         ...reviewInput("review_structured_keep", { command: "git push origin dev" }),
-        sessionID: SessionID.make("session_parent_tool"),
-        tool: { messageID: "msg_tool_seed", callID: "call_structured_keep" },
-      })
+        sessionID: fixture.parent.id,
+        tool: { messageID: fixture.messageID, callID: "call_structured_keep" },
+      })).pipe(Effect.provide(fixture.layer))
       // 捕获数组含 reviewing 与 allowed 两次 durable 写——终态断言必须取最后一次
-      const part = structuredKeepFixture.captured.findLast(
+      const part = fixture.captured.findLast(
         (item): item is MessageV2.ToolPart => item.type === "tool" && item.callID === "call_structured_keep",
       )
       expect(part?.state.status).toBe("running")
@@ -1554,7 +1552,7 @@ function reviewerClosureFixture(block: "pending" | "completed" | "drain") {
 // info 只需满足 updateToolAutoReview 的 m.info.id 匹配，最小对象即可。
 function parentToolPartSeedMessage(callID: string, status: "pending" | "running", command: string) {
   const seedPart = {
-    id: "part_tool_seed",
+    id: PartID.make("prt_tool_seed"),
     sessionID: SessionID.make("session_parent_tool"),
     messageID: "msg_tool_seed",
     type: "tool",
@@ -1571,66 +1569,58 @@ function parentToolPartSeedMessage(callID: string, status: "pending" | "running"
   } as unknown as MessageV2.WithParts
 }
 
-// #531：durable 提升夹具——session.messages 种子父 ToolPart（pending 或 running），
-// updatePart 经 sessionPartStore 捕获；updateToolAutoReview 的真实选择逻辑全链可测。
-function parentToolPartReviewFixture(seed: MessageV2.WithParts) {
-  const model = reviewerModel(OPENAI_PROVIDER_ID)
-  const captured: MessageV2.Part[] = []
-  const fetch = Object.assign(
-    async (_input: RequestInfo | URL, _init?: RequestInit) =>
-      new Response(openAIReviewDecisionStream(), {
-        status: 200,
-        headers: { "content-type": "text/event-stream" },
-      }),
-    { preconnect: () => {} },
-  )
-  const provider = ProviderTest.fake({
-    model,
-    info: ProviderTest.info({ id: model.providerID, options: {} }, model),
-    getLanguage: Effect.fn("ParentToolPartReviewTest.getLanguage")(() =>
-      Effect.succeed(createOpenAI({ apiKey: "test", fetch }).responses("gpt-5")),
-    ),
+// 只替换模型运输和发布时序，消息选择与状态合并经过真实投影。
+function parentToolPartReviewFixture(seed: MessageV2.WithParts, options: {
+  responses?: string[]
+  onError?: (message: MessageV2.Assistant) => Effect.Effect<void>
+} = {}) {
+  return Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const database = yield* Database.Service
+    const model = reviewerModel(OPENAI_PROVIDER_ID)
+    const captured: MessageV2.Part[] = []
+    const fetch = Object.assign(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(options.responses?.shift() ?? openAIReviewDecisionStream(), {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+      { preconnect: () => {} },
+    )
+    const provider = ProviderTest.fake({
+      model,
+      info: ProviderTest.info({ id: model.providerID, options: {} }, model),
+      getLanguage: Effect.fn("ParentToolPartReviewTest.getLanguage")(() =>
+        Effect.succeed(createOpenAI({ apiKey: "test", fetch }).responses("gpt-5")),
+      ),
+    })
+    const parent = yield* sessions.create({ agent: "auto", model: { id: model.id, providerID: model.providerID } })
+    const messageID = MessageID.ascending()
+    yield* sessions.updateMessage({
+      id: messageID, sessionID: parent.id, role: "assistant", parentID: MessageID.ascending(),
+      mode: "auto", agent: "auto", path: { cwd: parent.directory, root: parent.directory },
+      modelID: model.id, providerID: model.providerID, cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 1 },
+    })
+    for (const part of seed.parts) yield* sessions.updatePart({ ...part, sessionID: parent.id, messageID })
+    const updatePart: Session.Interface["updatePart"] = part => sessions.updatePart(part).pipe(
+      Effect.tap(value => Effect.sync(() => { captured.push(structuredClone(value)) })),
+    )
+    const updateMessage: Session.Interface["updateMessage"] = message => sessions.updateMessage(message).pipe(
+      Effect.tap(() => message.role === "assistant" && message.error && options.onError ? options.onError(message) : Effect.void),
+    )
+    return {
+      parent, messageID, captured,
+      layer: PermissionReviewer.layer.pipe(
+        Layer.provide(TestConfig.layer({ get: () => Effect.succeed(config(model.providerID)) })),
+        Layer.provide(provider.layer),
+        Layer.provide(authLayer({ type: "api", key: "test-key" })),
+        Layer.provide(pluginLayer()),
+        Layer.provide(Layer.succeed(Session.Service, { ...sessions, updatePart, updateMessage })),
+        Layer.provide(Layer.succeed(Database.Service, database)),
+      ),
+    }
   })
-  const parentSession: Session.Info = {
-    id: SessionID.make("session_parent_tool"),
-    slug: "parent-tool",
-    projectID: ProjectV2.ID.make("project_reviewer_tool"),
-    directory: "/tmp",
-    title: "Parent tool part",
-    model: { id: model.id, providerID: model.providerID },
-    version: "test",
-    cost: 0,
-    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-    time: { created: 1, updated: 1 },
-  }
-  const childSession: Session.Info = {
-    ...parentSession,
-    id: SessionID.make("session_reviewer_tool"),
-    parentID: parentSession.id,
-    agent: "permission-reviewer",
-    title: "Auto permission review",
-  }
-  const sessionLayer = Layer.mock(Session.Service)({
-    // #531：messages 必须真正返回种子消息——updateToolAutoReview 经 #208 的
-    // session.messages 读父 ToolPart；返回空数组会让提升 no-op，测试沦为双绿空洞。
-    messages: () => Effect.succeed([seed]),
-    create: (input) => Effect.succeed({ ...childSession, ...input } as Session.Info),
-    updateMessage: (message) => Effect.succeed(message),
-    findMessage: () => Effect.succeed(Option.none()),
-    ...sessionPartStore(captured),
-  })
-  return {
-    captured,
-    layer: PermissionReviewer.layer.pipe(
-      Layer.provide(TestConfig.layer({ get: () => Effect.succeed(config(model.providerID)) })),
-      Layer.provide(provider.layer),
-      Layer.provide(authLayer({ type: "api", key: "test-key" })),
-      Layer.provide(pluginLayer()),
-      Layer.provide(sessionLayer),
-      // #497：reviewer layer 依赖 Database（#206 谱系）——空链 mock 闭合 R。
-      Layer.provide(Layer.succeed(Database.Service, emptyReviewerDb(parentSession.model))),
-    ),
-  }
 }
 
 // #497：既有 fixture 的 durable store 语义 retrofit——getPart 与 updatePart 共享同一 store，
@@ -1761,15 +1751,6 @@ describe("permission reviewer effort", () => {
 // [local-smark] reviewerEvidence 定位查询的行为测试：真实 Session + SQLite 种子，
 // 与生产读取同路径；不用 mock store，避免定位语义被内存回显掩盖。
 describe("permission reviewer evidence", () => {
-  const evidence = testEffect(AppNodeBuilder.build(
-    LayerNode.group([Session.node, EventV2Bridge.node, SessionProjector.node, Database.node, CrossSpawnSpawner.node, InstanceStore.node]),
-    [
-      [RuntimeFlags.node, RuntimeFlags.layer({ experimentalWorkspaces: false })],
-      // 真实Session与projector写SQLite，仅阻断实例bootstrap的产品启动副作用。
-      [InstanceStore.bootstrapNode, Layer.succeed(InstanceBootstrap.Service, InstanceBootstrap.Service.of({ run: Effect.void }))],
-    ],
-  ))
-
   evidence.instance("strict review selects its model and reuses its child without request accounting", () => Effect.gen(function* () {
     const session = yield* Session.Service
     const db = yield* Database.Service
@@ -1813,6 +1794,68 @@ describe("permission reviewer evidence", () => {
       })
       return messageID
     })
+
+  evidence.instance("updates the bound parent tool beyond the recent message window", () => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const fixture = yield* parentToolPartReviewFixture(parentToolPartSeedMessage("call_old", "running", "git add ."))
+    for (let i = 0; i < 60; i++) yield* addUser(sessions, fixture.parent.id, i + 2, `newer ${i}`)
+    const decision = yield* PermissionReviewer.Service.use(reviewer => reviewer.review({
+      ...reviewInput("review_old", { command: "git add ." }, fixture.parent.id),
+      tool: { messageID: fixture.messageID, callID: "call_old" },
+    })).pipe(Effect.provide(fixture.layer))
+    const part = yield* sessions.getPart({ sessionID: fixture.parent.id, messageID: fixture.messageID, partID: PartID.make("prt_tool_seed") })
+    expect(decision.action).toBe("allow")
+    expect(part).toMatchObject({ state: { status: "running", input: { command: "git add ." }, metadata: { autoReview: { status: "allowed", reviewID: "review_old" } }, time: { start: 1 } } })
+    const other = yield* sessions.create({ agent: "auto", model: fixture.parent.model })
+    yield* PermissionReviewer.Service.use(reviewer => reviewer.review({
+      ...reviewInput("review_other", { command: "git add ." }, other.id),
+      tool: { messageID: fixture.messageID, callID: "call_old" },
+    })).pipe(Effect.provide(fixture.layer))
+    expect(yield* sessions.getPart({ sessionID: fixture.parent.id, messageID: fixture.messageID, partID: PartID.make("prt_tool_seed") })).toEqual(part)
+    const message = yield* MessageV2.get({ sessionID: fixture.parent.id, messageID: fixture.messageID })
+    yield* sessions.updateMessage({ ...message.info, hidden: { time: Date.now(), reason: "undo" } })
+    yield* PermissionReviewer.Service.use(reviewer => reviewer.review({
+      ...reviewInput("review_hidden", { command: "git add ." }, fixture.parent.id),
+      tool: { messageID: fixture.messageID, callID: "call_old" },
+    })).pipe(Effect.provide(fixture.layer))
+    expect(yield* sessions.getPart({ sessionID: fixture.parent.id, messageID: fixture.messageID, partID: PartID.make("prt_tool_seed"), includeHidden: true })).toEqual(part)
+  }))
+
+  for (const disposition of ["visible", "removed", "hidden"] as const) {
+    evidence.instance(`hides only its own failed attempt beyond the shared reviewer window (${disposition})`, () => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const database = yield* Database.Service
+      let failed: MessageV2.Assistant | undefined
+      const unrelated: MessageID[] = []
+      const fixture = yield* parentToolPartReviewFixture(parentToolPartSeedMessage("call_retry", "running", "git add ."), {
+        responses: [openAIReviewPendingStream(), openAIReviewDecisionStream()],
+        onError: message => Effect.gen(function* () {
+          if (failed) return
+          failed = structuredClone(message)
+          if (disposition === "removed") yield* sessions.removeMessage({ sessionID: message.sessionID, messageID: message.parentID })
+          if (disposition === "hidden") {
+            const request = yield* MessageV2.get({ sessionID: message.sessionID, messageID: message.parentID })
+            yield* sessions.updateMessage({ ...request.info, hidden: { time: Date.now(), reason: "undo" } })
+          }
+          for (let i = 0; i < 101; i++) unrelated.push(yield* addUser(sessions, message.sessionID, Date.now() + i + 1, `other review ${i}`))
+        }).pipe(Effect.provideService(Database.Service, database), Effect.orDie),
+      })
+      const decision = yield* PermissionReviewer.Service.use(reviewer => reviewer.review({
+        ...reviewInput("review_retry", { command: "git add ." }, fixture.parent.id),
+        tool: { messageID: fixture.messageID, callID: "call_retry" },
+      })).pipe(Effect.provide(fixture.layer))
+      expect(decision.action).toBe("allow")
+      if (!failed) return yield* Effect.die("Expected a failed first attempt")
+      const request = yield* MessageV2.get({ sessionID: failed.sessionID, messageID: failed.parentID, includeHidden: true }).pipe(Effect.exit)
+      const assistant = yield* MessageV2.get({ sessionID: failed.sessionID, messageID: failed.id, includeHidden: true })
+      if (disposition === "removed") expect(Exit.isFailure(request)).toBe(true)
+      if (disposition !== "removed") expect((yield* request).info.hidden?.reason).toBe(disposition === "hidden" ? "undo" : "permission-reviewer-protocol-retry")
+      expect(assistant.info).toMatchObject({ ...failed, hidden: { reason: "permission-reviewer-protocol-retry" } })
+      const visible = yield* sessions.messages({ sessionID: failed.sessionID })
+      expect(unrelated.every(id => visible.some(message => message.info.id === id))).toBe(true)
+      expect(visible.filter(message => message.info.role === "assistant")).toHaveLength(1)
+    }))
+  }
 
   evidence.instance("returns full-history user texts beyond the page window with hidden excluded", () =>
     Effect.gen(function* () {

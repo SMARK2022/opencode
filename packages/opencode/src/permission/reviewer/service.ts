@@ -10,8 +10,8 @@ import { Auth } from "@/auth"
 import { Plugin } from "@/plugin"
 import { buildBaseProviderMap, isOpenaiOauthProvider } from "@/provider/alias"
 import { SessionRetry } from "@/session/retry"
-import { and, eq } from "drizzle-orm"
-import { SessionTable } from "@opencode-ai/core/session/sql"
+import { and, eq, inArray, sql } from "drizzle-orm"
+import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { Database } from "@opencode-ai/core/database/database"
 
 import { MessageID, PartID, SessionID } from "@/session/schema"
@@ -20,7 +20,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import type { ToolPart, User, Assistant, TextPart, ReasoningPart } from "@opencode-ai/core/v1/session"
 import { jsonSchema, streamText, tool, wrapLanguageModel, type ModelMessage } from "ai"
-import { Context, Effect, Exit, Layer, Option, Schema, Semaphore } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option, Schema, Semaphore } from "effect"
 import * as Stream from "effect/Stream"
 import { mergeDeep } from "remeda"
 import { PermissionReviewerPrompt } from "./prompt"
@@ -223,20 +223,11 @@ export const layer = Layer.effect(
           // #209：streamText + permission_review_decision tool——流式持久化 reasoning/text/tool part，替代一次性 generateObject 黑盒
 // #227：reviewer 用流式事件持久化 part——推理/文本/工具分片随 stream 实时落盘，替代一次性拼接
             // #214：reviewID 透传到 reviewer agent——最终决策 part 需 mirror 此 ID
-                parentID: reviewerUser?.id,
+                request: reviewerUser,
+                hideProtocolFailure,
                 messages,
                 effortVariant,
-              }).pipe(
-                Effect.tapError((error) => {
-// #227：协议失败才隐藏——provider/schema 等其他错误保持可见，避免掩盖真实失败
-    // #227：隐藏前置条件齐全才隐藏——缺 reviewer 会话或非协议错误时静默跳过
-                  if (!hideProtocolFailure || !reviewerSession || !reviewerUser || !isReviewerDecisionProtocolError(error)) {
-                    return Effect.void
-                  }
-                  return hideReviewerProtocolAttempt(session, reviewerSession.id, reviewerUser.id)
-// #227：隐藏失败尝试后重试；隐藏本身失败不阻断流程（Effect.ignore）
-                }),
-              )
+              })
             }) as Effect.Effect<Schema.Schema.Type<typeof Assessment>, Error, never>
           }
           // timeout_ms是每次执行预算，共三次尝试；清理开销不构成严格的总墙钟上限。
@@ -459,19 +450,19 @@ export const layer = Layer.effect(
       session: Pick<Session.Info, "id" | "directory"> | undefined
       model: Provider.Model
       reviewID: string
-      parentID: MessageID | undefined
+      request: User | undefined
+      hideProtocolFailure: boolean
       messages: readonly ModelMessage[]
       effortVariant?: ReturnType<typeof resolveReviewerVariant>
     }) {
       const sessionInfo = input.session
-      const parentID = input.parentID
-      // #209：无子会话或无 parentID 时走纯流式提取——不持久化中间 part，仅从 tool-call 事件取出 assessment
-      if (!sessionInfo || !parentID) return runReviewerStreamWithToolChoice(input.messages, input.model, undefined, input.effortVariant)
+      const request = input.request
+      if (!sessionInfo || !request) return runReviewerStreamWithToolChoice(input.messages, input.model, undefined, input.effortVariant)
       return Effect.gen(function* () {
         // #209：先创建 assistant 消息壳——流式 part 挂载到该消息，错误时也能回填 error 字段
         const message: Assistant = {
           id: MessageID.ascending(),
-          parentID,
+          parentID: request.id,
           role: "assistant",
           mode: "permission-reviewer",
           agent: "permission-reviewer",
@@ -514,6 +505,9 @@ export const layer = Layer.effect(
               message.error = MessageV2.fromError(error, { providerID: input.model.providerID })
               message.time.completed = Date.now()
               yield* session.updateMessage(message)
+              if (input.hideProtocolFailure && isReviewerDecisionProtocolError(error)) {
+                yield* hideReviewerProtocolAttempt(session, database, request, message)
+              }
             }),
           ),
           // #546：超时中断不会触发 tapError（中断不是 failure）；onInterrupt 先闭 tool 再确保子会话
@@ -706,8 +700,6 @@ export const layer = Layer.effect(
             // durable state 的单一真相留在 Session.Service，避免发布窗口产生双重 winner。
             const toolParts = new Map<string, PartID>()
             const toolInput = new Map<string, string>()
-            // #546：stream 退出方式标志——onInterrupt 置位，ensuring 兜底据此选择终态文案。
-            let streamInterrupted = false
             // #546：safeFinalize——cleanup 失败降级为可观测日志，绝不让 finalize 错误覆盖
             // provider 原始错误或伪装 reviewer 成功（INV-04）。
             const safeFinalize = (error: string, interrupted: boolean) =>
@@ -951,24 +943,12 @@ export const layer = Layer.effect(
                 }
               }),
             ).pipe(
-              Effect.onInterrupt(() =>
-                Effect.suspend(() => {
-                  // #546：同步标志在 onInterrupt 第一时间置位——ensuring 兜底据此区分 aborted/incomplete。
-                  streamInterrupted = true
-                  // #497：真实 abort 的 open tool part 闭合为 error+interrupted marker。
-                  return safeFinalize(TOOL_ABORTED_ERROR, true)
-                }),
-              ),
-              // #497：Provider failure 的原始 shape 仍交给 SessionRetry；cleanup 失败不能把
-              // status/header 等诊断替换成第二个错误，也不能伪造 reviewer 成功结果。
-              Effect.tapError(() => safeFinalize(TOOL_INCOMPLETE_ERROR, false)),
-              // #546：ensuring 兜底——interrupt/error/success 全部退出路径至少再扫一次
-              // （对齐 SessionProcessor 的 Effect.ensuring(cleanup())；幂等由非 open 跳过保证）。
-              Effect.ensuring(
-                Effect.suspend(() =>
-                  safeFinalize(streamInterrupted ? TOOL_ABORTED_ERROR : TOOL_INCOMPLETE_ERROR, streamInterrupted),
-                ),
-              ),
+              Effect.onExit((exit) => {
+                const interrupted = Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+                const close = safeFinalize(interrupted ? TOOL_ABORTED_ERROR : TOOL_INCOMPLETE_ERROR, interrupted)
+                // 每次流重发前关闭工具，失败时保留第二遍收尾机会。
+                return Exit.isSuccess(exit) ? close : close.pipe(Effect.ensuring(close))
+              }),
             )
             // #497：正常 drain 仍可能只有 tool-input-start 而没有合法 tool-call；在协议
             // retry/fallback 接管前先闭合本 attempt，防止每次重试累积 pending Part。
@@ -1084,14 +1064,18 @@ export const layer = Layer.effect(
       const tool = input.tool
       if (!sessionID || !tool) return Effect.void
       return Effect.gen(function* () {
-        // #208：用 session.messages 替代 MessageV2.get——避免 Database.Service 泄漏到 review 类型
-        const messages = yield* session.messages({ sessionID: SessionID.make(sessionID), limit: 50 })
-        const message = messages.find((m) => m.info.id === tool.messageID)
-        if (!message) return
-        const part = message.parts.find(
-          (item): item is ToolPart => item.type === "tool" && item.callID === tool.callID,
-        )
-        if (!part || (part.state.status !== "pending" && part.state.status !== "running")) return
+        const part = yield* Database.withSync(database, (db) => {
+          const row = db.select({ part: PartTable }).from(PartTable)
+            .innerJoin(MessageTable, and(eq(MessageTable.id, PartTable.message_id), eq(MessageTable.session_id, PartTable.session_id)))
+            .where(and(eq(PartTable.session_id, SessionID.make(sessionID)), eq(PartTable.message_id, MessageID.make(tool.messageID)),
+              sql`json_extract(${PartTable.data}, '$.type') = 'tool' AND json_extract(${PartTable.data}, '$.callID') = ${tool.callID}`,
+              sql`json_extract(${PartTable.data}, '$.hidden') IS NULL AND json_extract(${MessageTable.data}, '$.hidden') IS NULL`,
+            )).orderBy(PartTable.id).limit(1).get()?.part
+          // 先取首个匹配再判终态；开放 Tool 保持热态，不解码同消息的冷历史。
+          if (!row || row.data.type !== "tool" || (row.data.state.status !== "pending" && row.data.state.status !== "running")) return
+          return MessageV2.decodePartRow(db, row)
+        })
+        if (!part || part.type !== "tool" || (part.state.status !== "pending" && part.state.status !== "running")) return
         // #209：保留现有 autoReview metadata——reviewing → allowed/denied 渐进更新不覆盖已写入的 reviewID/precheck
         const metadata = part.state.status === "running" ? (part.state.metadata ?? {}) : {}
         const current =
@@ -1362,25 +1346,16 @@ function closeOpenReviewerTools(
   })
 }
 
-function hideReviewerProtocolAttempt(sessions: Session.Interface, sessionID: SessionID, requestID: MessageID): Effect.Effect<void, ReviewerRunError, never> {
-// #227：隐藏请求与畸形 assistant 回复——重试后只保留最终可见尝试
+function hideReviewerProtocolAttempt(sessions: Session.Interface, database: Database.Interface, request: User, assistant: Assistant) {
   return Effect.gen(function* () {
     const hidden = { time: Date.now(), reason: PROTOCOL_RETRY_HIDDEN_REASON as typeof PROTOCOL_RETRY_HIDDEN_REASON }
-// #227：hidden 元数据独立于消息内容——重试后消息仍可作结构压缩锚点
-    // #208: use sessions.messages instead of MessageV2.get to avoid Database.Service leak
-    const messages = yield* sessions.messages({ sessionID, limit: 100 })
-    const request = messages.find((m) => m.info.id === requestID)
-// #227：按 requestID 定位 synthetic 请求——消息缓存行可能因分页错位
-    // Hide the synthetic reviewer request together with its malformed assistant
-    // reply. The prompt is regenerated for the retry, and keeping only the final
-    // visible attempt prevents users from reading a malformed JSON/prose answer
-    // as an approved decision before the protocol repair completes.
-    if (request) {
-      yield* sessions.updateMessage({ ...request.info, hidden })
-    }
-    const assistant = messages.find((m) => m.info.role === "assistant" && m.info.parentID === requestID)
-    if (assistant?.info.role === "assistant") {
-      yield* sessions.updateMessage({ ...assistant.info, hidden })
+    const visible = yield* database.db.select({ id: MessageTable.id }).from(MessageTable).where(and(
+      eq(MessageTable.session_id, request.sessionID), inArray(MessageTable.id, [request.id, assistant.id]),
+      sql`json_extract(${MessageTable.data}, '$.hidden') IS NULL`,
+    )).all().pipe(Effect.orDie)
+    // 使用本次拥有的最新记录；存在性检查避免重新创建已删除或隐藏的消息。
+    for (const message of [request, assistant]) {
+      if (visible.some(row => row.id === message.id)) yield* sessions.updateMessage({ ...message, hidden })
     }
   }).pipe(Effect.ignore)
 }
