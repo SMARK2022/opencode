@@ -5,7 +5,7 @@ import os from "node:os"
 import { mkdtemp, realpath, rm } from "node:fs/promises"
 import { guardPlan } from "./affected-rules"
 import { posix, pjoin, git, listFiles, flag } from "./lib"
-import { TEST_FILE } from "./affected"
+import { TEST_FILE, HTTPAPI, HTTP_MODES } from "./affected"
 
 export type CoverageMap = { version: 2; commit: string; pkg: string; tests: Record<string, Record<string, number[]> | null> }
 
@@ -17,6 +17,11 @@ export async function buildCoverageMap(pkgDir: string, out: string, jobs = 4) {
   const tests = (await listFiles(pkgDir, "**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}")).filter(
     (file) => TEST_FILE.test(file) && !file.split("/").includes("e2e"),
   )
+  if (rel === "packages/opencode" &&
+      await Bun.file(path.join(repo, HTTPAPI)).exists())
+    tests.push(...[...HTTP_MODES.keys()].map(
+      (test) => posix(path.relative(pkgDir, path.join(repo, test))),
+    ))
   if (!tests.length) throw new Error("没有发现可建图的测试：" + rel)
   const map: CoverageMap = { version: 2, commit: readGit(repo, "rev-parse", "HEAD"), pkg: rel, tests: {} }
   const tmp = await mkdtemp(path.join(os.tmpdir(), "guard-covmap-"))
@@ -29,10 +34,20 @@ export async function buildCoverageMap(pkgDir: string, out: string, jobs = 4) {
           const index = next++
           const test = tests[index]
           const dir = path.join(tmp, String(index))
+          const key = pjoin(rel, test)
+          const httpapi = HTTP_MODES.get(key)
           const proc = Bun.spawn(
-            [process.execPath, "test", "--timeout=30000", "--coverage", "--coverage-reporter=lcov", "--coverage-dir=" + dir, "./" + test],
+            [
+              process.execPath, "test", "--timeout=30000",
+              "--coverage", "--coverage-reporter=lcov",
+              "--coverage-dir=" + dir,
+              ...(httpapi ? [
+                path.join(repo, HTTPAPI),
+                "--test-name-pattern", `^${httpapi}$`,
+              ] : ["./" + test]),
+            ],
             {
-              cwd: pkgDir,
+              cwd: httpapi ? path.join(repo, "script/guard") : pkgDir,
               stdout: "pipe",
               stderr: "pipe",
             },
@@ -43,11 +58,10 @@ export async function buildCoverageMap(pkgDir: string, out: string, jobs = 4) {
             new Response(proc.stderr).text(),
           ])
           const lcov = Bun.file(path.join(dir, "lcov.info"))
-          const key = pjoin(rel, test)
           if (code === 0 && (await lcov.exists())) {
             const text = await lcov.text()
             try {
-              map.tests[key] = parseLcov(text, repo, pkgDir)
+              map.tests[key] = parseLcov(text, repo, httpapi ? path.join(repo, "script/guard") : pkgDir)
               continue
             } catch (error) {
               console.warn(`${key}: ${error}`)
@@ -72,6 +86,9 @@ export async function selectTests(pkgDir: string, mapFile: string, restrict?: st
   pkgDir = await realpath(pkgDir)
   const repo = readGit(pkgDir, "rev-parse", "--show-toplevel")
   const pkg = posix(path.relative(repo, pkgDir))
+  const exists = (test: string) => Bun.file(path.join(
+    repo, HTTP_MODES.has(test) ? HTTPAPI : test,
+  )).exists()
   const map: unknown = await Bun.file(mapFile).json()
   if (!validMap(map, pkg)) return { mode: "stale", reason: "覆盖率图格式或完整性版本不匹配" }
   if (!git(repo, "cat-file", "-e", map.commit + "^{commit}").ok) return { mode: "stale", reason: "本地没有建图提交" }
@@ -85,11 +102,20 @@ export async function selectTests(pkgDir: string, mapFile: string, restrict?: st
   ]
     .map(posix)
     .filter((file) => file && (!restrict || restrict.includes(file)))
-  if (guardPlan(restrict ?? changed, repo).full(pkg.slice(9))) return { mode: "full", reason: "包级输入改动" }
+  if (pkg === "packages/opencode" && await exists(HTTPAPI))
+    for (const test of HTTP_MODES.keys())
+      map.tests[test] ??= null
+  if (guardPlan(restrict ?? changed, repo).full(pkg.slice(9)))
+    return {
+      mode: "full",
+      tests: Object.keys(map.tests),
+      reason: "包级输入改动",
+    }
   const covered = new Set(Object.values(map.tests).flatMap((coverage) => Object.keys(coverage ?? {})))
   const selected = new Set<string>()
   for (const [test, coverage] of Object.entries(map.tests))
-    if (coverage === null && (await Bun.file(path.join(repo, test)).exists())) selected.add(test)
+    if (coverage === null && await exists(test))
+      selected.add(test)
   const unmapped: string[] = []
   for (const file of changed) {
     if (file.startsWith(pkg + "/") && TEST_FILE.test(file)) {
@@ -125,7 +151,8 @@ export async function selectTests(pkgDir: string, mapFile: string, restrict?: st
     )
     if (!hits.length) unmapped.push(file)
     for (const [test] of hits) {
-      if (await Bun.file(path.join(repo, test)).exists()) selected.add(test)
+      if (await exists(test))
+        selected.add(test)
       else unmapped.push(file)
     }
   }
@@ -144,7 +171,8 @@ function parseLcov(text: string, repo: string, cwd: string) {
   for (const line of text.split("\n")) {
     if (line.startsWith("SF:")) {
       file = posix(path.relative(repo, path.resolve(cwd, line.slice(3))))
-      if (file.startsWith("../") || path.isAbsolute(file)) file = "" // 测试运行时写到临时目录的文件不是仓库源码
+      if (file.startsWith("../") || path.isAbsolute(file))
+        file = "" // 测试运行时写到临时目录的文件不是仓库源码
       else out[file] ??= []
     }
     if (!line.startsWith("DA:") || !file) continue
@@ -167,8 +195,9 @@ function validMap(value: unknown, pkg: string): value is CoverageMap {
     return false
   return Object.entries(map.tests).every(
     ([test, coverage]) =>
-      test.startsWith(pkg + "/") &&
-      TEST_FILE.test(test) &&
+      (test.startsWith(pkg + "/") ||
+        (pkg === "packages/opencode" && HTTP_MODES.has(test))) &&
+      TEST_FILE.test(HTTP_MODES.has(test) ? HTTPAPI : test) &&
       typeof coverage === "object" &&
       !Array.isArray(coverage) &&
       Object.entries(coverage ?? {}).every(

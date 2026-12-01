@@ -1,16 +1,34 @@
 #!/usr/bin/env bun
 // 类型感知的“多余防御”检测：类型已经保证非空，代码却仍然写 ?. / ?? / === undefined。
-// 用法: bun unneeded-guards.ts <tsconfig.json> <file...>
+// 用法: bun unneeded-guards.ts <repo> <snapshot> <tsconfig.json> <file...>
 // 只检查传入的文件（通常是本次改动的文件），但用完整的 program 做类型推断。
 import path from "node:path"
 import type * as TS from "typescript"
 import { ts, posix } from "./lib"
 
-const [tsconfig, ...targets] = process.argv.slice(2)
-const cfg = ts.getParsedCommandLineOfConfigFile(path.resolve(tsconfig), {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} })!
-const program = ts.createProgram({ rootNames: targets.map((t) => path.resolve(t)), options: { ...cfg.options, noEmit: true } })
+const [repo, root, tsconfig, ...targets] = process.argv.slice(2)
+const view = (file: string) => {
+  const rel = posix(path.relative(repo, ts.sys.realpath?.(file) ?? file))
+  return rel === ".." || rel.startsWith("../") || path.isAbsolute(rel) || rel.split("/").includes("node_modules")
+    ? file : path.join(root, rel)
+}
+const system = {
+  ...ts.sys,
+  readFile: (file: string) => ts.sys.readFile(view(file)),
+  fileExists: (file: string) => ts.sys.fileExists(view(file)),
+  directoryExists: (file: string) => ts.sys.directoryExists(view(file)),
+}
+const cfg = ts.getParsedCommandLineOfConfigFile(path.resolve(tsconfig), {}, { ...system, onUnRecoverableConfigFileDiagnostic: () => {} })!
+const host = Object.assign(ts.createCompilerHost(cfg.options), {
+  readFile: system.readFile, fileExists: system.fileExists, directoryExists: system.directoryExists,
+})
+const program = ts.createProgram({
+  rootNames: targets.map((t) => path.resolve(t)),
+  options: { ...cfg.options, noEmit: true },
+  host,
+})
 const checker = program.getTypeChecker()
-const findings: string[] = []
+const findings: { file: string; line: number; message: string }[] = []
 
 const nullable = (t: TS.Type): boolean | "unknown" => {
   if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) return "unknown"
@@ -38,7 +56,10 @@ for (const file of targets) {
   if (!sf) continue
   const report = (n: TS.Node, what: string, t: TS.Type) => {
     const { line } = sf.getLineAndCharacterOfPosition(n.getStart())
-    findings.push(`${posix(file)}:${line + 1}  ${what}  类型为 ${checker.typeToString(t)}，不可能为空`)
+    findings.push({
+      file: posix(path.relative(repo, file)), line: line + 1,
+      message: `${posix(file)}:${line + 1}  ${what}  类型为 ${checker.typeToString(t)}，不可能为空`,
+    })
   }
   const visit = (n: TS.Node) => {
     if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n) || ts.isCallExpression(n)) && n.questionDotToken) {
@@ -61,6 +82,4 @@ for (const file of targets) {
   visit(sf)
 }
 
-for (const f of findings) console.log(f)
-console.log(`${findings.length} unneeded guards`)
-process.exit(findings.length ? 1 : 0)
+console.log(JSON.stringify(findings))

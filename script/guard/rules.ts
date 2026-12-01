@@ -345,10 +345,14 @@ export const SHAPE_RULES: Record<string, { level: Level; fix: string }> = {
   },
   "poll-loop": { level: "error", fix: "循环里 sleep 轮询。改为订阅事件、Deferred 或 Stream。" },
   "defensive-check": {
-    level: "warn",
-    fix: "新增的 ?. / ?? / === undefined。类型已保证非空时删除（unneeded-guards 会精确判定）。",
+    level: "error",
+    fix: "新增的 ?. / ?? / === undefined。类型已保证非空时删除。",
   },
-  fallback: { level: "warn", fix: "catch 后返回替代值 = 第二条成功路径。确属契约才保留。" },
+  fallback: { level: "error", fix: "catch 后返回替代值 = 第二条成功路径。确属契约才保留。" },
+  "unneeded-guards": {
+    level: "error",
+    fix: "类型已保证非空，新增判空超过基线。删除重复检查后再提交。",
+  },
   "await-in-loop": {
     level: "warn",
     fix: "循环内逐个 await 把 IO 串行化。考虑 Effect.forEach({ concurrency }) 或批量查询。",

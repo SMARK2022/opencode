@@ -2003,9 +2003,9 @@ const llmScenarios = new Set([
   "session.summarize",
 ])
 
-const main = Effect.gen(function* () {
+const main = (args: string[]) => Effect.gen(function* () {
   yield* Effect.addFinalizer(() => Effect.promise(() => disposeApps()).pipe(Effect.andThen(cleanupExercisePaths)))
-  const options = parseOptions(Bun.argv.slice(2))
+  const options = parseOptions(args)
   const modules = yield* Effect.promise(() => runtime())
   const effectRoutes = routeKeys(OpenApi.fromApi(modules.PublicApi))
   const selected = selectedScenarios(options, scenarios)
@@ -2049,10 +2049,14 @@ const main = Effect.gen(function* () {
   return undefined
 })
 
-Effect.runPromise(main.pipe(Effect.provide(TestLLMServer.layer), Effect.scoped)).then(
-  () => process.exit(0),
+export const run = (args: string[]) => Effect.runPromise(
+  main(args).pipe(
+    Effect.provide(TestLLMServer.layer),
+    Effect.scoped,
+  ),
+).catch(
   (error: unknown) => {
     console.error(`${color.red}${message(error)}${color.reset}`)
-    process.exit(1)
+    throw error
   },
 )

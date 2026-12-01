@@ -7,6 +7,12 @@ import { graph } from "./graph"
 import { guardPlan, closure, ALWAYS_RUN, FULL_RATIO } from "./affected-rules"
 
 export const TEST_FILE = /[._](test|spec)\.[cm]?[jt]sx?$/
+export const HTTPAPI = "script/guard/httpapi.test.js"
+export const HTTP_MODES = new Map(
+  ["coverage", "auth", "effect"].map(
+    (mode) => [`${HTTPAPI}#${mode}`, mode],
+  ),
+)
 export type TestPlan = {
   pkg: string
   mode: "full" | "files"
@@ -20,6 +26,7 @@ export async function planAffected(repo: string, changed: string[]) {
 
   const pkgs = await loadPackages(repo)
   const files = await listFiles(repo, "packages/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}")
+  files.push(...await listFiles(repo, HTTPAPI))
   const sources = new Map<string, string>()
   for (const file of files) sources.set(file, await Bun.file(path.join(repo, file)).text())
   const imports = Map.groupBy(graph(repo, pkgs, sources).edges, (edge) => edge.file)
@@ -38,7 +45,12 @@ export async function planAffected(repo: string, changed: string[]) {
     }
 
   // 独立 sdk-next 套件与 Playwright E2E 不进主线门禁；它们的源码仍参与依赖分析。
-  const tests = files.filter((f) => TEST_FILE.test(f) && policy.suite(f))
+  for (const test of HTTP_MODES.keys())
+    link(reverse, HTTPAPI, test)
+  const tests = [
+    ...files.filter((f) => TEST_FILE.test(f) && policy.suite(f)),
+    ...(sources.has(HTTPAPI) ? HTTP_MODES.keys() : []),
+  ]
   const testSet = new Set(tests)
   const always = tests.filter((f) => ALWAYS_RUN.some((re) => re.test(f)))
   const selected = new Set(always)
@@ -55,7 +67,8 @@ export async function planAffected(repo: string, changed: string[]) {
   }
 
   const suites = Map.groupBy(tests, (test) => {
-    const dir = pkgs.dirOf(test)
+    const dir = HTTP_MODES.has(test)
+      ? "opencode" : pkgs.dirOf(test)
     if (!dir) throw new Error("测试没有所属工作区包：" + test)
     return dir
   })
@@ -96,7 +109,10 @@ export async function planAffected(repo: string, changed: string[]) {
   const inputs = [
     ...closure(dependencies, [...plan.map((p) => p.pkg.replace(/^packages\//, "")), ...policy.contracts]),
   ].filter((dir) => pkgs.byDir.has(dir))
-  return { changed: changed.length, plan, always, inputs: inputs.map((dir) => "packages/" + dir).sort() }
+    .map((dir) => "packages/" + dir)
+  if (plan.flatMap((p) => p.tests).some((t) => HTTP_MODES.has(t)))
+    inputs.push("script/guard")
+  return { changed: changed.length, plan, always, inputs: inputs.sort() }
 }
 
 if (import.meta.main) {

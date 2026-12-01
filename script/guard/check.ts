@@ -139,7 +139,7 @@ async function main(): Promise<CheckResult> {
 
 async function analyze(root: string): Promise<CheckResult> {
   const notes: string[] = []
-  const counts: Counts = {}
+  const counts: Counts = { "unneeded-guards": {} }
   const lines: Lines = {}
   const hit = (rule: string, key: string, line: number, n = 1) => {
     ;(counts[rule] ??= {})[key] = (counts[rule][key] ?? 0) + n
@@ -185,6 +185,30 @@ async function analyze(root: string): Promise<CheckResult> {
     }
   }
 
+  for (const [pkg, files] of Map.groupBy(
+    inScope.filter((file) =>
+      counts["defensive-check"]?.[file] && /(?<!\.d)\.tsx?$/.test(file),
+    ),
+    (file) => file.split("/src/")[0],
+  )) {
+    const result = Bun.spawnSync([
+      process.execPath,
+      path.join(import.meta.dir, "unneeded-guards.ts"),
+      repo, root, path.join(repo, pkg, "tsconfig.json"),
+      ...files.map((file) => path.join(repo, file)),
+    ], { stdout: "pipe", stderr: "pipe" })
+    if (result.exitCode !== 0)
+      throw new Error(result.stderr.toString())
+    const findings: {
+      file: string; line: number; message: string
+    }[] =
+      JSON.parse(result.stdout.toString())
+    for (const finding of findings) {
+      hit("unneeded-guards", finding.file, finding.line)
+      notes.push(finding.message)
+    }
+  }
+
   // CI 配置：软失败与超时覆盖
   if (!only || only.some((f) => f.startsWith(".github/workflows/")))
     for (const wf of await listFiles(root, ".github/workflows/*.{yml,yaml}")) {
@@ -204,7 +228,7 @@ async function analyze(root: string): Promise<CheckResult> {
 
   const baselinePath = flag(args, "--baseline") ?? path.join(root, "script/guard/baseline.json")
   if (args.includes("--write-baseline")) {
-    if (only || staged || commitRef) throw new Error("--write-baseline 只能在完整工作区模式下使用")
+    if (only || staged) throw new Error("--write-baseline 只接受完整工作区或提交快照")
     const baseline: Baseline = {
       version: 3,
       generatedAt: new Date().toISOString(),
@@ -285,6 +309,9 @@ async function analyze(root: string): Promise<CheckResult> {
   const prevPath = flag(args, "--previous-baseline")
   if (prevPath) {
     const prev = validateBaseline(await Bun.file(prevPath).json())
+    if (prev.counts["unneeded-guards"] &&
+        !baseline.counts["unneeded-guards"])
+      throw new Error("不能移除已初始化的 unneeded-guards 基线")
     if (baseline.version < prev.version)
       violations.push({
         rule: "C2-baseline-raised",
@@ -298,7 +325,9 @@ async function analyze(root: string): Promise<CheckResult> {
       })
     for (const [rule, perKey] of Object.entries(baseline.counts))
       for (const [key, n] of Object.entries(perKey))
-        if (n > (prev.counts[rule]?.[key] ?? 0))
+        if (!(
+          rule === "unneeded-guards" && !prev.counts[rule]
+        ) && n > (prev.counts[rule]?.[key] ?? 0))
           violations.push({
             rule: "C2-baseline-raised",
             level: "error",

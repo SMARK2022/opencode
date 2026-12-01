@@ -98,7 +98,7 @@ export const GuardPlugin: Plugin = async ({ $, client, worktree }) => {
             {
               type: "text",
               text:
-                `[guard] 本会话改动的文件未通过门禁。需要修复时回复“继续”。\n\n` +
+                `[guard] 本会话改动的文件未通过门禁，必要时请注意检查以及修正你的修改所引入的问题。\n\n` +
                 `${r.stdout.toString()}\n${r.stderr.toString()}`.trim(),
             },
           ],

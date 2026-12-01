@@ -39,6 +39,10 @@
 
 写法和规模检查聚焦本次改动。存量允许项按规则和文件/依赖边登记，新增代码的默认允许数为零。
 
+`defensive-check`、`fallback`、`unneeded-guards`、`history-comment`
+均默认阻断逐文件超基线的提交；类型检查读取同一暂存或提交快照。
+HTTP API 的 coverage/auth/effect 分别建图、按命中行选测，进入现有 Preflight Matrix 的并行任务池。
+
 选测试先沿静态 import 图反向查找受影响的测试。共享夹具可能连到整个包，覆盖率图可用时再按命中的源码行缩小范围。静态选测和覆盖率选测都使用 `guardPlan`：根配置升级全部主线包，包内公共输入只升级所属包，依赖补丁按锁文件定位受影响的主线包。
 
 单个测试文件失败、超时或缺少有效 LCOV 时，建图跳过该文件的覆盖记录，下次选测该包时仍运行它。整包无有效记录时保留上次发布的图。Playwright E2E 和性能套件不混入普通选测；schema、protocol 单独运行固定契约。
@@ -267,7 +271,6 @@ CI 显式传入 `--head HEAD`，使两个版本都从各自的工作树启动。
 | `GUARD_PREFLIGHT`                | `auto`（默认）gh 不可用时只提示；`required` 时阻断；`off` 不触发 preflight（push 之后由 CI 补测）               |
 | `GUARD_PREFLIGHT_PLATFORMS`      | 平台敏感改动的 preflight 平台，默认 `macos,linux`                                                               |
 | `GUARD_PREFLIGHT_FULL_PLATFORMS` | 只因全量测试触发的 preflight 平台，默认 `linux`                                                                 |
-| `GUARD_UNNEEDED=error`           | 多余防御检查从提示改为阻断                                                                                      |
 | `GUARD_MAP_SYNC=off`             | 不自动下载覆盖率图                                                                                              |
 | `GUARD_TYPESCRIPT`               | typescript 模块路径（默认从 node_modules 解析）                                                                 |
 | `GUARD_IDLE`                     | 见插件一节                                                                                                      |

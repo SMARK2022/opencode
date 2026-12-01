@@ -278,3 +278,35 @@ test("测试输入包含计划内的包和它们加载到的包", async () => {
   const result = await planAffected(repo, ["packages/core/src/value.ts"])
   expect(result.inputs).toEqual(expect.arrayContaining(["packages/core", "packages/opencode"]))
 })
+
+test("HTTP API 三模式参与发现、建图和按变更行选测", async () => {
+  const dir = "packages/opencode"
+  const entry = "script/guard/httpapi.test.js"
+  const modes = ["auth", "coverage", "effect"]
+  const ids = modes.map((mode) => `${entry}#${mode}`)
+  const source = `${dir}/src/value.ts`
+  const repo = await fixture({
+    [`${dir}/package.json`]: pkg("opencode"),
+    [source]: "export const value = 1\n",
+    [entry]: `import { test, expect } from 'bun:test'
+import { value } from '../../${source}'
+for (const mode of ['auth', 'coverage', 'effect'])
+  test(mode, () => expect(value).toBe(mode === 'auth' ? 2 : 1))`,
+  })
+  const folder = path.join(repo, dir)
+  const planned = await planAffected(repo, [source])
+  expect(planned.plan[0].tests).toEqual(ids)
+  expect(planned.inputs).toContain("script/guard")
+  const out = path.join(repo, ".git", "coverage.json")
+  const map = await buildCoverageMap(folder, out, 1)
+  expect(Object.keys(map.tests).sort()).toEqual(ids)
+  expect(Object.values(map.tests).filter(Boolean)).toHaveLength(2)
+  const selected = await selectTests(folder, out, [])
+  expect(selected.tests).toEqual([`${entry}#auth`])
+  await Bun.write(path.join(repo, source), "export const value = 2\n")
+  const changed = await selectTests(folder, out, [source])
+  expect(changed.tests).toEqual(ids)
+  map.tests = { [ids[2]]: map.tests[ids[2]] }
+  await Bun.write(out, JSON.stringify(map))
+  expect((await selectTests(folder, out, [])).tests).toEqual(ids.slice(0, 2))
+})

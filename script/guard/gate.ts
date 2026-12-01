@@ -4,7 +4,8 @@
 //   bun script/guard/gate.ts commit --message <file>    commit-msg：暂存区静态检查 + 改动规模（不碰其他 Agent 未暂存的改动）
 //   bun script/guard/gate.ts stop --files a.ts,b.ts     Agent 结束回合：只看本会话改过的文件 + 受影响测试
 //   bun script/guard/gate.ts push [--since <ref>]       pre-push：待推送提交的静态检查 + 选中测试 + 契约测试 + 按需 preflight
-//   bun script/guard/gate.ts suites --since <ref>       CI 平台任务：执行选中测试与多余防御检查
+//   bun script/guard/gate.ts suites --since <ref>       CI 平台任务：执行选中测试
+// 多余防御由统一规则任务检查。
 //   bun script/guard/gate.ts contracts                  CI 契约任务：只跑 schema 和 protocol
 //
 // 本地不跑全量测试：选测试的结果是全量、或工作区里有会被测试加载的未提交改动时，转交 preflight，
@@ -19,7 +20,8 @@ import os from "node:os"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { git, gitPath, flag, posix, originRepo } from "./lib"
 import { MAIN_BRANCH } from "./rules"
-import { guardPlan, ALWAYS_RUN, RUNTIME_SOURCE } from "./affected-rules"
+import { guardPlan, ALWAYS_RUN } from "./affected-rules"
+import { HTTPAPI, HTTP_MODES } from "./affected"
 import { selectTests } from "./select-tests"
 import { UI } from "./ui"
 
@@ -111,25 +113,6 @@ function failureSummary(output: string) {
     }
   }
   return entries
-}
-
-// 类型感知的多余防御检查：默认只提示（GUARD_UNNEEDED=error 时阻断）
-async function unneededGuards(files: string[]) {
-  const enforce = process.env.GUARD_UNNEEDED === "error"
-  for (const [pkg, list] of Map.groupBy(
-    files.filter((f) => RUNTIME_SOURCE.test(f) && /(?<!\.d)\.tsx?$/.test(f)),
-    (f) => f.split("/src/")[0],
-  )) {
-    const r = await step(
-      "多余防御检查",
-      `${pkg} · ${list.length} 个文件`,
-      ["bun", path.join(here, "unneeded-guards.ts"), `${pkg}/tsconfig.json`, ...list],
-      {
-        states: { 0: "ok", 1: enforce ? "fail" : "warn" },
-      },
-    )
-    if (r.state === "warn") notes.push(`多余防御（提示）：\n${r.out.trim()}`)
-  }
 }
 
 // 覆盖率图由 nightly 发布到 release「guard-coverage-map」；本地没有或超过一天才去取（GUARD_MAP_SYNC=off 关闭）
@@ -279,8 +262,11 @@ function testJobs(plans: Plan[]) {
       return []
     }
     const cwd = path.join(repo, plan.pkg)
-    const rel = plan.full ? [] : plan.tests.map((t) => `./${posix(path.relative(cwd, path.join(repo, t)))}`)
-    return [
+    const ordinary = plan.tests.filter((t) => !HTTP_MODES.has(t))
+    const rel = plan.full ? [] : ordinary.map(
+      (t) => `./${posix(path.relative(cwd, path.join(repo, t)))}`,
+    )
+    const jobs = [
       async () =>
         step(
           "测试",
@@ -288,6 +274,15 @@ function testJobs(plans: Plan[]) {
           [...plan.command, "--dots", "--preload", path.join(here, "leak-preload.ts"), ...rel],
           { cwd, progress: testProgress(await estimateCases(cwd, rel)) },
         ),
+    ]
+    return [
+      ...(plan.full || ordinary.length ? jobs : []),
+      ...plan.tests
+        .filter((t) => HTTP_MODES.has(t))
+        .map((t) => () => step("HTTP API", t, [
+          "bun", "test", path.join(repo, HTTPAPI),
+          "--test-name-pattern", `^${HTTP_MODES.get(t)}$`,
+        ], { cwd: here })),
     ]
   })
   return { jobs, deferred }
@@ -350,9 +345,9 @@ async function push() {
   const remote = !ci && range.length > 0 && testsMode === undefined && process.env.GUARD_PREFLIGHT !== "off"
   if (remote && (await preflight(sha, base, plan, "主线验证")) !== "skip") return
 
-  // 规则检查、多余防御检查、选测试互不依赖，同时进行
+  // 规则检查与选测试互不依赖，同时进行
   if (testing) syncMaps()
-  const [, , selection] = await Promise.all([
+  const [, selection] = await Promise.all([
     step("规则检查", `${since}..${sha.slice(0, 8)} · ${range.length} 个文件`, [
       "bun",
       path.join(here, "check.ts"),
@@ -362,7 +357,6 @@ async function push() {
       "--changed-since",
       base,
     ]),
-    unneededGuards(range),
     testing ? planTests(range) : undefined,
   ])
 
@@ -422,7 +416,7 @@ async function main() {
   } else if (tier === "stop") {
     const files = (flag(args, "--files") ?? "").split(",").map(posix).filter(Boolean)
     if (!files.length) return 0
-    const [, , selection] = await Promise.all([
+    const [, selection] = await Promise.all([
       step("规则检查", `本会话 ${files.length} 个文件`, [
         "bun",
         path.join(here, "check.ts"),
@@ -430,7 +424,6 @@ async function main() {
         "--files",
         files.join(","),
       ]),
-      unneededGuards(files),
       testsMode === "off" ? undefined : planTests(files),
     ])
     if (!failures.length && selection) {
@@ -445,7 +438,6 @@ async function main() {
     const files = range.out.split("\0").filter(Boolean)
     syncMaps()
     const selection = await planTests(files)
-    await unneededGuards(files)
     if (!failures.length) await parallel(testJobs(selection.plans).jobs)
   } else if (tier === "push") {
     await push()
