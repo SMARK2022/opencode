@@ -2,21 +2,21 @@
 
 > Status: verified
 >
-> Revision: R2
+> Revision: R4
 >
-> Approved revision: R2
+> Approved revision: R4
 >
 > Audit mode: full-scope plan, then implementation
 >
 > Requirement source: conversation excerpts in section 1
 >
-> Implementation allowed: no further material changes; R2 verified
+> Implementation allowed: no further material changes; R4 verified
 >
-> Last updated: 2026-12-01
+> Last updated: 2026-12-02
 
 This is the sole implementation specification. The fixed pre-R1 baseline is
-`d50ece36e8b91907d3a81690415116394688803b`. No previous implementation for this
-requirement is present. Exclude the pre-existing TUI, plan and `.opencode/tool`
+`d50ece36e8b91907d3a81690415116394688803b`. The retained implementation was
+introduced by `b4661269d`, replayed as `ee588b55e`. Exclude the pre-existing TUI, plan and `.opencode/tool`
 working-tree changes from all task comparisons and the commit.
 
 ## 1. Verbatim Requirement
@@ -31,6 +31,14 @@ working-tree changes from all task comparisons and the commit.
 
 > - **目标终态**：<verified-implementation-and-commit>
 
+> 按理来讲，当前工作区内容可以rebase。
+
+> 当前远端的这个AB内容已经修正了，因此你需要去重新进行preflight推送，或者说进行push。
+
+> 可以进行一次相应的Push，Push的时候它会触发Preflight，你就可以看一下最终的Preflight到底通不通过，同时自己进行HTTP API测试。
+
+> 让你去调整RAID相应的preflight性能测试preflight的东西是你不能去调整的workflow你也不能去调整。与此同时你要考虑到远端或者说线上CI的容器的性能是不固定的，有的时候好有的时候坏，不要让你的东西成为一个对时序或者偶发性负载敏感的东西。
+
 The GOAL message's stage, audit, commit and blocking gates apply in full. The
 previous upstream investigation was completed separately (`.temp/third-party/pi`
 and `.temp/third-party/codex`). This plan implements the default TUI Read fix.
@@ -41,6 +49,7 @@ and `.temp/third-party/codex`). This plan implements the default TUI Read fix.
 - No change to 16 KiB stream blocks, content/auxiliary budgets, output formatting, stub policy, permission, file classification, outline eligibility or cancellation.
 - No guarantee of two seconds across slower storage, arbitrary file sizes or concurrent workloads; about two seconds is a same-scenario benchmark target.
 - No change in user workflow; directed Grep remains useful for content searches and is not part of the repair.
+- Do not modify Preflight, workflow, benchmark scripts or their thresholds. Do not add a timing-sensitive correctness test; withdraw this task's newly added large-file CPU test rather than adjust its clock or budget.
 
 ## 3. Repository Context
 
@@ -100,10 +109,10 @@ Normal EOF is distinct from bounded early stop. The stream is destroyed in
 
 | ID | Behavioral invariant | Evidence | Existing test |
 | --- | --- | --- | --- |
-| INV-01 | Default TUI/V1 Read skips unreturned prefix content with materially less CPU on the first deep read, without any cross-call state. | User scenario and measured baseline below. | No baseline performance lock; add S1. |
-| INV-02 | Preserve exactly the selected page, normalization, line numbering, zero limit, EOF and out-of-range for normal and mixed separators; preserve permissive decoding/BOM behavior in returned bytes. | `read-lines.ts:125-172,210-263,318-331`, V1 page/error consumers. | V1 offset, UTF-8/CRLF, empty and out-of-range tests; S1 crosses a CRLF and reaches EOF. |
+| INV-01 | Default TUI/V1 Read skips unreturned prefix content with materially less CPU on the first deep read, without any cross-call state. | User scenario and measured baseline below. | The isolated original-size real-tool experiment and unchanged existing A/B performance gate; no new timing-sensitive unit test. |
+| INV-02 | Preserve exactly the selected page, normalization, line numbering, zero limit, EOF and out-of-range for normal and mixed separators; preserve permissive decoding/BOM behavior in returned bytes. | `read-lines.ts:125-172,210-263,318-331`, V1 page/error consumers. | Existing V1 offset, UTF-8/CRLF, empty and out-of-range tests; complete-page differential and real HTTP continuation experiment. |
 | INV-03 | Window content and auxiliary byte limits, exact or lower-bound counts, continuation, callbacks and abort remain as before. Strict Native and outline must not acquire a path that skips validation or callbacks. | Native strict/binary callback and outline auxiliary settings; bounded content/auxiliary budget contract. | Existing Core and V1 Read suites and independent differential check. |
-| INV-04 | No new retained storage or per-file growing memory; respect user diff, average line-length and test caps. | User requirement. | Fixed-buffer ownership by inspection, measured process RSS, and mechanical diff checks. |
+| INV-04 | No new retained storage or per-file growing memory; respect user diff, average line-length and test caps; no new clock-sensitive correctness gates or changes to Preflight/workflow. | User requirement. | Fixed-buffer ownership by inspection, measured process RSS, and mechanical diff checks; final test file equals pre-R1 content. |
 
 ## 8. First Divergence and Root Cause
 
@@ -180,10 +189,10 @@ public tool contracts remain unchanged. All working state dies with this parser.
 
 | Requirement or invariant | Production path | Planned file/change | Behavioral test |
 | --- | --- | --- | --- |
-| INV-01 and about-two-second goal | Default TUI -> V1 Read -> permissive prefix | `read-lines.ts` byte span before actual content | S1 real V1 Read CPU ceiling and expected page; original-size actual V1 tool executed by isolated `tool-live` probe |
-| INV-02 | Same finishing state at exact boundary and EOF, including attachment ranges | Reuse `finishLine`, `pendingCR`, `lineHasContent`, decoder and content suffix | S1 split CRLF and EOF; existing Read suites; `diff-live` explicitly compares solitary CR and full page and budget |
+| INV-01 and about-two-second goal | Default TUI -> V1 Read -> permissive prefix | `read-lines.ts` byte span before actual content | Original-size actual V1 tool experiment, previously red on pre-R1 and green on final unchanged production; unchanged existing A/B gate |
+| INV-02 | Same finishing state at exact boundary and EOF, including attachment ranges | Reuse `finishLine`, `pendingCR`, `lineHasContent`, decoder and content suffix | Existing Read suites; `diff-live` explicitly compares solitary CR and full page/budget; real HTTP smoke verifies deep CRLF and continuation |
 | INV-03 | Same post-window and strict/outline paths | No change to driver's physical block size, budget or strict path; pass full original chunk charge to suffix | Existing Core/V1 suites and differential comparisons of full `ReadPage` |
-| INV-04 | One file reader per invocation; no shared scan or retained buffers | Zero-copy byte view and scalar locals | Peak RSS sampled by comparable isolated runs; diff and case count checks |
+| INV-04 | One file reader per invocation; no shared scan or retained buffers; load-insensitive correctness suite | Zero-copy byte view and scalar locals; remove only the new CPU-threshold test | Peak RSS sampled by comparable isolated runs; zero final test diff and zero Preflight/workflow diff |
 
 ## 14. Reverse Traceability
 
@@ -198,26 +207,26 @@ public tool contracts remain unchanged. All working state dies with this parser.
 | File | Add / modify / delete | Exact responsibility of the change | Expected line delta |
 | --- | --- | --- | --- |
 | `packages/core/src/tool/read-lines.ts` | Modify | Pre-window byte scan and local handoff inside existing parser | 35–48 additions plus 1 deletion, within 60 total |
-| `packages/opencode/test/tool/read.test.ts` | Modify | One actual V1 tool regression through existing `it.instance`, `put`, `run` | About 24–32 additions, at most 80 |
+| `packages/opencode/test/tool/read.test.ts` | Restore only task-added block | Remove the 24-line CPU-threshold test added by this task; preserve every pre-R1 test unchanged | Final diff against pre-R1: 0; rework: 24 deletions |
 | `docs/plans/read-deep-offset-performance.md` | Add | Canonical, audit and implementation evidence | Plan only; outside code limits |
 
 ## 16. TDD Behavior Slices
 
-| Order | Red behavior | Why baseline code before R1 fails | Minimal green behavior | Regression protected |
-| --- | --- | --- | --- | --- |
-| S1 | V1 Read on a real `.log` returns the intended two lines near EOF under a generous **550,000 µs user CPU** ceiling | The same ~65 MiB prefix costs around 1 s CPU before the tool can return either line. Assert the page and then fail on CPU, not test timeout | Skip pre-window characters without touching the decoded page path | Direct tool result and CPU cost of the reported small-window deep read, with CRLF split at the tool's reader block boundary |
+The original regression was executed red before the production repair, and the
+original-size actual V1 Read was verified red/green separately (§18 and §23).
+The user now explicitly requires no load-sensitive tests or changes to the
+existing Preflight/workflow. The task-added CPU assertion is withdrawn in full;
+switching clocks still leaves a hardware-dependent threshold and is rejected.
 
-Use `262_144` repetitions of the independent 260-byte ASCII fixture row in
-section 18, a `16*1024 - 1` ASCII continuation line plus `\r\n`, then
-`target \u{1F60A}\r\nfollow-up` (no final newline). Read `offset=262_146`,
-`limit=2` and expect the explicit text, starting offset, exact total, and final-page
-status through the existing `run` adapter. Time only the tool call with
-`process.cpuUsage`; fixture creation is outside the measurement. User CPU avoids
-disk wall waiting; the portable committed check has substantially more headroom
-than the candidate's 99–135 ms measured user CPU and does not wait for a timeout
-on the baseline. No private-call counters, fabricated parser inputs or
-production instrumentation in the committed test. Existing behavior-only
-checks stay in their current suites rather than adding baseline-passing tests.
+| Order | Observed failing behavior | Why it fails | Minimal repair | Verification retained |
+| --- | --- | --- | --- | --- |
+| S1 | The task-added unit test fails in Preflight although both A/B groups and their aggregate pass | A fixed per-process CPU limit counts unrelated threads and varies with runner hardware; no product SLA owns that correctness assertion | Delete only the 24-line test introduced by the Read commit; no replacement threshold, timer or large fixture in unit tests | All 84 pre-R1 V1 Read tests; 32 Core Read tests; existing independent HTTP and full-page differential probes; unchanged real A/B gate |
+
+No new regression assertion merely retests baseline-passing behavior. Existing
+page/EOF/UTF-8/budget tests retain their assertions and production path. The
+large fixture remains solely a local diagnostic recorded in this plan, not a
+test discovered by normal CI. To avoid unnecessary heavy reruns, retain the
+original-size and full A/B results while the production file's hash is unchanged.
 
 ## 17. Comments
 
@@ -229,7 +238,6 @@ or algorithm narration in comments.
 
 | Command | Working directory | Evidence produced |
 | --- | --- | --- |
-| `bun test --test-name-pattern 'reads a deep text page without spending CPU on skipped content' test/tool/read.test.ts` | `packages/opencode` | S1 red on unchanged production, then green. |
 | `bun test --timeout 30000 --only-failures test/tool/read.test.ts` | `packages/opencode` | All compatibility Read tests, public result, data and error behavior. |
 | `bun test test/tool-read-filesystem.test.ts test/tool-read.test.ts` | `packages/core` | Shared parser consumer and strict Core contracts. |
 | `bun typecheck` | `packages/core` and `packages/opencode` separately | Package types and integration signatures. |
@@ -238,6 +246,7 @@ or algorithm narration in comments.
 | `READ_PROBE=diff-live bun ../../.temp/read-deep-offset-audit-probe.ts` | `packages/core` | Real emitted page and physical-budget equality against pre-R1 code; no committed test cases added for baseline-passing behavior. |
 | `git diff --check d50ece36e -- packages/core/src/tool/read-lines.ts packages/opencode/test/tool/read.test.ts docs/plans/read-deep-offset-performance.md` | root | Whitespace and scoped diff hygiene. |
 | `git diff --numstat d50ece36e -- packages/core/src/tool/read-lines.ts packages/opencode/test/tool/read.test.ts`; use `git diff --unified=0` added lines and `git show d50ece36e:packages/core/src/tool/read-lines.ts` | root | Verify added+deleted budgets, case count, and mean character length over new lines including blanks. |
+| `git diff --exit-code d50ece36e -- packages/opencode/test/tool/read.test.ts`; `git diff --exit-code 2fe6ee49e -- script/guard .github/workflows` | root | No new timing test and no changes to Preflight or workflow. |
 
 Reproducible feedback recipe (pass the indicated quoted body to `bun -e` in
 `packages/core`; set `READ_BENCH_LARGE=1` for the original-size probe). Run three
@@ -306,6 +315,33 @@ LF/CRLF/CR splits, terminal CR/content, empty files, offsets up to 15, `limit=0`
 and byte-cap crossing; test chunks 1/2/7/32/16384 bytes. No differences. Strict
 and auxiliary-only inputs stay on their existing route and have package-level
 regressions. All experiments used synthetic files and closed/deleted fixtures.
+
+### Withdrawn Timing Experiment
+
+The first new-baseline Preflight, `46686087598`, passed both A/B groups and their
+aggregate. Its sole test failure was S1: **653,944 µs process CPU** while the
+entire test took **441.72 ms wall**. Process CPU includes other threads, whereas
+the removed synchronous byte/character work is on the main JS thread. Its
+measurement was therefore not scoped to the behavior being asserted.
+
+On pinned Bun 1.4.4, `process.threadCpuUsage` exists and is declared by the
+installed Node types. An in-memory substitution of just those two calls gives:
+
+| Parser / background load | Wall ms | Process user µs | Main-thread user µs | Same 550,000 µs verdict |
+| --- | --- | --- | --- | --- |
+| Pre-R1 / none | 763 | 1,131,483 | 746,845 | Red |
+| Current / one busy worker | 189 | 442,956 | 109,046 | Green |
+| Current / three busy workers | 219 | 1,058,235 | 109,170 | Green |
+
+Reproduction: `.temp/read-thread-cpu-probe.ts` loads the existing test through
+a Bun `onLoad` hook, replaces `process.cpuUsage` with `process.threadCpuUsage`
+only in the measured test span, prints both clocks, and optionally starts three
+bounded two-second CPU workers before the span. `READ_CPU_BASELINE=1` loads the
+fixed `d50ece36e` parser using `git show`; `READ_CPU_NOISE=1` enables workers.
+Run either environment variable with `../../.temp/ci-runtime.VCFPnn/bun-linux-x64-baseline/bun test --preload ../../.temp/read-thread-cpu-probe.ts --test-name-pattern 'reads a deep text page without spending CPU on skipped content' test/tool/read.test.ts`
+from `packages/opencode`. This was an isolated experiment before the user's
+clarification. It is not part of the final design: no timer-call substitution
+will be committed, since the user forbids load-sensitive correctness tests.
 
 The isolated `ReadTool.execute` probe below uses the existing real `run` test
 seam and asserts the requested text, truncation, next line and non-exact total.
@@ -497,10 +533,10 @@ it.instance("isolated original-size V1 ReadTool benchmark", () =>
 
 | Metric | Estimate / cap | Justification |
 | --- | --- | --- |
-| Files added / modified / deleted | 1 plan / 1 production + 1 test / 0 | Same owner and existing V1 seam |
+| Files added / modified / deleted | 1 plan / 1 production / 0 relative to pre-R1; rework also restores the existing test file | Same owner; all pre-R1 tests preserved |
 | Production lines | <=60, additions + deletions | No driver, caller or behavior outside prefix |
 | Mean production added-line length | <= original mean: 31.372 Unicode characters (10,949 / 349 lines, blanks included) | Treat user's average as a ceiling, count blank lines as zero (final newline terminates last line); readable formatting, no padding |
-| Test lines / new cases | <=80 lines, <=3 cases; planning one case | End-to-end behavior without a large suite or timeout-based failure |
+| Test lines / new cases | Final pre-R1 diff 0, new cases 0; rework removes 24 task-added lines | No new clock, CPU or load-dependent assertion |
 | Generated lines | 0 | No public interfaces touched |
 
 ## 20. Real Risks and Open Decisions
@@ -544,11 +580,15 @@ the specified Chinese message and hooks enabled.
 | --- | --- | --- | --- |
 | R1 | Initial plan | None | INV-01 to INV-04, primary prefix phase + S1 |
 | R2 | 4, 6, 11, 13, 18, 22 | B-01: tool-level original-size red/green; B-02: executable pre-R1 comparison including same/split-chunk lone CR and exhausted tail; add V1 attachment caller | No production concept, test slice, or file-plan change; isolated probes only |
+| R3 | 1, 7, 16, 18, 22, 23 | Preflight exposed process-wide CPU contamination; observe only the main thread with the same threshold, proven red on pre-R1 and green under unrelated workers | No production changes, cases, helpers, or threshold increases. Two test timer calls change. Full baseline-to-target design retained. |
+| R4 | 1, 2, 7, 13, 15, 16, 18, 19, 22, 23 | User explicitly excludes Preflight/workflow changes and any clock/load-sensitive additions. Withdraw task-added timing test entirely; preserve production and existing regression/A-B infrastructure | Removes S1 CPU-threshold test and its 65 MiB fixture. No new tests, clocks, thresholds or production concepts. R3 audit was interrupted, never approved or implemented. |
 
 | Round | Audited revision | Full scope? | Blocking findings | Non-blocking findings | Result | Invocation reference |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | R1 | yes | B-01, B-02 | §6、§11 可补记 V1 文件附件范围读取 | **BLOCK — R1** | `ses_dcf1974f1ffey9iKDU3Lycqrrr`, plan blob `74d382e6ae37e23e01dc7b8387f6df92d451c3e1` |
 | 2 | R2 | yes | No blocking findings. | §18: “assert … total” 可改为 “assert … total exactness” | **APPROVE — R2** | `ses_dcf1974f1ffey9iKDU3Lycqrrr`, plan blob `d44beae5c7858285ac4ced520c89800a136cbd35` |
+| 3 | R3 | interrupted by user | No verdict | No verdict | Superseded by user clarification | `ses_dcf1974f1ffey9iKDU3Lycqrrr` |
+| 4 | R4 | yes | No blocking findings. | Opening baseline wording and original Push/HTTP quote | **APPROVE — R4，全范围计划审计。** | `ses_dcd91ba4fffeaxauK8jbBmB5Hz`, plan blob `e91dfccf6930286e77790387819796066c1efe5f` |
 
 <details>
 <summary>R1 independent verdict (verbatim)</summary>
@@ -644,6 +684,63 @@ No blocking findings.
 
 </details>
 
+<details>
+<summary>R4 plan verdict (verbatim)</summary>
+
+## Blocking findings
+
+No blocking findings.
+
+## Non-blocking findings
+
+- `docs/plans/read-deep-offset-performance.md:18–20` 的“此前没有实现”已过时。当前已有 `ee588b55e`，§23 也记录了这次实现；应将开头改为描述固定基线及已保留的实现。
+- §1 尚未逐字收录“允许 Push，并自行进行 HTTP API 测试”的原话。§13、§23 已涵盖该验证，现有 `.temp/read-httpapi-smoke.ts:17–66` 也确实经过 HTTP、V1 会话和真实 Read；可补齐原话及探针执行记录的定位。这属于记录修正，无需扩展实现。
+
+## Follow-up
+
+Native V2 仍逐段验证深前缀，见 `packages/core/src/tool/read-filesystem.ts:276–301`。该路径与固定基线一致，本次默认 TUI 修复没有增加其成本，继续作为独立后续事项。
+
+## Rejected speculation
+
+- 无需新增索引、缓存、跨调用游标或备用读取器。现有顺序读取负责定位，优化负责省掉未返回前缀的解码和逐字符处理。
+- 不将任意存储、任意并发负载下的两秒响应变成硬性 SLA。保留原规模诊断基准，同时撤销常规测试中的固定 CPU 门槛，符合用户最新约束。
+
+## Requirement and traceability coverage
+
+- **生产入口已核实：** 默认 TUI 经 daemon，调用 `/session/{sessionID}/prompt_async`，进入 V1 `SessionPrompt`，最终调用旧版 Read leaf 和共享解析器。依据包括 `packages/tui/src/component/prompt/index.tsx:1335`、`packages/sdk/js/src/v2/gen/sdk.gen.ts:4475`、`packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts:487`、`packages/opencode/src/session/tools.ts:322`。
+- **修复位置正确：** 基线先解码整块，再逐字符丢弃前缀；当前方案直接在共享解析器的前缀阶段扫描分隔符，复用 `finishLine`，并保留后缀的原物理块记账，见 `packages/core/src/tool/read-lines.ts:264–312`。
+- **受影响行为覆盖完整：** 已核对 CRLF、孤立 CR、跨块交接、未终止末行、EOF、正文与辅助预算，以及严格解码和 outline 的保留路径。§18 的完整页差分探针仍覆盖原先 B-02 指出的交接位置。
+- **Revision Delta 合理：** 相对最后已审计的 R2，生产文件保持同一 blob。R3 的时钟替换没有进入源码；R4 删除本任务新增的 24 行 CPU 测试，不增加生产分支、状态或测试用例。
+- **验证仍针对原需求：** §18 保留真实 V1 Read 的原规模基准和固定基线对照；常规测试恢复全部 pre-R1 断言。已直接检查 CI 日志中的 `653944 > 550000` 失败及对应测试源码，撤销这个新增门槛有明确依据。
+
+本轮核对了源码、固定基线、完整任务差分、探针源码及现有 CI 失败日志；未重跑 Bun、HTTP 或大文件性能实验。R4 实施后的定向测试、新候选 Preflight 和实现审计仍须完成。
+
+## Primary-path and fallback verdict
+
+共享解析器仍是唯一的行计数、分页和预算执行路径。字节扫描仅替换符合条件的宽松模式前缀处理；正文、辅助扫描、严格模式、BOM 剥离和 outline 沿用各自现行契约。
+
+无新增 fallback，新增生产诊断决策面为 0%。
+
+## Code quality verdict
+
+计划阶段通过。保留的生产差分为 **48 增、1 删**，生产 blob 与此前已审计版本一致；新增行平均长度记录为 **29.708 字符**，低于基线 **31.372**，包含空行。R4 的最终测试差分目标为 **0 行、0 个新用例**。
+
+已确认 `script/guard` 和 `.github/workflows` 相对集成基线没有差分。未引入公共接口、依赖或跨调用状态。
+
+## Release verdict
+
+**APPROVE — R4，全范围计划审计。**
+
+批准仅适用于：
+
+- 计划：`docs/plans/read-deep-offset-performance.md`
+- Plan blob：`e91dfccf6930286e77790387819796066c1efe5f`
+- 固定 pre-R1 基线：`d50ece36e8b91907d3a81690415116394688803b`
+
+下一阶段按 R4 删除指定测试、完成验证和全范围实现审计，再执行提交及受现有门禁约束的 Push。
+
+</details>
+
 ## 23. Implementation Evidence
 
 ### Actual Files and Diff
@@ -653,9 +750,9 @@ No blocking findings.
   hand the same chunk's unconsumed text to the prior `processText` with the
   full chunk charge. The two advancing searches use chunk length as the absent
   delimiter position; `finishLine` remains the line-completion owner.
-- `packages/opencode/test/tool/read.test.ts`: 24 additions, 1 real V1 tool case.
-  It checks the requested page and exact EOF before asserting a bounded amount
-  of CPU, with no private-call counts or per-test timeout change.
+- `packages/opencode/test/tool/read.test.ts`: the 24-line test added in R2 is
+  removed in R4. `git diff --exit-code d50ece36e --` for this path succeeds;
+  earlier test evidence below records history only.
 - This plan is the only additional file. No unrelated tracked work or temporary
   benchmark file is part of the task diff.
 - Average added production line: 29.708 characters, baseline 31.372 (blank
@@ -711,6 +808,34 @@ are unverified. The representative synthetic probe did not clear the OS page
 cache. Native V2 prefix performance remains the documented follow-up; the Core
 regression verifies its behavior, not a speed claim.
 
+### Current Integration and Timing Rework
+
+With explicit user permission, `git rebase --autostash origin/dev1-smark`
+replayed the two local commits on `2fe6ee49e6c153655f954ce621348331c0378012`.
+`git range-diff` verified unchanged patches; pre/post hashes of pending tracked,
+staged and untracked inventories matched. Read is `ee588b55e`, and the unrelated
+Apply Patch commit is `c71e63c94`. Both remain in the branch as requested.
+HTTP Read passed again on pinned Bun 1.4.4 after integration.
+
+Preflight `https://github.com/SMARK2022/opencode/actions/runs/46686087598`
+completed with basic/extended/aggregate performance and rules all passing.
+Linux reported 5,460 passing tests, 45 skips and the single S1 clock-scope failure above.
+The R3 clock substitution was never implemented; its plan audit was interrupted.
+R4 removed the task-added test after exact-revision approval. Prior R2 code and
+benchmark evidence remain valid for the unchanged production path; the final
+existing test suite contains no new CPU SLA. The existing Preflight implementation,
+workflow, A/B workloads and limits are unchanged. Re-run that same gate on the
+new candidate and push only when all its required jobs pass.
+
+R4 verification: on pinned Bun 1.4.4, the full existing V1 Read suite passes
+**84 tests / 395 assertions** in 17.51 s. The isolated complete-page differential
+again passes all **16,052 cases**. `git diff --exit-code 2fe6ee49e -- script/guard
+.github/workflows` succeeds. Production hash remains
+`04ddb54638f1b05f381f7ab7ccbc5385cb6d4531`; no source behavior changed in this
+rework, and no additional original-size run is needed. R4 preserves the prior
+HTTP smoke after rebase: actual POST create 200, prompt_async 204, GET messages
+200, two completed Read calls and correct EOF, 13 assertions, 5.58 s.
+
 Continuation instruction (user, after implementation audit):
 “自行完整进行，避免在没有完全实现的时候，进行不必要的重型测试。”
 The new test was run narrowly before the implementation; comprehensive checks
@@ -722,6 +847,7 @@ uses existing verification evidence plus mechanical scope checks.
 | Round | Plan revision | Full original scope? | Blocking findings | Non-blocking findings | Result | Invocation reference |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | R2 | yes | No blocking findings. | §16 precise test-assertion wording | **APPROVE — R2，全范围实施审计。** | `ses_dcf08e66cffePO65l6f6WqYq3w` |
+| 2 | R4 | yes | No blocking findings. | Correct prior CI total to 5,460 pass / 45 skip / 1 fail | **APPROVE — R4，全范围实施审计。** | `ses_dcd8cb04bffeuMQF4L4wCJ9ZiW` |
 
 <details>
 <summary>R2 implementation verdict (verbatim)</summary>
@@ -759,5 +885,77 @@ No blocking findings.
 ## Release verdict
 
 **APPROVE — R2，全范围实施审计。** 仅适用于本次核对的计划 `00004b7c7d8c`、生产文件 `04ddb54638f1` 和测试文件 `24f2fd1df18d`。将本裁决写入 §24 后，只提交这三个任务文件；并行工作区改动不在批准范围内。
+
+</details>
+
+<details>
+<summary>R4 implementation verdict (verbatim)</summary>
+
+## Blocking findings
+
+No blocking findings.
+
+## Non-blocking findings
+
+- `docs/plans/read-deep-offset-performance.md:822` 将上一轮 Linux 测试数记为 **5,468 pass**；实际归档日志为 **5,460 pass、45 skip、1 fail**，见 `.temp/read-preflight-current/logs/测试-packages-opencode-全量-静态依赖图-1.log:1438–1442`。这是记录修正，不影响本次实现判断。
+
+## Follow-up
+
+- Native V2 仍逐段校验深前缀，见 `packages/core/src/tool/read-filesystem.ts:276–301`。该路径与 pre-R1 基线一致，本次默认 TUI 修复未增加其成本，继续作为独立后续事项。
+
+## Rejected speculation
+
+- 本次优化无需文件索引、缓存、跨调用游标或备用读取器。现有顺序读取负责定位目标行，字节扫描省去未返回前缀的解码和逐字符处理。
+- 任意存储和并发负载下的固定两秒 SLA 超出原需求。原规模诊断基准与常规测试中的固定 CPU 门槛应继续分开。
+
+## Requirement and traceability coverage
+
+- **生产入口已核实：** 默认 TUI 调用 `promptAsync`，经 `/session/{sessionID}/prompt_async` 进入 V1 会话执行，再调用原有 Read。依据为 `packages/tui/src/component/prompt/index.tsx:1335–1347`、`packages/sdk/js/src/v2/gen/sdk.gen.ts:4475–4476`、`packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts:475–498`。文件附件范围读取也使用同一个 Read，见 `packages/opencode/src/session/prompt.ts:1279–1341`。
+- **修复归属正确：** V1 在 `packages/opencode/src/tool/read.ts:575–581` 调用共享解析器。新代码在前缀进入解码器之前扫描 CR/LF，复用 `finishLine`，并把剩余字节连同原物理块大小交回原解析流程，见 `packages/core/src/tool/read-lines.ts:264–312`。
+- **边界行为已覆盖：** 核对了 CRLF、孤立 CR、跨块交接、未终止末行、EOF、零行窗口、正文及辅助预算。严格模式与 outline 保留现行路径。
+- **R4 差异已核实：** 对比批准版快照与当前计划，变化为审批记录、已执行结果和此前指出的记录修正。生产 blob 保持不变；测试仅删除本任务新增的 24 行 CPU 门槛用例，最终与 pre-R1 完全一致。
+
+已直接核对已有工具执行记录、退出码及红绿源码快照：
+
+| 验证 | 核对结果 |
+|---|---|
+| 原始回归反馈 | 同一测试在基线为红，修复后为绿；红版生产源码与 pre-R1 一致 |
+| 原规模真实 V1 Read | 基线中位 **13.955 s**，最终实现中位 **1.600 s**；正文及续读断言通过 |
+| R4 V1 Read 套件 | **84 pass，395 assertions，0 fail** |
+| Core Read 两个套件 | **32 pass，246 assertions，0 fail** |
+| 完整分页差分 | **16,052 cases matched** |
+| Core、opencode 类型检查 | 均退出 **0** |
+| rebase 后 HTTP smoke | **13 assertions**；两次 Read、续读及 EOF 通过 |
+
+原始私有日志和冷盘耗时仍未验证；本轮复用了已核实的执行记录，未重跑大型性能实验。
+
+## Primary-path and fallback verdict
+
+共享解析器仍是分页、行计数和预算的唯一行为来源。新增字节扫描只处理符合条件的宽松模式前缀；正文、辅助计数、严格解码及 BOM 剥离继续使用原有契约。
+
+无新增 fallback、失败后重试或成功默认值；新增生产诊断决策面为 **0%**。
+
+## Code quality verdict
+
+通过。
+
+- 生产 **48 增、1 删**，合计 **49 行**，低于 60 行上限。
+- 新增行平均 **29.708 字符**，低于原文件 **31.372 字符**，包含空行。
+- 最终测试差分 **0 行、0 个新用例**。
+- 已核对形状检查结果，`cc-excess` 保持 **19 → 19**。
+- 公共接口、依赖、权限、取消和流清理均保持原路径；Preflight 与 workflow 相对集成基线无差分。
+
+## Release verdict
+
+**APPROVE — R4，全范围实施审计。**
+
+批准仅适用于本次核对的：
+
+- 计划 blob：`f91c9b08eb8411eefc697c3eaa830a36b6cfb7b7`
+- 生产 blob：`04ddb54638f1b05f381f7ab7ccbc5385cb6d4531`
+- 测试 blob：`89e59be1165e6f91f837a5ebc7147b2b297349f1`
+- 固定 pre-R1 基线：`d50ece36e8b91907d3a81690415116394688803b`
+
+可记录本裁决并进入提交及既有 Preflight 流程。**新候选 Preflight 尚待执行和验收**；上一轮 `46686087598` 因已撤销的计时测试失败，本裁决不将该轮标记为通过。
 
 </details>
