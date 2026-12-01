@@ -33,6 +33,7 @@ type FileChange = {
   additions: number
   deletions: number
   bom: boolean
+  overwriteSource?: string
   // ending 是 existing proposal/source 的物理属性；缺失代表 new Add，不表示检测失败。
   ending?: LineEnding
   expected: Mutation.MutationRead[]
@@ -54,39 +55,31 @@ const processHunkGroup = Effect.fn("ApplyPatchTool.processHunkGroup")(function* 
   // diff 头统一用 worktree 相对路径（正斜杠）：output 在 win32 有不许含反斜杠的合同测试；
   // 相对路径同时是 UI/SummaryCache 的既有展示形态，proposal 与 result 共用同一渲染。
   const displayPath = path.relative(instance.worktree, group.filePath).replaceAll("\\", "/")
-  const rewrite = group.hunks.length === 2 && group.hunks[0].type === "delete" && group.hunks[1].type === "add"
-  const first = rewrite ? group.hunks[1] : group.hunks[0]
+  const first = group.hunks[0]
   switch (first.type) {
     case "add": {
-      // Delete 后 Add 保留原地重写；重复 Add 仍拒绝，不能静默取最后一项。
-      if (group.hunks.length !== 1 && !rewrite) throw new Error(`Conflicting operations for ${group.filePath}`)
       const snapshot = yield* Mutation.read(afs, group.filePath)
-      // #518：add 的旧 diff 语义继续从空文本计算，但 expected 保留真实 existing/missing state。
       if (snapshot.version.state === "other") throw new Error(`Path is not a file: ${group.filePath}`)
-      // Add File 对 existing path 是完整 overwrite；snapshot 同时提供 conflict version 与物理行尾事实。
-      const ending =
-        snapshot.version.state === "file" ? detectLineEnding(Bom.split(Mutation.decode(snapshot)).text) : undefined
-      // 不读取 Project 配置或邻近文件推断 EOL，missing Add 因此继续严格服从 patch 内容。
-      // rewrite 折叠对：旧基线取真实既有内容而非空串，让 diff/审计可见完整替换
-      // （delete 未执行，旧内容不经 rewriteMarker 之外的路径丢失）。
-      const oldContent =
-        group.rewrite && snapshot.version.state === "file" ? Bom.split(Mutation.decode(snapshot)).text : ""
+      const exists = snapshot.version.state === "file"
+      const overwrite = exists && !group.rewrite
+      const before = Mutation.decode(snapshot)
+      const oldContent = Bom.split(before).text
+      const ending = exists ? detectLineEnding(oldContent) : undefined
       // 尾部换行补齐沿用既有 Add File 语义；proposal 不修正用户文本，只保证落盘可 diff。
       const newContent = first.contents.length === 0 || first.contents.endsWith("\n") ? first.contents : `${first.contents}\n`
       const next = Bom.split(newContent)
       // 元数据 diff 走唯一有界 seam（二进制/超限中段改标记表示，计数随产物单遍推导）。
       const rendered = renderFileDiff(displayPath, normalizeLineEndings(oldContent), normalizeLineEndings(next.text))
-      // #518：add 保留既有空文本 diff 展示，同时用真实 snapshot 防止 missing/empty 混淆。
-      // diff 仍按 Add 的空旧文本语义展示；只有磁盘 payload 继承 existing proposal 属性。
       return {
         filePath: group.filePath,
         oldContent,
         newContent: ending ? convertToLineEnding(normalizeLineEndings(next.text), ending) : next.text,
-        type: "add" as const,
+        type: overwrite ? ("update" as const) : ("add" as const),
         diff: rendered.patch,
         additions: rendered.additions,
         deletions: rendered.deletions,
         bom: next.bom,
+        overwriteSource: overwrite ? before : undefined,
         ending,
         expected: [snapshot],
       }
@@ -320,15 +313,22 @@ export const ApplyPatchTool = Tool.define(
         ))
       }
 
-      // Build per-file metadata for UI rendering (used for both permission and result)
       // #518：move 的展示路径指向 destination；UI 与 permission 看到的是最终落盘位置。
       const files = fileChanges.map((change) => ({
         filePath: change.filePath,
         relativePath: path.relative(instance.worktree, change.movePath ?? change.filePath).replaceAll("\\", "/"),
         type: change.type,
-        patch: change.diff,
-        additions: change.additions,
-        deletions: change.deletions,
+        ...(change.overwriteSource !== undefined &&
+        (change.overwriteSource !== change.oldContent ||
+          change.bom ||
+          /\r(?!\n)/.test(change.overwriteSource) ||
+          (change.ending === "\r\n" && /(?<!\r)\n/.test(change.overwriteSource)))
+          ? renderFileDiff(
+              path.relative(instance.worktree, change.filePath).replaceAll("\\", "/"),
+              change.overwriteSource,
+              Bom.join(change.newContent, change.bom),
+            )
+          : { patch: change.diff, additions: change.additions, deletions: change.deletions }),
         ...(change.movePath ? { movePath: change.movePath } : {}),
       }))
 

@@ -1068,18 +1068,31 @@ describe("tool.apply_patch freeform", () => {
   itLineEndingFormatted.instance("restores existing CRLF after formatting an add-overwrite", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance
-      const { ctx } = makeCtx()
+      const { ctx, calls } = makeCtx()
       const target = path.join(test.directory, "formatted-add.txt")
-      yield* writeText(target, "old\r\ncontent\r\n")
+      yield* writeText(target, "\uFEFFold\r\ncontent\r\n")
 
-      yield* execute(
-        { patchText: "*** Begin Patch\n*** Add File: formatted-add.txt\n+new\n+content\n*** End Patch" },
+      const result = yield* execute(
+        { patchText: "*** Begin Patch\n*** Add File: formatted-add.txt\n+\uFEFFnew\n+content\n*** End Patch" },
         ctx,
       )
 
       // add 的初次转换与 formatter 后恢复是两个边界；最终文本和原 CRLF 必须同时成立。
       // Add File 覆写的目标仍是原路径，不能只用 update 测试覆盖 shared loop。
-      expect(yield* readText(target)).toBe("formatted\r\ncontent\r\n")
+      expect(yield* readText(target)).toBe("\uFEFFformatted\r\ncontent\r\n")
+      expect(calls[0].metadata.files[0]).toMatchObject({
+        type: "update",
+        additions: 1,
+        deletions: 1,
+        patch: expect.stringContaining("\n-\uFEFFold\r\n+\uFEFFnew\r\n content"),
+      })
+      expect(result.metadata.files[0]).toMatchObject({
+        type: "update",
+        additions: 1,
+        deletions: 1,
+        patch: expect.stringContaining("\n-old\n+formatted\n content"),
+      })
+      expect(result.output).toContain("\n-old\n+formatted\n content")
     }),
   )
 
