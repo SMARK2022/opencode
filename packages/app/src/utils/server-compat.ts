@@ -1,6 +1,13 @@
 import type { ServerApi } from "./server"
 import type { ServerProtocol } from "./server-protocol"
-import type { AgentPartInput, FilePartInput, OpencodeClient, Session, TextPartInput } from "@opencode-ai/sdk/v2/client"
+import type {
+  AgentPartInput,
+  FilePartInput,
+  OpencodeClient,
+  Session,
+  TextPartInput,
+  UserMessage,
+} from "@opencode-ai/sdk/v2/client"
 import type {
   Project,
   ProjectCurrent,
@@ -41,7 +48,7 @@ export type CompatibleApi = Omit<ServerApi, "session" | "permission"> & {
 }
 type LegacyPrompt = {
   agent?: string
-  model?: { providerID: string; modelID: string }
+  model?: UserMessage["model"]
   variant?: string
   legacyParts?: (TextPartInput | FilePartInput | AgentPartInput)[]
 }
@@ -85,8 +92,25 @@ function sessionInfo(session: Session): SessionInfo {
 
 export function createCompatibleApi(input: CompatibleInput): CompatibleApi {
   const v1 = createV1Api(input)
+  const current = {
+    ...input.current,
+    session: {
+      ...input.current.session,
+      async compact(value: Parameters<CompatibleSessionApi["compact"]>[0]) {
+        if (value.model) await input.current.session.switchModel({
+          sessionID: value.sessionID,
+          model: {
+            id: value.model.modelID,
+            providerID: value.model.providerID,
+            variant: value.model.variant,
+          },
+        })
+        return input.current.session.compact(value)
+      },
+    },
+  }
   return lazyApi(
-    input.protocol.then((protocol) => (protocol === "v1" ? v1 : input.current)),
+    input.protocol.then((protocol) => (protocol === "v1" ? v1 : current)),
     input.current,
   )
 }
@@ -278,8 +302,7 @@ function createV1Api(input: CompatibleInput): CompatibleApi {
         if (!value.model) throw new Error("A model is required to compact a V1 session")
         await legacy().session.summarize({
           sessionID: value.sessionID,
-          providerID: value.model.providerID,
-          modelID: value.model.modelID,
+          ...value.model,
         })
         return {
           admittedSeq: 0,

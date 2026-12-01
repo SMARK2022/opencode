@@ -1190,8 +1190,8 @@ export function Session() {
           await sdk.client.session.summarize(
             {
               sessionID: route.sessionID,
-              modelID: selectedModel.modelID,
-              providerID: selectedModel.providerID,
+              ...selectedModel,
+              variant: local.model.variant.current(),
             },
             { throwOnError: true },
           )

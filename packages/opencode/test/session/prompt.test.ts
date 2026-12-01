@@ -1889,7 +1889,7 @@ it.instance("loop stops provider overflow instead of auto-compacting when disabl
   }),
 )
 
-// #137：手动压缩后只应有一次摘要 LLM 调用，不得把 retained tool tail 当新 build
+// 手动压缩在摘要完成后结束，不把 retained tool tail 当成新 build 回合。
 it.instance("manual compaction stops after summarizing retained tool tail", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => ({
@@ -1936,6 +1936,7 @@ it.instance("manual compaction stops after summarizing retained tool tail", () =
     const keep = yield* seed(chat.id, { finish: "stop" })
     yield* sessions.updateMessage({ ...keep.user, system, format })
     yield* addCompletedTool(chat.id, keep.assistant.id)
+    yield* llm.error(413, { error: { message: "request entity too large" } })
     yield* llm.text("summary")
 
     // #242：loop 的 compaction task 分支已移除——手动压缩经 compact 直调生产者，
@@ -1949,17 +1950,21 @@ it.instance("manual compaction stops after summarizing retained tool tail", () =
     const filtered = yield* MessageV2.filterCompactedEffect(chat.id)
 
     const hits = yield* llm.hits
-    expect(hits).toHaveLength(2)
+    expect(hits).toHaveLength(3)
     expect(hits[1].body.tools).toEqual(hits[0].body.tools)
     const working = wireMessages(hits[0].body.messages)
     const summarized = wireMessages(hits[1].body.messages)
     expect(summarized.slice(0, working.length)).toEqual([...working])
     expect(JSON.stringify(summarized.at(-1)?.content)).toContain("## Objective")
     expect(JSON.stringify(summarized.at(-1)?.content)).toContain("CRITICAL: Respond with TEXT ONLY.")
+    expect([
+      JSON.stringify(hits[1].body.messages).includes("The last 2 messages"),
+      JSON.stringify(hits[2].body.messages).includes("The last 2 messages"),
+    ]).toEqual([true, false])
     expect(result.info.role).toBe("assistant")
     // #137：返回摘要 assistant，而非新 build 回合
     if (result.info.role === "assistant") expect(result.info.summary).toBe(true)
-    // #137：retained tail 仍可见，但不得二次 provider 调用
+    // 保留原尾部，摘要成功后不再启动普通模型回合。
     expect(filtered.map((msg) => msg.info.id)).toContain(keep.user.id)
     expect(filtered.map((msg) => msg.info.id)).toContain(keep.assistant.id)
   }),
@@ -2019,7 +2024,7 @@ noLLMServer.instance.skip(
 it.instance("auto compaction resumes without compacting retained old tail usage again", () =>
   Effect.gen(function* () {
     const target = process.env.CI ? 600_000 : 60_000
-    const payload = "context ".repeat(6_000)
+    const payload = "context ".repeat(target / 100)
     const { llm } = yield* useServerConfig((url) => ({
       ...providerCfg(url),
       provider: {

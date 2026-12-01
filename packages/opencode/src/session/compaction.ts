@@ -21,9 +21,7 @@ import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { ProviderV2 } from "@opencode-ai/core/provider"
-import { ModelV2 } from "@opencode-ai/core/model"
-import { buildPrompt } from "@opencode-ai/core/session/compaction"
+import { buildPrompt, retainedTailNote } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
 import { SessionRequestUsage } from "@opencode-ai/core/session/request-usage"
 import { Database } from "@opencode-ai/core/database/database"
@@ -246,7 +244,7 @@ export interface Interface {
   readonly run: (input: {
     sessionID: SessionID
     agent: string
-    model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
+    model: SessionV1.User["model"]
     auto: boolean
     overflow?: boolean
     prepare: Prepare
@@ -262,7 +260,7 @@ export interface Interface {
   readonly create: (input: {
     sessionID: SessionID
     agent: string
-    model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
+    model: SessionV1.User["model"]
     auto: boolean
     overflow?: boolean
   }) => Effect.Effect<SessionV1.User>
@@ -543,22 +541,31 @@ const layer = Layer.effect(
         sessionID: input.sessionID,
         model,
       })
-      const prepared = yield* input.prepare({
+      const tail = [
+        ...visibleHistory.slice(selected.head.length),
+        ...withoutMarker(input.messages).slice(messages.length),
+      ].map(message => message.info.id)
+      const attempt = (cut: MessageID[]) => input.prepare({
         user: userMessage, model, processor,
         messages: MessageV2.filterCompacted(withoutMarker(input.messages)),
-        tail: [...visibleHistory.slice(selected.head.length), ...input.messages.slice(messages.length)]
-          .map(message => message.info.id),
-      })
-      const result = yield* processor.process({
+        tail: cut,
+      }).pipe(Effect.flatMap(prepared => processor.process({
         history: input.messages,
         ...prepared,
         sessionID: input.sessionID,
         messages: [
           ...prepared.messages,
-          { role: "user", content: [agent.prompt, content].filter(Boolean).join("\n\n") },
+          {
+            role: "user",
+            content: [agent.prompt, content,
+              cut.length ? "" : retainedTailNote(tail.length),
+            ].filter(Boolean).join("\n\n"),
+          },
         ],
         model,
-      })
+      })))
+      let result = yield* attempt([])
+      if (result === "compact" && tail.length) result = yield* attempt(tail)
 
       if (result === "compact") {
         processor.message.error = new SessionV1.ContextOverflowError({
@@ -704,7 +711,7 @@ const layer = Layer.effect(
       id: MessageID
       sessionID: SessionID
       agent: string
-      model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
+      model: SessionV1.User["model"]
       auto: boolean
       overflow?: boolean
     }) {
@@ -743,7 +750,7 @@ const layer = Layer.effect(
     const create = Effect.fn("SessionCompaction.create")(function* (input: {
       sessionID: SessionID
       agent: string
-      model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
+      model: SessionV1.User["model"]
       auto: boolean
       overflow?: boolean
     }) {
@@ -794,7 +801,7 @@ const layer = Layer.effect(
     const run = Effect.fn("SessionCompaction.run")(function* (input: {
       sessionID: SessionID
       agent: string
-      model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
+      model: SessionV1.User["model"]
       auto: boolean
       overflow?: boolean
       prepare: Prepare

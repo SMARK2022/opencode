@@ -7272,6 +7272,9 @@
                   "modelID": {
                     "type": "string"
                   },
+                  "variant": {
+                    "type": "string"
+                  },
                   "auto": {
                     "type": "boolean"
                   }

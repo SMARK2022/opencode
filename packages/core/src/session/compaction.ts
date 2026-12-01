@@ -1,6 +1,6 @@
 export * as SessionCompaction from "./compaction"
 
-import { InvalidProviderOutputReason, LLM, LLMError, LLMEvent, Message, type LLMRequest, type Model } from "@opencode-ai/llm"
+import { isContextOverflowFailure, InvalidProviderOutputReason, LLM, LLMError, LLMEvent, Message, type LLMRequest, type Model } from "@opencode-ai/llm"
 import { Array, Cause, DateTime, Effect, Exit, Stream } from "effect"
 import { and, eq, inArray } from "drizzle-orm"
 import type { Config } from "../config"
@@ -119,6 +119,10 @@ type Input = {
   readonly variant?: ModelV2.Ref["variant"]
   readonly request: LLMRequest
 }
+
+export const retainedTailNote = (count: number) => count
+  ? `The last ${count} messages will be retained verbatim after this summary to form the next context.`
+  : ""
 
 const estimate = (value: unknown) => Token.estimate(JSON.stringify(value))
 
@@ -266,6 +270,11 @@ export const make = (dependencies: Dependencies) => {
       ],
       generation: { maxTokens: summaryOutput },
     })
+    const full = LLM.updateRequest(request, {
+      messages: [...input.request.messages, Message.user([
+        summaryPrompt, retainedTailNote(selected.tail.length),
+      ].filter(Boolean).join("\n\n"))],
+    })
     const samples = Token.inputHistory(input.entries.map((entry) => entry.message), input.model)
     // 摘要上传也用同模型确认密度；tail选择仍保留原来的粗略大小启发式。
     if (context !== undefined && context > 0 && Token.estimateRequest({
@@ -308,7 +317,7 @@ export const make = (dependencies: Dependencies) => {
 
     const incomplete = new LLMError({ module: "SessionCompaction", method: "summary",
       reason: new InvalidProviderOutputReason({ message: "Provider returned incomplete completion (finish_reason: unknown)" }) })
-    const summary = yield* Effect.suspend(() => {
+    const attempt = (request: LLMRequest) => Effect.suspend(() => {
       // 摘要文字属于本次尝试，失败后局部变量自然释放，不复用或显式清空旧前缀。
       const chunks: string[] = []
       return dependencies.llm
@@ -349,6 +358,10 @@ export const make = (dependencies: Dependencies) => {
         // 压缩没有独立重试 UI 状态；资格与等待仍完全来自共享策略。
         set: () => Effect.void,
       }),
+    )
+    const summary = yield* attempt(full).pipe(
+      Effect.catchIf(error => selected.tail.length > 0 && isContextOverflowFailure(error),
+        () => attempt(request)),
       // 最终非重试事件保留原 false 合同；真实 LLMError 仍按 manual/auto 原规则传播。
       Effect.catchIf(LLMEvent.is.providerError, () => Effect.void),
       Effect.catchTag("LLM.Error", (error) => reason === "manual" ? Effect.fail(error) : Effect.void),

@@ -2772,8 +2772,8 @@ describe("SessionRunnerLLM", () => {
       expect(requests).toHaveLength(1)
       expect(requests[0].tools).toEqual(workingRequest.tools)
       expect(requests[0].system).toEqual(workingRequest.system)
-      expect(requests[0].messages.slice(0, -1))
-        .toEqual(workingRequest.messages.slice(0, 1))
+      expect(requests[0].messages.slice(0, workingRequest.messages.length))
+        .toEqual([...workingRequest.messages])
       expect(userTexts(requests[0]).at(-1)).toContain("## Work State")
       expect(requests[0].http?.headers?.["session-id"]).toBe(sessionID)
       expect(requests[0].http?.headers?.session_id).toBeUndefined()
@@ -3031,7 +3031,7 @@ describe("SessionRunnerLLM", () => {
       const continuation = userTexts(requests[1])[0].split("<conversation-checkpoint>")[1]
       expect(summary.match(/EARLIER_BOUNDARY/g)).toHaveLength(1)
       expect(summary).toContain(`EARLIER_BOUNDARY ${"a".repeat(3_000)} EARLIER_END`)
-      expect(summary).not.toContain("RECENT_BOUNDARY")
+      expect(summary).toContain(recent)
       expect(continuation).not.toContain("EARLIER_BOUNDARY")
       expect(continuation).not.toContain("EARLIER_END")
       expect(continuation).toContain("<recent-context>\n[Assistant]: Earlier answer")
@@ -3178,7 +3178,7 @@ describe("SessionRunnerLLM", () => {
         const latest = (yield* store.context(sessionID)).find(message => message.type === "compaction")
         if (!latest || latest.type !== "compaction") return yield* Effect.die("Missing real compaction projection")
         expect(upload).toContain("OLD_HEAD")
-        expect(upload.includes("RECENT_FULL")).toBe(keep !== undefined)
+        expect(upload).toContain(retained)
         expect(latest.recent.includes(retained)).toBe(keep === undefined)
         expect(latest.recent.includes("Newest exact request")).toBe(keep !== 0)
         if (keep === 0) expect(latest.recent).toBe("")
@@ -3233,15 +3233,17 @@ describe("SessionRunnerLLM", () => {
           LLMEvent.stepStart({ index: 0 }),
           LLMEvent.providerError({ message: "prompt too long", classification: "context-overflow" }),
         ],
+        [LLMEvent.providerError({ message: "prompt too long", classification: "context-overflow" })],
         fragmentFixture("text", "text-summary", ["## Objective\n- Recover overflow"]).completeEvents,
         fragmentFixture("text", "text-final", ["Recovered"]).completeEvents,
       ]
       yield* session.prompt({ sessionID, prompt: Prompt.make({ text: "Continue" }), resume: false })
       yield* session.resume(sessionID)
 
-      expect(requests).toHaveLength(3)
+      expect(requests).toHaveLength(4)
       expect(userTexts(requests[1]).at(-1)).toContain("## Objective")
-      expect(userTexts(requests[2])[0]).toContain("<summary>\n## Objective\n- Recover overflow\n</summary>")
+      expect(userTexts(requests[3])[0])
+        .toContain("<summary>\n## Objective\n- Recover overflow\n</summary>")
       expect(yield* session.context(sessionID)).toMatchObject([
         { type: "compaction", summary: "## Objective\n- Recover overflow" },
         { type: "assistant", finish: "stop" },

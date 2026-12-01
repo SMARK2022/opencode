@@ -22,6 +22,8 @@ function setup(
           time: { created: 1, updated: 1 },
         })
       }
+      if (request.method === "POST" && request.url.endsWith("/compact"))
+        return Response.json({ data: {} })
       if (request.method === "POST" && request.url.endsWith("/prompt_async"))
         return new Response(undefined, { status: 204 })
       if (request.method === "POST" && request.url.endsWith("/prompt")) {
@@ -232,6 +234,30 @@ describe("createCompatibleApi", () => {
       "/auth/openrouter",
     ])
     expect(requests[0]!.headers.get("x-opencode-directory")).toBe("%2Frepo")
+  })
+
+  test.each(["v1", "v2"] as const)("uses the current model and variant for %s compaction", async (protocol) => {
+    const { api, requests } = setup(protocol)
+    await api.session.compact({
+      sessionID: "ses_1",
+      model: { providerID: "provider", modelID: "model-b", variant: "low" },
+    })
+    const sent = await Promise.all(requests.map(async (request) => ({
+      path: new URL(request.url).pathname,
+      body: await request.json(),
+    })))
+    expect(sent).toEqual(protocol === "v1" ? [
+      {
+        path: "/session/ses_1/summarize",
+        body: { providerID: "provider", modelID: "model-b", variant: "low" },
+      },
+    ] : [
+      {
+        path: "/api/session/ses_1/model",
+        body: { model: { providerID: "provider", id: "model-b", variant: "low" } },
+      },
+      { path: "/api/session/ses_1/compact", body: {} },
+    ])
   })
 
   test("completes V1 provider OAuth without disposing running sessions", async () => {

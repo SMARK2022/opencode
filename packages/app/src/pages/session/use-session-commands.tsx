@@ -323,7 +323,11 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
 
     await sdk().api.session.compact({
       sessionID,
-      model: { providerID: model.provider.id, modelID: model.id },
+      model: {
+        providerID: model.provider.id,
+        modelID: model.id,
+        variant: local.model.variant.current(),
+      },
     })
   }
 

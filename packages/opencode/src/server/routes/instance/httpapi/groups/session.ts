@@ -104,8 +104,7 @@ export const InitPayload = Schema.Struct({
   messageID: MessageID,
 })
 export const SummarizePayload = Schema.Struct({
-  providerID: ProviderV2.ID,
-  modelID: ModelV2.ID,
+  ...SessionV1.User.fields.model.fields,
   auto: Schema.optional(Schema.Boolean),
 })
 // 请求来源和根请求属于服务端来源标记，外部 payload 不能伪造它们。

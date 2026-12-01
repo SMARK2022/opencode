@@ -311,7 +311,7 @@ export interface Interface {
   readonly compact: (input: {
     sessionID: SessionID
     agent: string
-    model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
+    model: SessionV1.User["model"]
     auto?: boolean
     overflow?: boolean
   }) => Effect.Effect<SessionV1.WithParts, Session.BusyError>

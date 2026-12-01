@@ -422,6 +422,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       payload: typeof SummarizePayload.Type
     }) {
+      const { auto, ...model } = ctx.payload
       const info = yield* requireSession(ctx.params.sessionID)
       // #153：compaction 摘要消息与 revert 清理的落库位置跟随 session 持久化目录
       yield* inSessionDirectory(
@@ -439,11 +440,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
             promptSvc.compact({
               sessionID: ctx.params.sessionID,
               agent: currentAgent,
-              model: {
-                providerID: ctx.payload.providerID,
-                modelID: ctx.payload.modelID,
-              },
-              auto: ctx.payload.auto ?? false,
+              model,
+              auto: auto ?? false,
             }),
           )
         }),

@@ -577,8 +577,8 @@ export function make(input: {
                 {
                   sessionID: current.id,
                   directory: current.cwd,
-                  providerID: selected.providerID,
-                  modelID: selected.modelID,
+                  ...selected,
+                  variant,
                 },
                 { throwOnError: true },
               ),

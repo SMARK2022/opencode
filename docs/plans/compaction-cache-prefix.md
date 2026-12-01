@@ -1,10 +1,10 @@
 # Canonical Implementation Plan: Compaction 缓存前缀复用
 
-> Status: approved
+> Status: verified
 >
-> Revision: R8
+> Revision: R11
 >
-> Approved revision: R8
+> Approved revision: R11
 >
 > Audit mode: full-scope
 >
@@ -16,7 +16,7 @@
 >
 > Fixed baseline: `4a160bef087afeb8261a0369ae1acee1215e9c68`
 
-本文件是本项目唯一方案。旧 `cached-context-compaction` PR 和其他模板、归档方案不属于本项目。当前 R8 保留完整前缀方案，只修新增手动准备的多余查询、同步既有投影断言，并增加用户要求的线上依赖已加载对照；批准前不可修改仓库实现。生产代码新增行数与删除行数之和相对固定基线不得超过最新授权的 420。
+本文件是本项目唯一方案。旧 `cached-context-compaction` PR 和其他模板、归档方案不属于本项目。当前目标先发送包含tail的完整正常历史，仅遇上下文超限时去掉现有tail重试一次；手动入口整体传递当前模型及variant。保留已实施的正常system/tools、结构化历史、原摘要收尾和成本修复。初始固定基线不变；本轮增量从 `d906df6dd191baf681611e38ed0dc96038d17106` 计数，手写生产文件不超过10个，生成文件单列，所有本轮生产增删合计不超过140行。批准前只修改方案或运行TEMP隔离候选。
 
 ## 1. Verbatim Requirement
 
@@ -68,7 +68,7 @@
 
 本轮按请求前缀可复用比例 85% 验收：同一个 Session 经正常入口持续追加模拟消息，积累至约 600K tokens 后自然触发自动压缩，agent/model 保持不变。在既有测试入口捕获上一轮工作请求和本次压缩请求，以两者从开头连续一致的输入前缀占本次压缩总输入的比例衡量，门槛为 0.85。分母包含实际发送的选定前缀和压缩提示；原 tail 保留在会话中，未发送部分不计入。该项在线上 CI 运行，本地只运行已有小规模回归。验收使用捕获到的请求数据，不读取或伪造供应商缓存命中用量，不要求真实模型凭据。
 
-目标是正常组装结果中 tail_start_id 之前的完整前缀，随后仅追加压缩提示；尾部沿用原保留逻辑。位于这个前缀内的已有提醒同样原样保留，不按“临时提醒”另设排除规则，也不把 tail 强行纳入摘要。用户更换 agent/model 时不要求缓存命中，不新建上一请求副本或缓存状态。
+上述选界前缀与模拟验收是历史授权。最新要求改为完整历史优先、超限后才去tail；保留同一正常组装、临时提示和原留尾收尾。最新真实验证不再把模拟共同前缀比例表述为供应商实际缓存命中率。用户更换agent/model时不要求缓存命中，不新建上一请求副本或缓存状态。
 
 用户已在追加实现复审问题中选择“允许追加一轮 (Recommended)”，允许修正后再进行一次全范围实现复审，400 行和不新增测试的约束保持。
 
@@ -82,7 +82,7 @@
 
 > 断言数量保持克制，整体测试数量增加不得超过9个测试。
 
-当前实施仍按已批准的既有用例范围进行，目标新增 0 个用例，未使用放宽额度；只保留必要的前缀比例、Auto 模式及原有行为断言，不扩展测试文件或生产设计。
+当时实施仍按已批准的既有用例范围进行，目标新增0个用例，未使用放宽额度；后续成本验证和最新模型传递的测试授权见下文。
 
 用户明确最终执行顺序：
 
@@ -146,14 +146,67 @@ R8独立实现审计通过后，本次提交被权限检查以先前单次授权
 | R12 | 约 600K 模拟会话自然触发自动压缩，请求前缀可复用比例 >=85%：“或者说百分之八十五”；用户明确选择“请求前缀可复用比例”。 |
 | R13 | 手动也保持完整前缀；修复自己引入的多余成本，并用依赖已加载的对照证明剩余逻辑没有未解释退化。原话：“去掉对应的依赖之后，你的所设计的各类东西是没有任何的退化”。 |
 
+### 最新两项核心需求与预算
+
+> 最近这个N条消息给它附加上去。然后这个条数的话，你直接根据tail一推断就OK。就是那个提示词里面可以看一下说我们最近这个N条消息将会被附加在你的compaction之后组成新的上下文。
+
+> 对，就这么简短一句话。然后同时这个我指的这个提示词指的是说这个我们在compaction那一段的时候，然后有这么一段。然后如果第一次加上这个tail，它请求overflow了呀，或者什么什么样。按照逻辑来讲，第一次降级应该是先把tail摘除掉去进行请求。请注意这个逻辑。同时按理来讲，如果compaction的时候不包括对应的这个tail的内容的话，那就不需要附加我刚刚说的那段提示词，也就是相应的提示词逻辑跟刚刚一样。
+
+> 自动压缩是复用上一条，这个就是压缩之前的最后一条。最后一条消息的对应的模型以及模型的变体。如果我们手动压缩的话，那就使用当前用户所选择的模型以及模型变体。
+
+> 用户配的那就按照用户的来呗！你非要自己去移除掉一些我没有说的逻辑干什么？当然，如果compaction agent默认是有值的，那就不要让它这么做。就是默认情况下，如果compaction agent用户没有手动配置，那就不需要去完全覆盖。
+
+> 有继承，那你甚至就不如直接让相应的继承上一个。反正你自己看哪个修改最简短，哪个修改最具鲁棒性且能复用当前的逻辑方向。
+
+> 你要传就一块直接传完就OK了。
+
+> OK，那我的限定是，你的生产代码修改数不得超过10个文件，生产代码增删行数不得超过120行，测试代码修改文件不得超过4个。如果即使要去做测试的增加，那你增加的测试数量也不得超过3个。同时按照相应的Workflow流程继走。仍然要保持你对应的行长啊等等各种各样的一些东西。同时你应该更多关注于代码质量，并避免引入用户不需要的各种各样的一些逻辑。
+
+确认当前没有压缩失败后继续前移tail的既有实现后，用户明确继续：
+
+> 那没有问题，那没事，这个我就不管，就正常context overflow error就OK。继续完成相应的任务。就是这一块东西你不需要去碰，只需要去让我们当前的逻辑在当前的层，或者在Compact业务层里面，让它去具有一次自动前移并重试的，就是自动裁切掉tail并重试的这套逻辑。同时应当为后面可能引入的这种tail的前移创造业务的构建空间，就是说你不要把你的业务层直接重试逻辑直接包裹在一个非常之后难扩展的一套逻辑下，所以请你注意这点。然后相应的生产行数的修改限制我给你上调到140行。修改测试代码，就是生产代码的修改文件数不得超过10个。继续进行完整任务。当然你不需要去实现对应的超限之后的自动迁移，或者说等等，为它去创造任何新的接口。你只需要去避免你的业务之后完全跟它相冲突即可。
+
+用户在明确说明“9个手写生产文件、2个生成SDK文件；生产增删仍全部计入140行”的计数问题中选择：
+
+> 生成文件单列
+
+> 我再重新复一遍，用户的需求就那核心的两个，不要去扩张用户不需要的一些逻辑内容，请注意这点，不要引入用户没有告诉你的具体的一些细节，不要把你自己所引入的细节当成用户的要求，那既然有一些东西不是用户的要求，你就不需要去做。
+
+R9审计后，用户对“是否允许本轮再做最多2轮方案复审和2轮实现审计；生产仍限10个手写文件、140行，测试仍限4个文件、3个新增用例”选择：
+
+> 允许继续审计 (Recommended)
+
+第十、十一轮已用完追加方案复审；第六轮完整实现审计已用第一轮追加额度，尚余1轮实现复审。旧轮次记录全部保留。
+
+> 按理来讲，APP与web层不是完全的生产分支，所以你应当保持最小修改，兼容对应逻辑即可。避免交代修改，我再重复一遍，避免過度修改。
+
+App/Web仅保留当前模型引用的交付及原可选参数合同；不修改其共享同步、公共Native协议、响应兼容或模型选择状态管理。
+
+用户对“SDK自动生成的两行平均行长为旧生成文件的1.344倍，是否允许生成代码按原生成器格式验收；6行仍全部计入140行”选择：
+
+> 保持生成器格式 (Recommended)
+
+生成产物按原生成器格式验收；手写生产与测试继续遵守1.2倍均长限制。此项仅确认生成排版口径，生成命令及产物不变。
+
+R11通过独立实现审计后，提交调用被权限预检拦下，尚未执行git或hooks。用户对“提交本次审核通过的17个文件，并将当前dev1-smark分支推送到origin，按约定运行preflight和完整HTTP/API验证；其他未提交暂存内容保持原状”明确选择：
+
+> 授权本轮提交与推送 (Recommended)
+
+| ID | 当前生效的补充要求 |
+| --- | --- |
+| R14 | 正常压缩先带完整tail，在原模板末尾追加一句N条消息保留说明；仅上下文超限时去tail重试一次，不带该句；第二次失败保持现有错误出口。此项替代R11的“首发只上传head”，并明确授权这一个业务内恢复分支。 |
+| R15 | 自动沿用触发压缩的工作请求模型及variant；手动整体传入用户当前选择；保留用户显式compaction模型配置，默认agent没有模型或variant。 |
+| R16 | 本轮增量生产增删不超过140行，手写生产文件不超过10个，生成文件单列但行数计入；修改测试文件不超过4个，新增用例不超过3个；手写生产与测试新增行均长<=旧文件1.2倍，生成产物按用户确认的原生成格式验收。 |
+| R17 | 私有尝试函数接受本次请求或tail参数，现有业务层决定是否调用第二次；不新增未来接口、状态机、多级缩减、兼容分支或缓存。 |
+
 ## 2. Explicit Non-Goals
 
 - 不恢复旧 PR 的压缩工具、status/candidate/propose、历史检索工具及其协议。
-- 不改触发阈值、留尾预算、摘要输出章节、滚动更新规则、模型配置、权限规则或错误分类。正常上传已有的模型适配、媒体处理和工具输出边界继续由原 owner 处理；删除摘要上传中的再次裁短和历史压平。
-- 不添加摘要格式门禁、补交摘要、重试次数、缩窗重试、兼容开关或新成功出口。
+- 不改触发阈值、留尾预算、摘要输出章节、滚动更新规则、用户模型配置、权限规则或错误分类。正常上传已有的模型适配、媒体处理和工具输出边界继续由原owner处理；删除摘要上传中的再次裁短和历史压平。
+- 除R14明确要求的一次去tail重试，不添加摘要格式门禁、补交摘要、多级缩减、文本化降级、备用模型或兼容开关。
 - 不为临时指令分配持久消息 ID、写数据库、发布业务事件、注册清理或建立跨请求状态。
 - 不新增“消息消失”、落库、清理、取消、OAuth、异常输入等测试要求或断言；原有无关断言保留。
-- 不修改 Guard 判定规则、现有预算数值、CI workflow、SDK、HTTP、存储 Schema、插件 hook Schema。只为 R13 在既有基准夹具增加同预算暖机对照；原冷启动场景和失败判定保留。
+- 不修改Guard判定规则、现有预算数值、CI workflow、存储Schema或插件hook Schema。HTTP/SDK仅复用已有完整模型引用的字段，补齐手动入口的传输；原冷/暖基准保留，不新增基准。
 - 不改普通工作请求的业务判断，不顺带清理邻近代码，不以改写排版、加长代码行来降低行数。
 - 不保存 lastRequest/lastMessages，不增加缓存槽、跨请求数组或用于模型/agent 切换的判断开关。切换例外约束验收范围，不形成新运行时分支。
 
@@ -201,17 +254,25 @@ R8独立实现审计通过后，本次提交被权限检查以先前单次授权
 | `core/test/session-runner-message.test.ts:258-332` | 线上失败为既有完整 system 消息断言缺少现在保留的 ID；单例已实际 red。 | observed |
 | `script/guard/bench/harness.ts:188-240`、`opencode.ts:323-335,431-491`、`budgets.ts:18-41` | 原 A/B 各样本启动新进程；添加单独暖机样本前准备步骤，不改变冷样本采样或任何预算数值。 | observed |
 | `D:/Temp/opencode/compaction-causal-probe.ts`、`compaction-r8-probe.ts` | 复用既有真实手动入口做匹配诊断；R8 候选及计量夹具仅在 TEMP 内存验证。 | observed |
+| 上游 `v2.4.3` / `4e517ca4987fd57daffef1b47dd16c31c165b114` 的 `packages/core/src/session/compaction.ts:481-580,648-736` | 完整历史先发以复用缓存，keepID独立保留tail；这里只采纳用户明确要求的一次去tail，不搬入上游文本化/多级缩减。 | observed |
+| `D:/Temp/opencode/decorlights-routed-*`、`decorlights-full-prefix-*` | 同一真实历史和OAuth路径的完整请求捕获；裁尾方案缓存16,128/234,755，取消发送前裁尾后246,656/251,353。 | observed |
+| `opencode/src/server/routes/instance/httpapi/groups/session.ts:106-110`、`handlers/session.ts:439-446`、`tui/src/routes/session/index.tsx:1190-1195` | 手动variant未进入现有schema及请求映射；UI选择并不必然已持久化到Session。 | observed |
+| `opencode/src/acp/service.ts:518,576-582`、`app/src/pages/session/use-session-commands.tsx:324-327`、`app/src/utils/server-compat.ts:277-283` | 其他已存在的手动入口；同步传递当前完整模型引用，不新增兼容路由。 | reachable |
+| `schema/src/v1/session.ts:388-392`、`sdk/js/src/v2/gen/sdk.gen.ts:4389-4411` | 已有User.model含variant，SDK发送有字段白名单，需正常生成同步。 | observed |
+| `opencode/src/agent/agent.ts:318-332,383-384` | compaction默认没有model/variant，用户显式模型覆盖须保留。 | observed |
+| `app/src/utils/server-compat.ts:86-90`、App已发布Client的`session.switchModel/compact`；`protocol/src/groups/session.ts:220-233,257-269` | Native压缩API从持久Session取模型；现有switchModel接口已支持整个引用，不需给compact新增请求体或兼容路径。 | reachable |
+| `core/src/session.ts:490-509`、`core/src/session/runner/llm.ts:823-834,868` | switchModel通过原事件更新Session，manual runner复用其当前model/variant解析。 | observed |
 
 ## 5. Current Behavior
 
 ```text
-Harness 触发 -> 私有文本序列化/摘要请求重建
+Harness 触发 -> 正常 system/tools/messages -> 发送前按原tail切片
             -> LLM 输出文本 -> 原摘要、留尾与收尾
 ```
 
-固定基线的 Core 摘要请求没有继承工作 system/tools，V1 使用专用 compaction system；两代都把原历史压平成文本并再次截短上传工具结果。已提交候选使用正常结构化前缀和原选界，并恢复正常 system/tools 字段；本轮保留这些行为。
+固定基线的Core摘要请求没有继承工作system/tools，V1使用专用compaction system；两代都把原历史压平成文本并再次截短工具结果。已提交版本恢复了正常结构化历史与system/tools，但首发仍去掉tail；当前改为完整历史先发，并仅在明确超限后复用该切片。
 
-固定基线的自动压缩隔离用例经正常 SessionPrompt 连续追加，工作请求估算输入为 55,478；摘要输入与之仅有 1 个估算 token 的共同前缀。曾出现的整窗上传及手动字段遗漏已经修正，证据保留于审计记录。当前新手动准备额外读取了不消费的请求统计和完整窗口 proof；TEMP 实测请求统计查询约44ms，已有基础信息读取约0.6ms。冷启动的正常 system/引用服务初始化另外存在，不能将全部性能差额归于这一项。
+固定基线自动压缩隔离用例只有1个估算token的共同前缀；结构化投影已经修复该问题。真实DecorLights会话暴露了共同前缀与供应商缓存用量的差异，已完成只改变发送范围的配对验证。手动准备已使用 `request:false` 和同源boundary查询，保留这些减少无用工作的修复；冷启动的正常system/引用服务初始化仍有此前已记录的性能失败。
 
 临时模型请求本来就不是用户消息入箱入口。原 marker、摘要、用量、memento、file evidence、Context Epoch 和失败处理保持其既有 owner。
 
@@ -225,20 +286,21 @@ Harness 触发 -> 私有文本序列化/摘要请求重建
 | V1 手动 | `SessionPrompt.compact` -> compaction.run | 保留原 exclusive 边界，在原准备位置使用现有 model/agent/system/tools producer。 | reachable |
 | 前次摘要、插件提示 | 既有 history 与 compacting hook | 保留原 hook 协议及替换/追加含义；指令正文仅进入末条消息。 | reachable |
 
-不引入新的输入域、拒绝条件或“特例时怎么办”规则。
+支持域增加用户明确要求的“首个摘要请求上下文超限”和“手动选择variant”。网络故障、取消、第二次超限和原留尾收尾仍由原有路径负责。
 
 ## 7. Required Invariants
 
 | ID | Behavioral invariant | Requirement | Existing test |
 | --- | --- | --- | --- |
 | I1 | 压缩仍由 Harness 发起，结果仍是原文本摘要。 | R1/R3 | 两包已有 compaction 用例 |
-| I2 | 同一 agent/model 下，摘要输入是正常组装结果中原选界之前的完整连续前缀，再追加末条压缩指令。前缀内的角色、顺序、正文、工具调用/结果、媒体和已有更新保持；工作 system/tools 同样复用。 | R2/R8/R9/R11 | 既有入口比较选定的完整前缀及长工具输出 |
-| I3 | 沿用原 selector 的预算、选界、留尾表示、收尾、失败和取消路径。选界决定上传范围；禁止对该范围内的正常消息再次压平、裁短工具结果或替换媒体。 | R3/R8/R11 | 原自动、手动及重复压缩用例 |
-| I4 | 新行为仅为请求值的构造；无新增持久化、清理、格式检查和恢复分支。 | R4/R6 | 差异审阅；不新增生命周期断言 |
-| I5 | 生产增删 <=420；每个改动意图及改动断言都能对应第 1 节原话。 | R5/R6/R7 | diff 统计和逐 hunk 对照 |
+| I2 | 首个摘要请求使用完整正常消息，再追加末条指令和tail数量说明；原system/tools、角色、顺序、正文、媒体及正常更新保持。 | R2/R8/R9/R14 | 既有入口完整前缀比较、真实缓存捕获 |
+| I3 | 原selector负责留尾及降级切点；首发上下文超限后去tail再发送一次，不带数量说明；第二次超限沿原失败出口，网络故障不触发切片。 | R3/R14/R17 | 既有manual/overflow用例及原错误回归 |
+| I4 | 仅请求局部构造和一次明确授权的业务重试；无新持久化、缓存、格式门禁或未来接口。 | R4/R6/R17 | 差异审阅；不新增生命周期断言 |
+| I5 | 本轮生产增删<=140、手写文件<=10，生成文件单列；修改测试文件<=4、新增用例<=3；新增行均长<=旧完整文件1.2倍。 | R16 | 固定基线全量差异及本轮增量分别统计 |
 | I6 | 用户切换 agent/model 后沿用正常请求的新组装结果，不保存旧请求以强行命中。 | R9/R10 | 原切换用例继续验证正常行为，不新增跨模型命中断言 |
 | I7 | 同一 Session 正常追加至约 600K tokens 并自动压缩，压缩请求与紧邻的上一轮实际工作请求具有至少 85% 的连续共同输入前缀；按输入规模计量，分母包含末尾压缩指令。 | R12 | 改造既有自动压缩集成用例，在线上 CI 验收 |
 | I8 | 不增加准备阶段不消费的查询；依赖已加载后的剩余成本须用同机、同输入条件的 A/B 数据核对，原冷启动结果继续报告。 | R13 | 线上 compact 与 compactWarm；暖机完成后才采样的单个确定性夹具测试 |
+| I9 | 自动沿用本turn已选定的model/variant；手动把客户端当前模型引用整体交付；用户显式compaction模型覆盖保持。 | R15 | 原自动variant用例、App两协议序列化用例和TEMP完整HTTP证据 |
 
 ## 8. First Divergence and Root Cause
 
@@ -246,56 +308,61 @@ Harness 触发 -> 私有文本序列化/摘要请求重建
 | --- | --- | --- | --- |
 | I2 | Core 在 `.stream(LLM.request(...))` 重建摘要请求，丢掉工作 system/tools。 | Core compaction | `compaction.ts:303-310` |
 | I2 | V1 使用 compaction agent 的 system 和空工具表。 | V1 compaction 请求组装 | `compaction.ts:599-605`；`llm/request.ts:68-75` |
-| I2/I3 | 中间整窗候选曾在追加模板时忽略已有选界，把保留 tail 一起上传；目标必须消费原 retained/replay 边界。 | 两处 compaction | Core `compaction.ts:233-255`、V1 `compaction.ts:495-499,545-558`；Core 真实手动入口隔离检查已红。 |
+| I2/I3 | 当前首发固定去tail；截短请求未复用此前完整输入的缓存。该切片应仅在首发超限后使用，持久留尾仍由原selector确定。 | 两处compaction | 真实6.87%/98.13%对照；当前两代在摘要超限响应后均未执行所要求的重试。 |
 | I2 | 固定基线 V1 在选定 head 上使用专用 transform/serialize/truncate，改变正常请求表示。 | V1 compaction 与 prompt 准备边界 | 固定基线自动压缩请求共同前缀比率 0.0027%；正常路径与摘要的消息生产者不同。 |
 | I2 | Core 手动 system 使用空 notice；V1 手动使用 marker 的 tools/格式，未继承真实工作用户的格式准备。 | runner/prompt 请求 producer | Core `runner/llm.ts:832-836`；V1 `prompt.ts:1621-1663`；既有手动 HTTP 用例的格式夹具实际缺 StructuredOutput 定义。 |
 | I8 | 新手动 callback 调用默认 `sessions.get` 生成未使用的请求账本投影；只取 boundary 却构建整个窗口 proof。 | V1 新增 manual prepare | `session.ts:523-526`、`message-v2.ts:1726-1799`；TEMP 分段计时把约44ms 定位到 Session.get，改用已有基础读取后约0.6ms。 |
+| I9 | 手动SDK字段白名单、HTTP字段和handler未交付variant。自动工作引用已完整，不另建查找或继承链。 | 现有手动调用链 | TEMP SDK/HTTP用例在当前代码中variant/effort均undefined，候选均为low。 |
+| I9 | App Native分流直接调用不接收model的compact方法，客户端当前选择未进入Session。 | App现有协议适配入口 | 新App公开入口用例只观察到compact请求，缺少当前model/variant交付；复用switchModel后通过。 |
 
-本轮已经执行 red-capable 的真实入口隔离 probe；没有运行真实付费模型或 Benchmark。先修复 messages 的生产和交付，再复用原适配器发送，不在协议层补偿被裁掉的正文。
+用户已授权真实请求捕获，配对证据保留；本轮只运行小规模隔离模拟，不重复调用真实供应商。正常消息组装和网络重试继续复用。
 
 ## 9. Responsibility and Seam
 
 | Concern | Owner | 本次处理 |
 | --- | --- | --- |
-| 触发、选界、留尾与摘要收尾 | 现有 Harness/compaction | 保留原预算、选界及收尾，交付既有边界对应的正常消息前缀。 |
+| 触发、选界、留尾与摘要收尾 | 现有Harness/compaction | 保留原预算、选界及收尾；完整首发和一次去tail重试由本业务层安排。 |
 | 完整模型消息 | 现有正常消息组装 owner | 复用正常转换、提醒、插件与更新投影；Compaction 不建立第二种表示。 |
 | 工作 system 和工具定义 | 现有 runner/prompt 与其 producer | 复用已有值或已有准备函数，不保存上一请求，不造缓存状态。 |
 | 临时摘要指令 | 两处 compaction 请求组装 | 构造最后一条 user 消息。 |
 | 协议编码、摘要收尾 | 现有 LLM/processor/event owner | 沿用原路径。 |
 | 请求统计与边界读取 | 现有 Session.get / CompactionBoundary | 新手动调用只读其消费的数据，复用既有接口，不改变数据来源和写入。 |
 | 冷/暖配对与指标计量 | 既有 benchmark Target/runOnce 和场景夹具 | 增加受控暖机样本；应用不承担测量、预热或缓存责任。 |
+| 模型引用传递 | 现有客户端选择、User.model与HTTP入口 | 复用完整模型结构整体传递；用户覆盖保持，不新增继承状态。 |
 
 ## 10. Single Approved Primary-Path Design
 
 本节描述待审计目标；元数据批准前不可实施。
 
 ```text
-原 selector 选界 + 正常消息组装 -> 原 system/tools + 选定边界前的连续 messages
-            -> [...prefix, user(既有摘要指令及模板)]
-            -> 原文本摘要消费与收尾
+原 selector 选界 + 正常消息组装 -> 原 system/tools + 完整 messages + 摘要指令/保留N条说明
+            -> 成功：原摘要收尾
+            -> 上下文超限：按原tail去尾 + 摘要指令，不带保留说明 -> 原摘要收尾/失败出口
 ```
 
 ### 10.1 共用指令
 
 `buildPrompt` 只生成末尾的压缩消息，保留现有章节和首次/更新规则，不再新建 conversation 文本来替换前缀。既有 previousSummary 合并材料仍放入该末条消息，并保留原 prior-summary 包装及更新指令；只将对 conversation 标签的引用改为上方正常消息。普通 decide 窗口本来可能省略旧 checkpoint，因此不假定前缀必然包含旧摘要，也不新增“是否重复”的检测或分支。
 
-Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summary 和 checkpoint.recent。原 buildPrompt 调用的 context 中移除当前 selected.head，但保留原 previousSummary.recent，随 summary 一起进入末条压缩消息；正常前缀保持原样。V1 没有该独立 recent 字符串字段，沿用其已有 previousSummary 材料。只传递原先已经读取的字段，不查询第二份历史、不检测 checkpoint 是否已出现在前缀。
+Core的旧合并材料包含前次checkpoint.summary与checkpoint.recent；沿用末条消息中的这些材料。V1沿用previousSummary材料。两代共用一句 `The last N messages will be retained verbatim after this summary to form the next context.`，N取既有保留源消息数量，0条不附加。自定义压缩提示保持原义，带tail时同样追加此句；不要求模型定位ID或摘录，不修改模板章节。
 
 ### 10.2 Core
 
 `select` 维持基线的文本估量和切点计算，在本次局部计算中保留源消息 ID，并将原 retained 部分的 ID 随原 head/recent 一起交付。原序列化仅服务选界及 recent 结果；摘要上传不读取该序列化文本。撤回中间候选对该结果序列化的改动，保留原 tail 预算与表示。
 
-自动与 overflow 从已经正常准备的 `input.request.messages` 开头取到第一个 retained 源 ID 之前，随后用 `LLM.updateRequest` 追加摘要 user。正常 assistant 首块携带源 ID，后续 tool-result 跟在该块后；截在首块前，保持工具调用和结果整块。`toLLMMessage` 的 system 分支用现有 `Message.id` 字段保留其已有源 ID，日期更新也能定位；不生成新 ID、不向模型提供选点工具、不改协议 Schema。decide 已选出的当前请求不重选，不恢复被其正常窗口排除的消息。
+首发在完整 `input.request.messages` 后追加模板与数量说明。已有head请求构造保留为唯一的超限重试候选：在第一个retained源ID前截断，不拆工具调用/结果块，不附加数量说明。原最小head预算检查保持，无法容纳head时仍按原结果结束。已保留的system源ID及正常decide选择继续使用。
 
-请求继承工作 system、工具定义、providerOptions 和会话身份，保留原摘要输出额度。原预算检查读取实际发送的 system/messages/tools，阈值和超限结果保持。正常 Tool Registry 的 Model Tool Output 边界保持，不读取另一份原始输出。
+原stream及网络重试归入私有 `attempt(request)`，完整请求调用一次；仅 `isContextOverflowFailure` 且确有tail时，以head请求再调用同一attempt。第二次错误向原外围处理传播，不再次匹配同一恢复分支。函数只接受本次请求值，不保存上一请求、不固定未来的tail策略、不新增公共接口。
+
+请求继承工作system、工具定义、providerOptions和会话身份，保留原摘要输出额度。原head可用预算及正常Tool Registry的输出边界保持，不读取另一份原始输出。完整首发的供应商超限由新增的一次业务重试处理。
 
 手动入口从当前 entries 走原 `toLLMMessages/toDecideMessages`、`buildReminders` 和 `normalizeImages`；共用 `requestSystem` 生成工作 system。普通路径已有的 disabled-tool notice 生成段归入该共用函数，由两个调用方提供各自当前 context 和真实工具名称，不新增权限判断。沿用当前调用局部值，不保存上一请求，不进入普通执行循环或提升 inbox。
 
 ### 10.3 V1
 
-`run/process` 的私有必填 prepare 接收完整正常组装来源 `messages`，以及原 retained/replay 消息的 ID 列表 `tail`。正常来源沿用排除本次 marker 和 `filterCompacted` 的规则。tail 来源是 `visibleHistory.slice(selected.head.length)`，再加原 overflow 已移出的 `input.messages.slice(messages.length)`；这里只在同一原始消息数组中交付原分界，不把该长度当成模型消息条数。该字段不增加第二次选界或缺参回退。
+私有prepare继续接收完整正常来源与本次要排除的tail ID列表。selector只执行一次；实际tail由 `visibleHistory.slice(selected.head.length)` 加原overflow已移出的消息构成，本次临时marker沿已有withoutMarker排除。私有 `attempt(cut)` 首发传空cut，正常builder保留完整窗口；首发返回compact且存在tail时，再传原tail调用一次。数量说明只在首发带tail时存在，第二次仍返回compact则执行原ContextOverflowError出口。
 
-两个 callback 都由 `prompt.ts` 准备正常模型消息。对完整正常来源执行既有 `SessionReminders.apply`、`disabledToolNotice`、插件 transform、visible、decide 和 `toModelMessageChunksEffect`，再定位首个属于原 tail ID 列表的源消息。其之前的全部正常投影都保留，包括插件插入的新消息；不以“ID 不属于原 head”作为拒绝条件。按源消息块取连续前缀，刚完成的回复仍由原边界决定是否上传。
+两个callback继续执行已有SessionReminders、disabledToolNotice、插件transform、visible、decide和正常消息转换。首发空cut不匹配任何源ID；降级仍正向定位tail，保留边界前的所有正常投影，包括插件新消息，不增加第二次选界、文本化或媒体占位。
 
 共享 `projectMessages` 处理正常 Context Epoch 的 before/after/end 投影，并接受本次请求的源消息前缀长度。更新仍先按完整正常窗口定位；保留 head 的完整块及其前后更新，以及位于首个 tail 块之前的更新。只有边界到达窗口末尾时才纳入 end 更新和原末尾附加消息。该操作只执行按位置截取，不按提醒种类排除内容。
 
@@ -305,9 +372,11 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 
 手动 callback 仍在原 exclusive 内使用原 SessionTools、environment、instruction、skills/MCP producer；从真实工作 user 交付其 tools/system/format。Session 基础信息通过已有 `sessions.get(sessionID, { request:false })` 读取，消费者只使用 id/permission 等原字段，不查询或发布请求用量。边界使用同一数据库上的 `JSON.stringify(CompactionBoundary.latest(sync, sessionID) ?? null)`，与原 proof.boundary 同源同编码；messageIDs 继续取当前 request.messages。已有 json_schema 分支继续使用 `createStructuredOutputTool` 及原 system 指令；摘要执行仍归原 processor，不增加新的工具执行、格式校验或重试。
 
-删除 `compaction.ts` 仅供上传的 serialize、truncate、400/2000 字符常量和媒体占位路径。正常准备后的选定前缀直接交给原摘要 processor，再追加最后一条 user。marker、memento、replay、留尾及结果收尾保持原路径。
+上传专用serialize、truncate、400/2000字符常量和媒体占位路径继续保持删除。正常消息直接交给原摘要processor；同一个handle支持两次process并重置原attempt状态。marker、memento、replay、留尾及结果收尾保持原路径；只在最终结果处执行既有收尾。
 
-请求按工作 agent 的正常参数准备，压缩专用提示只进入末尾 user；持久摘要身份仍是 compaction。沿用已有模型选择；用户更换 agent/model 时使用当前正常组装的新结果，不补缓存或旧消息。显式缓存 marker 和协议编码仍归现有适配器，本项目不修改第三方 SDK。
+请求按工作agent的正常参数准备，持久摘要身份仍为compaction。保留已有 `agent.model` 用户覆盖；默认compaction agent没有model/variant。自动入口原样传入 `lastUser.model`，不改其选择。手动沿现有TUI、ACP、Web入口传递完整 `User.model`；SummarizePayload复用该schema的fields，handler仅取出auto后整体交付model。V1各内部model类型复用 `SessionV1.User["model"]`，不新增继承判断。协议编码继续归原适配器，SDK仅按原构建脚本生成。
+
+Web既有协议适配入口分别消费当前模型引用：V1原样交给summarize；Native有当前选择时先调用已有switchModel，再调用已有compact。CompatibleSessionApi必须继续兼容共享ServerApi原有的可选model合同，未传选择的调用直接沿原compact使用Session当前模型。App手动生产者已经必传当前选择，因此这条路径总会交付选择。原Native协议/Server/Core、错误传播和协议检测保持，其他方法仍使用原引用。
 
 工具表交给原 processor，不改写 execute、不增加拦截。现有 execute 包装在调用执行器前先进入 `startToolCall` 的 summary 检查（`processor.ts:713-715,1186-1198`），原限制继续生效；Core 定义与执行本来分离。
 
@@ -329,33 +398,37 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 
 | Path | Classification | Disposition |
 | --- | --- | --- |
-| 既有手动、自动、overflow 入口 | primary-contract branch | 原条件、触发和错误结果保留；仅参数准备变化。 |
+| 既有手动、自动、overflow入口 | primary-contract branch | 原触发和最终错误结果保留，完整历史先发。 |
+| 首次摘要超限后去tail重试一次 | explicit user contract，R14 | 仅由compaction业务层调用同一attempt；第二次失败保持原出口，不新增成功语义。 |
 | 原 provider 重试、空摘要处理、失败/取消收尾 | existing compatibility / primary-contract branch | 不修改。 |
 | 额外 compactWarm 基准 | diagnostic，测试夹具 | 只产出独立测量，原冷失败保持；不进入应用成功或失败路径。 |
 | 旧参数缺失回退、第二个摘要模型路径、新裁剪/补交/格式门禁 | forbidden fallback | 不引入。 |
 
-新增替代成功路径0；应用诊断决策面0。新增暖机分支只在基准夹具中，测试不计入应用决策面；请求值投影不增加业务决策规则。
+新增应用恢复分支仅R14授权的一次去tail；结果仍是原文本摘要和原留尾。应用诊断决策面0。暖机分支只在基准夹具中，本轮不新增。
 
 ## 12. Workaround Deletion and Replacement
 
-替换独立摘要请求重建：移除上传前的历史压平、工具二次裁短与媒体占位。Core 的近期收尾 serializer 保持基线，只服务原选界和结果结构；V1 仅供上传的 serializer 整体删除。撤回中间候选的整窗上传、Core recent 表示改动、普通消息装饰迁移及其包装函数。原失败出口、全局 agent 配置和普通工具输出管理不做附带清理。
+替换独立摘要请求重建：移除上传前历史压平、工具二次裁短与媒体占位。Core近期收尾serializer只服务原选界和结果；V1上传serializer保持删除。首发去tail切片移到唯一的超限重试；保留原recent表示和普通消息装饰位置。手动模型字段的重复类型与逐字段交付改为现有User.model结构。原失败出口、agent配置和普通工具输出管理保持。
 
 ## 13. Forward Traceability
 
 | Requirement | Production path / change | Behavioral verification |
 | --- | --- | --- |
 | R1 | 两处原宿主压缩入口；无工具注册 | 既有摘要成功结果 |
-| R2/R8 | 正常组装的选定前缀 + 末尾 user 模板 | 真实入口比较选界前的消息，包含工具调用/结果、长正文及原 system/tools |
+| R2/R8/R14 | 完整正常历史 + 末尾user模板，超限才使用原head | 既有入口比较完整前缀、长正文及原system/tools，随后一次去tail恢复 |
 | R3 | 原 selector、模型选项、输出额度、消费与收尾 | 沿用既有结果断言及相关回归 |
 | R4 | 请求数组局部构造 | diff 确认无额外持久化/清理；不新增测试断言 |
 | R5 | 第 15/19 节文件及总差异 | 相对固定基线统计新增+删除 |
 | R6 | 仅第 10 节数据传递和投影 | 每 hunk、每改动断言对照原话 |
-| R7 | 沿用现有文件；新增一个计量单元用例及一个暖机基准场景 | 按保守口径新增2项，低于9项；不新增文件 |
+| R7/R16 | 沿用现有文件；保留原计量用例和暖机场景，本轮新增两种协议的参数化用例 | 本轮修改4个既有测试文件、新增2例；总量仍在历史授权内 |
 | R9 | 共享正常组装 owner，当前调用的 prepare | diff 检查无新 lastRequest/缓存状态，原正常请求回归保持 |
 | R10 | 原当前 agent/model 选择 | 缓存对照固定相同选择；原切换用例保留，不增加切换检测 |
-| R11 | 原 selector -> 正常消息投影中的选定前缀 -> 末尾压缩指令 | 既有留尾用例对照实际摘要请求，tail 继续按原逻辑保留 |
+| R11/R14 | 原selector继续决定持久tail及重试head；首发包含完整历史 | 原留尾结果保持，首发和重试分别观察含tail/去tail |
 | R12 | 同一 Session 正常追加 -> 自动压缩 -> 既有 HTTP 捕获 | 约 600K 输入，按连续相同输入前缀的规模断言比例 >=0.85 |
 | R13 | 新手动 prepare 的基础 Session/边界读取；既有基准的冷暖匹配对照 | 精确回复和留尾回归；线上冷/暖 A/B 与其他原场景原样报告 |
+| R14/R17 | 两处compaction私有attempt及一句保留数量说明 | 原manual/overflow用例改为首发超限后成功；既有最终失败回归保持 |
+| R15 | V1当前选择→SDK/HTTP完整model→原prepare；Native当前选择→原switchModel→compact；自动传递不变 | 两协议真实客户端序列化观察完整当前引用；原Core选模及自动variant用例继续运行，TEMP完整HTTP证据保留 |
+| R16 | 第15/19节本轮增量统计 | 9手写生产文件预计114行，正常生成6行全部计入；每文件均长检查 |
 
 ## 14. Reverse Traceability
 
@@ -364,35 +437,54 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 | 末条临时 user 指令 | “附加在整个Messages的末尾” / R2 | 当前模板与历史合为新请求，V1 还有专用 system。 |
 | 工作 system/tools 复用 | “仅实现Compaction的缓存命中” / R2 | 专用 system 和空工具表会破坏这一部分缓存前缀。 |
 | V1 prepare 私有必填参数 | “在压缩的时候附加” / R2 | 组装消费者需要已有工作上下文；无新状态、模式或缺省回退。 |
-| messages/tail 交付及共享正常投影 | “tail start ID 之前的所有消息都要包含”“遵从正常的messages组装逻辑” / R8/R9/R11 | prepare 需要完整正常来源保持提醒位置，同时由原 retained/replay ID 定位边界；插件新消息可以位于正常前缀中。 |
+| messages/tail交付及共享正常投影 | “遵从正常的messages组装逻辑”“第一次降级应该是先把tail摘除掉” / R8/R9/R14 | prepare接收完整来源，首次空cut保留整窗，重试消费原retained/replay边界；插件新消息继续保留。 |
 | buildPrompt 只生成末尾压缩消息 | “附加在整个Messages的末尾”“保留成之前那一套逻辑” / R2/R3/R8 | 原 history 字符串导致重建前缀；旧滚动摘要材料继续位于末条消息，不能因正常窗口省略 checkpoint 而丢失。 |
 | Core system 消息保留已有源 ID | “tail start ID 之前的所有消息都要包含” / R11 | 其他有内容的首转换块已有 ID，system 是当前缺口；保留原 ID 以映射既有边界，不新增状态或协议字段。 |
 | 复用已有 notice/format 准备规则 | “遵从正常的messages组装逻辑” / R9 | 当前手动候选遗漏真实正常 producer 的输出；仅复用该规则，不创建第二个权限或格式策略。 |
 | 只读所需 Session 字段与边界 | “额外的不该有的这种退化” / R13 | 当前调用额外生成未消费的账本投影和消息 proof；已有 get 选项和边界 owner 足够，不新增数据源。 |
 | 单独的暖机 A/B 及采样前 hook | “去掉对应的依赖之后” / R13 | 原基准每次新起进程，只能观察冷启动；增加对照而非覆盖原冷结果，复用同一场景、数据种子、阈值与统计方法。 |
+| 一句保留N条说明 | “最近这个N条消息将会被附加在你的compaction之后组成新的上下文” / R14 | N直接来自现有tail数量，仅在本次上传tail时追加；不用ID摘录、独立模板或新状态。 |
+| 私有attempt(request/cut)及一次超限恢复 | “自动裁切掉tail并重试”“不需要……创造任何新的接口” / R14/R17 | 复用同一stream/processor及网络重试，调用者传入本次请求或cut，保留业务层对tail的控制。 |
+| 完整User.model的端到端交付 | “你要传就一块直接传完” / R15 | 当前schema和SDK白名单丢variant，客户端当前选择可能尚未写入会话；复用已有类型及字段，不另查历史。 |
+| Native入口先交付当前模型引用 | “有继承，那你甚至就不如直接让相应的继承上一个”“复用当前的逻辑方向” / R15 | 原compact无model请求体，现有switchModel已是完整引用的owner；按其正常协议选择后，原runner自然继承。不新增Native公共接口。 |
+| 保留App共享API可省略model合同 | “之前所有内容都不变” / R3 | `server-sync.tsx:227,233,494`把CompatibleApi交给现有ServerApi消费者；原compact参数只有SessionID。当前选择存在时交付，原无选择调用保持原行为，不新增拒绝或缺省模型。 |
 
 除此之外的接线、判断、配置、状态、校验或测试要求都没有本项目授权，不能以“顺便”“审计要求”加入。
 
 ## 15. File-Level Change Plan
 
-| File | Change | Expected additions + deletions |
-| --- | --- | --- |
-| `packages/core/src/session/compaction.ts` | 原选界交付 retained IDs，取原正常前缀后追加模板；原 recent 表示保持 | 43（隔离候选） |
-| `packages/core/src/session/runner/llm.ts` | 手动正常转换及 system/tools，共用原 notice 生成 | 65（隔离候选） |
-| `packages/core/src/session/runner/to-llm-message.ts` | system 首块保留已有消息 ID | 4（隔离候选） |
-| `packages/opencode/src/session/compaction.ts` | prepare 交付正常来源和原 retained/replay ID；删除私有上传 serializer | 128（隔离候选） |
-| `packages/opencode/src/session/prompt.ts` | 按完整正常投影定位原边界，复用工作准备；只读取手动准备实际需要的元数据和边界 | 158（隔离候选） |
-| `packages/core/test/session-compaction.test.ts` | 只同步末尾模板；恢复仅因中间 recent 表示变化而改动的断言 | 仅既有用例 |
-| `packages/core/test/session-runner.test.ts` | 原手动/自动用例观察选定的正常前缀及末尾指令，保留原结果 | 仅既有用例 |
-| `packages/opencode/test/session/compaction.test.ts` | 原输入夹具使用正常转换；更新旧压平/占位/裁短预期，保留结果回归 | 仅既有用例 |
-| `packages/opencode/test/session/prompt.test.ts` | 原手动入口核对正常 system/tools/格式，原自动入口承接 600K/85% | 仅既有用例 |
-| `packages/core/test/session-runner-message.test.ts` | 同步现有完整 system 投影断言中的原消息 ID | 6；既有用例，断言数不变 |
-| `script/guard/bench/harness.ts` | 可选暖机准备步骤位于正式采样之前 | 2 |
-| `script/guard/bench/opencode.ts` | 同场景的暖机对照，预备一轮真实普通请求 | 5 |
-| `script/guard/bench/budgets.ts` | 新对照引用原 compact 预算数组，现有数值不改 | 3 |
-| `script/guard/test/benchmark.test.ts` | 验证预热在 CPU 初值采样前完成 | 23；新增1用例、1对象断言 |
+本轮增量基准为 `d906df6dd191baf681611e38ed0dc96038d17106`；初始固定基线到该提交的正常组装与成本修复继续纳入完整审计。
 
-应用生产差异为398行；把三个基准执行文件也保守计入则共408行，低于420。统计包含从固定基线保留的全部改动，不代表实施放行。所有文件已存在，不扩展业务接口、CI workflow 或共享 Location 初始化。
+| File | 本轮改动及保留行为 | 候选新增/删除 |
+| --- | --- | --- |
+| `packages/core/src/session/compaction.ts` | 保留正常system/tools、原head/recent及合并材料；完整首发、共用数量说明和一次去tail | 15/2 |
+| `packages/opencode/src/session/compaction.ts` | 保留正常prepare、原选界和收尾；完整首发、一次去tail及完整模型类型 | 22/15 |
+| `packages/opencode/src/session/prompt.ts` | 保留正常投影、手动准备及基础查询；内部model复用User.model | 1/1 |
+| `packages/opencode/src/server/routes/instance/httpapi/groups/session.ts` | 原扁平payload复用User.model.fields | 1/2 |
+| `packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts` | 整体转交payload中的model | 3/5 |
+| `packages/tui/src/routes/session/index.tsx` | 当前model及variant一起交付 | 2/2 |
+| `packages/opencode/src/acp/service.ts` | 复用已选出的model与variant | 2/2 |
+| `packages/app/src/pages/session/use-session-commands.tsx` | 当前模型对象包含当前variant | 5/1 |
+| `packages/app/src/utils/server-compat.ts` | 原桥接复用UserMessage.model；V1整体转交；Native交付已提供的选择后compact，保留原可选合同 | 28/5 |
+| `packages/sdk/js/src/v2/gen/sdk.gen.ts`、`types.gen.ts` | 正常生成summarize参数及body白名单 | 正式生成后计入140 |
+| `packages/sdk/openapi.json` | 正常生成同一payload字段 | 正式生成后计入140 |
+| `packages/core/test/session-runner.test.ts` | 原manual完整前缀及原overflow恢复用例，自动variant观察保持 | 既有用例 |
+| `packages/opencode/test/session/prompt.test.ts` | 原manual增加一次摘要overflow与去tail观察；原600K/85%保留 | 既有用例 |
+| `packages/opencode/test/session/compaction.test.ts` | 同步首发完整历史预期；原失败和重复压缩结果保留 | 既有用例 |
+| `packages/app/src/utils/server-compat.test.ts` | 两协议实际客户端序列化当前model/variant，Native选择后压缩 | 参数化新增2例，每例1对象断言 |
+
+上述9个手写生产文件实测79新增、35删除，合计114行。SDK正式生成已成功，仅SDK runtime新增2行、types新增1行、OpenAPI新增3行，全部计入后120行。下列初始固定基线后已实施且仍保留的8个文件，本轮不再编辑但属于全范围审计：
+
+| File | 保留的改动 |
+| --- | --- |
+| `packages/core/src/session/runner/llm.ts` | 手动正常转换及system/tools，共用原notice |
+| `packages/core/src/session/runner/to-llm-message.ts` | system首块保留已有消息ID |
+| `packages/core/test/session-compaction.test.ts` | 末尾模板、原summary/recent合并和原recent表示 |
+| `packages/core/test/session-runner-message.test.ts` | 同步既有完整system投影的源ID |
+| `script/guard/bench/harness.ts` | 采样前的可选暖机准备 |
+| `script/guard/bench/opencode.ts` | 复用原场景的暖机对照 |
+| `script/guard/bench/budgets.ts` | 新对照引用原compact预算数组 |
+| `script/guard/test/benchmark.test.ts` | 单对象断言验证采样边界 |
 
 ## 16. TDD Behavior Slices
 
@@ -401,15 +493,17 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 | Order | Existing seam | Red / green observation |
 | --- | --- | --- |
 | 1 | Core 既有模板用例 | 原版把历史放进模板；目标只生成末尾压缩消息，原章节及 summary/recent 合并材料保持。原 recent 序列化断言恢复基线。 |
-| 2 | Core `SessionV2.compact`、原自动压缩用例 | 固定 agent/model，比较选定前缀的角色与正文；基线压平、当前候选多上传 tail 均不能通过。 |
+| 2 | Core `SessionV2.compact`、原overflow用例 | 固定agent/model，比较完整正常前缀；首发摘要超限后原head恢复，基线压平及缺少业务重试均失败。 |
 | 3 | V1 service 原捕获用例 | 原版丢角色、媒体并截短工具输出；改为正常模型消息与末条指令，保留原摘要/留尾结果断言。 |
 | 4 | V1 `prompt.test.ts` 既有 manual/auto compaction 用例 | 手动夹具承接 json_schema 和插件前插消息，沿用原 system/tools/正常前缀断言；自动用例经正常追加验证约 600K/85%，保留结果与留尾观察。 |
 | 5 | Core 既有 top-level message 投影用例 | 线上及本地已因缺 system.id 而 red；只同步同一个完整对象预期，TEMP 下14个原投影用例通过。 |
 | 6 | 导出的 runOnce 计量入口 | TEMP 下不提供 warm 支持时 prepared=0，单个对象断言 red；支持采样前 warm 后，全文件18个用例通过。 |
+| 7 | V1原manual及compaction service | 首发含tail和数量说明；模拟一次真实HTTP 413后，去tail且去说明，原摘要/留尾结果保持。原第二次超限和网络错误回归继续运行。 |
+| 8 | App既有createCompatibleApi与真实两代客户端 | 参数化新增2例：V1实际summarize body包含当前model/variant；Native实际请求先交付完整model-b/low，再compact。旧路径分别丢variant和整个选择，均变红。 |
 
-第 4 片继续使用现有真实入口及完整 HTTP 请求字段。长工具正文仍在原 service 用例观察，原重复压缩用例保留 summary/recent 合并材料。撤回依赖整窗上传的断言：tail 中的最新用户、工具或刚完成回复不再被要求同时出现在摘要输入中。保留原摘要结果、留尾、重复压缩和错误语义观察；不新增 decide 专用用例。
+原service用例继续观察长正文和媒体，重复压缩保留summary/recent合并材料。将“首发排除tail”的旧断言改为完整首发；原输出、留尾、恢复和错误断言保留。数量说明与两次实际请求的内容放在原manual用例中观察。自动variant继续由原用例验证，不再新增对应用例。
 
-只增加上述一个计量用例和一个明确请求的暖机基准场景；不新增测试文件，不增加“提示词不落库/消失”的断言，不将假想错误写进测试。
+本轮修改4个既有测试文件、新增2个参数化App用例，不新增文件或生命周期断言。原TEMP SDK/HTTP完整回归仍保留为方案实验，不另修改第五个测试文件。前6片已实施的测试变化仍属于初始固定基线的完整范围；本轮既有用例调整与第8片计入本轮预算。
 
 ### 600K 前缀验收
 
@@ -429,7 +523,27 @@ Core 的旧合并材料明确包含两个已有字段：前次 checkpoint.summar
 
 ## 18. Verification
 
-计划阶段重建了两代生产者、原 selector、正常转换、提醒、Context Epoch、调用方及既有测试。仓库生产和测试尚未应用本轮候选；隔离脚本位于 `D:/Temp/opencode/`，仅以内存 loader 验证，少量前后源码副本只供 Git 统计，无工作区复制或 Junction。
+已重建两代生产者、原selector、正常转换、提醒、Context Epoch及调用方。当前工作树已落地R11，可选参数修正的正式包内检查已通过；历史隔离脚本位于 `D:/Temp/opencode/`，没有复制工作区或创建Junction。
+
+### 当前需求的隔离证据
+
+脚本 `D:/Temp/opencode/compaction-r9-probe.ts` 仅在进程内转换9个生产文件、SDK白名单和既有测试内容。`R9_RED=1`只加载测试变化；`R9_RED=0`同时加载候选。额外设置 `R10_PROBE=1` 启用Native选择交付和App两协议用例。表中隔离结果取得时尚未正式生成SDK；R10实施阶段现已正常生成，详见§15及§23。
+
+| 命令（包目录） | Red | Green |
+| --- | --- | --- |
+| `bun test --preload D:/Temp/opencode/compaction-r9-probe.ts test/session-runner.test.ts -t 'manual compaction stops after summarizing retained tool tail\|forces one compaction and retries after provider context overflow'`（core） | 完整前缀不符；摘要超限未重试 | 2 pass、0 fail、35 expect、3.77s |
+| `bun test --preload D:/Temp/opencode/compaction-r9-probe.ts test/session/prompt.test.ts -t 'manual compaction stops after summarizing retained tool tail'`（opencode） | 首发超限后缺少第二次摘要请求 | 1 pass、0 fail、10 expect、5.74s |
+| `bun test --preload D:/Temp/opencode/compaction-r9-probe.ts test/server/httpapi-sdk.test.ts -t 'passes the selected compaction variant through SDK and HTTP'`（opencode） | 摘要variant和模型effort均undefined | 1 pass、0 fail、1 expect、5.81s |
+| `bun D:/Temp/opencode/compaction-r9-probe.ts`（根目录） | 不适用 | 9手写文件、61新增/34删除；均长比最大1.151334，全部<=1.2 |
+| `R10_PROBE=1`，`bun test --preload D:/Temp/opencode/compaction-r9-probe.ts src/utils/server-compat.test.ts -t 'uses the current model and variant'`（app） | 0 pass、2 fail；V1丢variant、Native缺少选择请求 | 去掉名称过滤后全文件12 pass、0 fail、31 expect、311ms |
+| `R10_PROBE=1`，上述metrics命令 | 不适用 | 9手写文件、80新增/36删除，共116行，均长比最大仍1.151334；产物`compaction-r10-candidate.patch` |
+| `R11_PROBE=1`，`bun test --preload D:/Temp/opencode/compaction-r9-probe.ts src/utils/server-compat.test.ts`（app） | 实际R10 `bun typecheck`报3处共享API参数合同错误 | 可选参数候选全文件12 pass、0 fail、31 expect；正式包类型检查待批准后执行 |
+
+TEMP TypeScript compiler-host诊断 `bun D:/Temp/opencode/compaction-r11-types.ts` 被用户中止，未取得结果，不作为通过证据，也不再重跑。V1、TUI和SDK的正式包内 `bun typecheck` 已通过；App批准后沿用正常包内检查，不修改同步层来适配收紧类型。
+
+用户授权的真实会话只读配对捕获已完成：原裁尾请求输入234,755、缓存读取16,128（6.8701%）；TEMP完整前缀请求输入251,353、缓存读取246,656（98.1313%）。后者保留上一请求全部753个input项，system和tools逐字相同。JSON及SSE保存在 `D:/Temp/opencode/decorlights-{routed,full-prefix}-*`，没有保存凭据。该实验验证发送范围的实际缓存效果；一次超限恢复和variant传递由上表的模拟行为验证。本轮不再调用真实模型。
+
+### 已完成的原始基线验证
 
 | 隔离命令 | 工作目录 | 实际结果 |
 | --- | --- | --- |
@@ -457,50 +571,54 @@ R7 的同一小规模自动用例也已重跑：1 pass / 0 fail、13 expect、4.
 | `bun run test test/session/compaction.test.ts` | `packages/opencode` | V1 原有相关回归；不跑包全量 |
 | `bun run test test/session/prompt.test.ts -t 'manual compaction stops after summarizing retained tool tail'` | `packages/opencode`，本地 | 真实 prompt、compaction 与 LLMRequestPrep 的小规模前缀回归 |
 | `bun run test test/session/prompt.test.ts -t 'auto compaction resumes without compacting retained old tail usage again'` | `packages/opencode`，线上 CI | 约 600K 正常会话自动压缩；共同请求前缀 >=85%，并保留原留尾与恢复断言 |
-| `bun typecheck` | 分别在 `packages/core`、`packages/opencode` | 类型与所有调用点 |
+| `bun typecheck` | 分别在 `packages/core`、`packages/opencode`、`packages/tui`、`packages/app`、`packages/sdk/js` | 类型与本轮全部调用点 |
+| `bun run test test/server/httpapi-sdk.test.ts` | `packages/opencode` | SDK/HTTP完整模型引用及原接口回归 |
+| `bun test src/utils/server-compat.test.ts` | `packages/app` | 两协议真实客户端和原适配行为 |
+| `bun script/generate.ts` | 仓库根目录 | 依次运行SDK、Client和OpenAPI的既有生成入口；只接收本轮字段差异 |
 | `bun run script/httpapi-exercise.ts --mode effect --fail-on-missing --fail-on-skip` | `packages/opencode` | 按最新顺序在 Commit 后与 Push/preflight 并行，原摘要成功断言保持 |
-| `git diff --check`、固定基线的五文件 `git diff --numstat` | 仓库根目录 | 空白问题和生产增删总量 |
+| `git diff --check`、`git diff --numstat 4a160bef087afeb8261a0369ae1acee1215e9c68 -- <任务路径>`、`git diff --numstat d906df6dd191baf681611e38ed0dc96038d17106 -- <本轮生产路径>` | 仓库根目录 | 原始范围与本轮增量分别记录，生成行数计入140 |
 | `bun test --timeout 30000 --only-failures test/benchmark.test.ts` | `script/guard` | 原计量、失败判定与新增暖机采样边界 |
 | `bun run test test/session-runner-message.test.ts` | `packages/core` | 同步原 system 完整对象预期，其他投影用例保持 |
 | `git push origin dev1-smark` | 仓库根目录 | 原pre-push启动线上A/B；保留cold、增加compactWarm并复用同一预算，其他场景保持 |
 | 逐 hunk / 改动断言对照第 1 节 | 差异审阅 | 无用户原话依据的增量删除 |
 
-全量、重型门禁与 600K 验收继续交给现有线上 preflight。按最新原文先独立实现审计，再 Commit，随后 Push 触发 preflight，并行本地完整 HTTP/API。Windows 完整 HTTP 测试使用已有环境入口 `TMPDIR=D:/Temp/opencode`。用户选择请求前缀可复用比例，因此沿用既有模拟 HTTP 夹具和 CI 测试命令，不新增真实模型调用、密钥配置或 CI 工作流。
+全量、重型门禁与600K验收交给现有线上preflight。先独立实现审计、Commit，随后Push触发preflight，并行本地完整HTTP/API；Windows沿用 `TMPDIR=D:/Temp/opencode`。真实供应商实验保留为已完成证据，自动化沿用既有模拟夹具。当前HEAD另含无关plugin提交 `93249e59c0`，与本轮路径不重叠；不把其变化计入任务，也不覆盖其他agent工作。
 
 ## 19. Diff Budget
 
 | Metric | Budget |
 | --- | --- |
 | 新增/删除生产文件 | 0 / 0 |
-| 修改生产文件 | 5 个，限第 15 节；新增触碰 to-llm-message.ts 的现有 system ID 字段 |
-| 生产总差异 | 新增+删除 <=420，空行、注释、import、移动及格式调整均计入 |
-| 测试 | 修改已有测试文件；新增1个计量用例和1个暖机基准场景，不新增文件，合计低于9项 |
-| 生成文件、配置、迁移、依赖 | 0 |
+| 本轮修改生产文件 | 手写<=10，候选9；生成文件单列 |
+| 本轮生产总差异 | 新增+删除<=140，含生成文件、空行、注释、import、移动及格式调整 |
+| 本轮测试 | 修改<=4个既有文件，新增<=3例；候选参数化新增2例 |
+| 生成文件 | SDK runtime/types及OpenAPI，正常生成；行数计入140 |
+| 配置、迁移、依赖 | 0 |
 | 文档 | 仅本 canonical plan |
 
-统计针对固定基线与最终候选，涵盖全部本项目提交及未提交差异，不能拆提交规避。超出 420 必须先缩减方案；不能扩大授权、压缩代码行或更改统计口径。沿用用户此前的行宽要求：新增内容每行平均长度不得超过旧完整文件平均长度的 1.2 倍，空行和注释计入。
+初始固定基线到最终候选的全量差异继续列出并接受独立审计。本轮140行从已提交的 `d906df6dd1` 统计，不能拆提交规避；此前408行及420行授权是已完成增量的历史记录。最终生产120行；手写生产和测试均长全部通过，最大1.186。生成SDK均长比1.344按用户明确授权保留生成器格式；其行数全计。空行和注释均计入统计。
 
 ## 20. Real Risks and Open Decisions
 
 没有新产品规则。当前单例计时只用于定位多余工作，不能证明统计上的“无任何退化”。本轮仍须取得线上同机配对冷/暖结果和其他原场景结果，完整报告原始数值；任何未解释的剩余退化继续返工。用户有条件接受必要的 system 冷加载成本，不等于已经接受具体结果，也不授权改变原性能阈值或绕过 hook。
 
-用户已追加授权一轮完整方案审计和一轮完整实现审计。N-03 已由第 1 节原文确定：先审计，审计通过后 Commit，随后 Push 触发现有 preflight，并行运行本地 HTTP/API。原冷场景若仍触发 gate，原样保留失败并报告具体成本；不得自行修改规则或绕过 hook。
+用户已明确追加最多2轮方案复审及2轮实现审计；复用第九轮审计上下文并保留全部旧轮次记录。N-03确定的顺序保持。原冷场景若仍触发gate，原样保留失败并报告具体成本；不得修改规则或绕过hook。
 
-原 overflow 路径是真实可达入口。完整正常前缀加模板仍受原模型输入上限约束；本方案保留原预算和失败出口，不能为凑入窗口恢复本轮明确禁止的裁短、缩窗重试或自动换模型。正常适配器的协议编码与缓存标记位置仍按原规则执行，Compaction 不增加协议层补丁。
+首发完整历史加模板可能超限，R14的一次去tail正是该可达输入的处理；第二次超限保持原出口。原head预算、网络重试、协议编码和缓存标记位置保持。暂不需要新的产品决定；正式生成差异及最终验证仍待实施。
 
 ### Follow-up
 
-本项目不立附带事项。旧模板质量、归档、真实供应商缓存 Benchmark 和其他既有行为问题不合并处理；用户指定的模拟 600K/85% 请求前缀验收属于本项目。
+本项目不立附带事项。旧模板质量、归档、多级tail缩减与其他既有问题不合并处理；模拟600K/85%和用户指定的真实配对捕获属于本项目，真实捕获已完成。
 
 ### Rejected Speculation
 
-不因猜测模型漏调/乱答而增加格式验证、重试或新工具；不因临时消息“可能留下”而增加保存、清理、状态或断言。
+不因猜测模型漏调/乱答而增加格式验证、额外重试或新工具；不因临时消息“可能留下”而增加保存、清理、状态或断言。不扩展未来tail策略接口，不追加供应商缓存断点或完整请求缓存。
 
 ## 21. Audit Contract
 
 独立审计只接收用户原文、本文路径、仓库根目录和 plan 模式，完整重建当前路径。每个阻断意见必须说明对应原话、实际源代码、基线行为和本方案引入的具体后果。用户没有要求的新业务规则、边界判断和生命周期测试不能借审计进入范围。
 
-审计同时检查需求完整性与越界：应用只改变请求组装和直接必需的数据传递，测试夹具仅支持用户要求的成本归因；保守计算应用与基准执行代码总差异 <=420。不改变既有压缩决策，不添加摘要格式门禁、重试、切片策略或替代成功路径。原冷基准、数值预算和失败判定不变。临时消息自然不入库，不为此追加测试；无原话依据的限制、处理或断言应要求移除。
+审计覆盖初始固定基线起的全部保留改动及本轮增量；本轮只增加完整首发/一次去tail和模型variant整体交付。按140行、10手写生产文件、4测试文件、3新增例及1.2倍均长验收，生成文件单列但行数全计。用户明确授权的这一次重试优先于Workflow的默认禁止备用路径；其余业务限制仍逐项对应原话。原冷基准、数值预算、失败判定及最终错误出口不变。无原话依据的限制、处理或断言应要求移除。
 
 ## 22. Revision Delta and Plan Audit Record
 
@@ -514,6 +632,9 @@ R7 的同一小规模自动用例也已重跑：1 pass / 0 fail、13 expect、4.
 | R6 | §1、3-20、22-24 | 纳入原选界前缀及模拟 600K/85% 验收；取消整窗上传，恢复 Core 原 recent 表示及 V1 普通装饰位置，移除 workingMessages 包装。Core 在现有 system 字段保留源 ID；V1 prepare 交付原 head。B-01 共用原 notice；B-02 按正常位置交付当前末尾消息；B-03 复用真实工作 user 的 tools/system/format。隔离候选生产增删 400 行，小规模原始症状已 red/green；600K 留在线上。追加一轮实现复审已获授权。 |
 | R7 | §4、10、14-16、18、20、22-23 | B-04：撤掉非 head ID 判界，改为原 retained/replay ID 的正向定位；插件前插消息在正常前缀中自然保留。原选择、投影和收尾不变，无兼容分支。既有手动用例原前缀断言已隔离 red/green；生产候选 399 行。N-03 的候选提交/线上验收顺序等待流程授权。 |
 | R8 | §1-21、23 | 用户要求手动完整前缀、上限420行及排除依赖冷加载后的性能证明。新手动准备改用已有基础 Session 读取和原边界 owner，同步既有 system.id 断言；原冷基准之外增加同预算暖机对照和一个计量用例。应用398行，含基准执行代码保守408行；原Guard判定与数值预算保持。 |
+| R9 | §1-21、23 | 用户改为完整历史首发、一次去tail重试及当前模型variant整体交付，允许生成文件单列。本轮增量9手写生产文件95行，真实完整前缀缓存98.13%；两代恢复和SDK/HTTP三组TEMP red/green通过。原始固定基线及保留范围不变，清空旧批准，等待完整方案审计。 |
+| R10 | §1、4、8、10、13-16、18-20、23 | B-05：Web Native在原适配入口先调用已有switchModel再compact；不扩展Native接口。测试预算中的SDK文件换为App现有双协议夹具，参数化新增2例；TEMP已红绿。9手写生产文件116行，用户追加2轮方案/2轮实现审计。 |
+| R11 | §10、14-15、23 | 实施时App类型检查发现共享ServerApi消费者依赖compact的原可选model合同；撤回必填类型收紧，有选择时才交付switchModel，未传选择保留原compact行为。9手写文件预计114行，正式生成6行，共120行；其他已批准设计保持，暂停实施等待最后一轮已授权方案复审。 |
 
 | Round | Audited revision | Full scope? | Findings | Result | Invocation |
 | --- | --- | --- | --- | --- | --- |
@@ -807,7 +928,280 @@ No blocking findings.
 本次放行允许实施该方案。最终完成仍须取得当前候选的独立实现审计、必要测试与类型检查、差异／均长核查，以及用户指定顺序下的 HTTP/API、线上 600K／85% 和冷／暖 preflight 结果。
 ```
 
+### 第九轮方案审计（R9）
+
+Invocation: `ses_dceec67bcffeBV5lvaPuKB4c7W`。以下为独立审计原文：
+
+## Blocking findings
+
+### B-05 Native 手动压缩链路仍会丢掉用户当前选择的 model/variant
+
+- **Violated invariant:** R15 / I9。用户要求“如果我们手动压缩的话，那就使用当前用户所选择的模型以及模型变体”。
+- **Evidence class:** reachable。
+- **Producer and execution path:** Web 用户切换模型或 variant → `local.model` 保存本地选择 → `useSessionCommands.compact` 传入模型对象 → `createCompatibleApi` 在 Native 服务上选择 `input.current` → Native Client 序列化请求 → Server 调用 `SessionV2.compact` → Core runner 从持久 Session 解析模型。R9 只补齐了 V1 `summarize` 分支，Native 分支仍丢弃传入对象。
+- **Source evidence:**
+  - 本地选择写入：`packages/app/src/context/local.tsx:264-275,301-315,344-357`。
+  - 手动压缩生产者：`packages/app/src/pages/session/use-session-commands.tsx:311-327`。
+  - 实际协议分流：`packages/app/src/utils/server-compat.ts:86-90`。
+  - App 使用的 Client 来源：`packages/app/package.json:57`；其实际序列化器仅发送 `id`：`packages/app/node_modules/@opencode-ai/client/dist/promise/generated/client.js:332-339`。
+  - 当前仓库 Native Client 同样没有模型请求体：`packages/client/src/generated/client.ts:431-441`。
+  - Native 合同与 handler：`packages/protocol/src/groups/session.ts:257-269`、`packages/server/src/handlers/session.ts:217-229`。
+  - Core 最终读取持久 Session：`packages/core/src/session/runner/llm.ts:823-834,868`。
+- **Canonical-plan evidence:** §6 包含 Core 手动入口；§7 I9 要求交付客户端当前模型引用；§10.3、§15 的模型传递修改仅覆盖 V1；§16 新增测试调用的是 `sdk.session.summarize`，没有经过 Native `compact` 分支。见 `docs/plans/compaction-cache-prefix.md:262,281,354,433-447,475`。
+- **Responsibility owner:** 实际 Native 手动压缩的模型交付链路及 Core 模型选择入口。
+- **Concrete behavioral consequence:** 已有 Native Session 使用模型 A/high，用户在 Web 选择 B/low 后直接压缩，R9 仍会让 Core 使用持久 Session 中的 A/high；即使只切换 variant，也会继续使用旧值。
+- **Pre-R1 baseline behavior on the same path:** 固定基线同样存在该遗漏；上述 App、Protocol、Server 和 Core admission 文件相对固定基线无差异。本轮明确要求修复手动模型选择，因此该路径属于需求覆盖缺口。
+- **Round basis (later rounds):** strict class：R9 新增的明确需求场景仍失败。
+- **Minimal correction direction:** 在实际 Native 手动入口完成同一个当前 model/variant 的交付和消费，复用现有模型解析，并将该路径纳入既有预算和行为验证。
+
+## Non-blocking findings
+
+无新增代码类非阻断发现。
+
+**审计轮次存在待决事项。** 计划已记录八轮方案审计，并在 §1 明确前次追加额度已经使用；§20 的“新建独立审计任务”不提供额外轮次授权。B-05 保留为阻断开放项，继续返工复审前须取得用户明确的追加授权。依据：`.opencode/policy/first-principles-engineering.md:591-600`、`docs/plans/compaction-cache-prefix.md:101,572`。
+
+## Follow-up
+
+无新增范围外修复事项。
+
+冷／暖性能验收继续属于本任务的未完成工作，按计划保留原门禁和结果报告；本轮方案审计不关闭此前性能失败。
+
+## Rejected speculation
+
+- 一次去 tail 重试已有用户明确授权，归 compaction 业务层处理；无需另建恢复框架。
+- 不要求多级缩减、备用模型、摘要格式门禁或额外兼容分支。
+- 不要求保存上一请求，也不要求临时提示的落库、消失或清理测试。
+- 原 selector、网络重试及最终错误出口继续由现有 owner 管理，不追加无需求依据的判断。
+
+## Requirement and traceability coverage
+
+本轮核对了完整 R9、Revision Delta、固定基线后的全部保留改动、九个本轮手写生产文件候选，以及直接相关的生产者、消费者和测试。
+
+| 范围 | 审计结果 |
+|---|---|
+| 完整正常历史首发、末尾追加模板 | 两代方案均沿正常请求表示组装，保留 system/tools 与原摘要材料。 |
+| tail 数量短句、超限后去 tail 一次 | 已映射到两处 compaction；第二次失败沿原出口，网络重试继续复用原策略。 |
+| 自动模型及 variant | 当前 turn 的模型引用已有传递路径，方案保留该路径。 |
+| 手动当前模型及 variant | V1 的 TUI、ACP、Web→SDK→HTTP 链路有修改映射；Native 分支受 B-05 阻断。 |
+| 原留尾、滚动摘要、插件投影与收尾 | 保留既有 owner；此前插件前插消息及手动 system/tools 修复未被撤回。 |
+| 测试与缓存证据 | 已读取测试和隔离候选；原始 usage artifact 确认裁尾请求为 `16,128 / 234,755`，完整请求为 `246,656 / 251,353`。这些数据支持完整首发方向。 |
+| 文件、行数、测试和均长预算 | 计划规定了计数范围；正式生成后的完整增删及均长仍须执行核查。 |
+
+本轮执行了只读 Git 检查，未重新运行测试、生成或类型检查。计划中的 R9 red/green 数字保留为实验记录，最终实现仍须按指定命令验证。
+
+## Primary-path and fallback verdict
+
+压缩主路径清晰：
+
+**正常请求组装 → 完整历史与末尾指令 → 原摘要收尾；首次上下文超限时，按原 tail 边界调用同一 attempt 一次。**
+
+该重试对应用户明确要求，未扩展成多套成功算法。新增应用诊断决策面为 0。
+
+计划级代码质量检查未发现需要增加生产防御逻辑的理由。B-05 应通过补齐实际入口的数据交付解决；无需新增缓存、兼容开关或未来策略接口。
+
+## Release verdict
+
+**BLOCK — `docs/plans/compaction-cache-prefix.md`，R9。**
+
+结论绑定：
+
+- Plan blob：`1f56944c63bc10c2b66b166fd6e5dc21dc635830`
+- 固定基线：`4a160bef087afeb8261a0369ae1acee1215e9c68`
+- 本轮增量基准：`d906df6dd191baf681611e38ed0dc96038d17106`
+
+B-05 解决并取得后续复审授权前，当前修订保持禁止实施。
+
+### 第十轮方案审计（R10）
+
+Invocation: `ses_dceec67bcffeBV5lvaPuKB4c7W`。记录前 `git hash-object` 已核对批准正文为 `5f20cd88edb41fe74f96a47074fb7f9bccc6bb1e`。以下为独立审计原文：
+
+```markdown
+## Blocking findings
+
+No blocking findings.
+
+## Non-blocking findings
+
+**B-05 已解决。** R10 在现有 App 协议适配入口，将 Native 手动压缩改为先等待 `switchModel` 完成，再调用原 `compact`，完整交付当前 provider、model 和 variant。
+
+已直接核对调用链：
+
+- 候选交付：`D:/Temp/opencode/compaction-r10-candidate.patch:338-359`。
+- Native handler 原样交付模型引用：`packages/server/src/handlers/session.ts:164-178`。
+- 原 `switchModel` 发布事件，projector 更新完整模型引用：`packages/core/src/session.ts:490-503`、`packages/core/src/session/projector.ts:584-593`。
+- 手动 runner 随后读取 Session 并解析该选择：`packages/core/src/session/runner/llm.ts:823-834,868`。
+- 既有测试覆盖模型选择持久化及 variant 解析：`packages/core/test/session-create.test.ts:494-510`、`packages/core/test/session-runner-model.test.ts:175-215`。
+
+该修复复用现有接口，没有增加缺省回退或重复模型解析。
+
+**审计额度已补齐。** Canonical §1 已记录用户追加最多两轮方案复审和两轮实现审计的授权。本轮使用其中第一轮方案复审额度。
+
+## Follow-up
+
+**F-01：既有 Native compact 响应合同仍不一致。** App 固定版本 Client 的 `compact` 期望 HTTP 200 和 `data`，当前 Native Server 返回 HTTP 204，见：
+
+- `packages/app/node_modules/@opencode-ai/client/dist/promise/generated/client.js:332-339`
+- `packages/server/src/handlers/session.ts:217-229`
+
+固定基线已有这一差异，R10 仍原样转交压缩响应；本轮新增 App 用例验证的是请求序列化。此项单列为范围外后续事项，不要求本次增加兼容分支或修改响应合同。
+
+## Rejected speculation
+
+- 不增加模型选择锁、缺参检查、旧客户端兼容或额外错误恢复。
+- 不增加多级 tail 缩减、备用模型、摘要格式门禁。
+- 不增加上一请求缓存或临时提示的生命周期测试。
+- Native 使用现有选择接口后继承 Session 模型，已有 owner 足以承担该行为，无需扩展 `compact` 公共接口。
+
+## Requirement and traceability coverage
+
+本轮保持完整范围：原始需求、R10 全文、Revision Delta、固定基线后的保留改动、九个本轮生产文件候选及直接受影响的调用链和测试。
+
+| 范围 | 审计结论 |
+|---|---|
+| 完整历史首发、末尾追加模板 | 两代继续复用正常请求表示，保留 system/tools、历史角色及原摘要材料。 |
+| tail 数量短句和一次去 tail 重试 | 与 R9 相同；仅上下文超限触发，第二次失败及网络错误保持原 owner。 |
+| 自动模型及 variant | 保留当前 turn 已采样的选择。 |
+| 手动模型及 variant | V1 整体交付；Native 通过现有 `switchModel` 完成交付，B-05 已解除。 |
+| 原留尾、插件投影和摘要收尾 | 原路径保持；此前修复未被撤回。 |
+| 测试敏感性 | 新 App 参数化用例使用真实两代客户端，分别检出 V1 丢 variant、Native 丢整个选择；对应代码见隔离脚本 `compaction-r9-probe.ts:247-270`。 |
+| 修改预算 | 候选记录为九个手写生产文件、116 行；修改四个测试文件、参数化新增两例。正式生成后的全部生产增删和均长仍须重新核查。 |
+| 缓存及性能验收 | 600K／85%、原冷／暖性能门禁及 Commit 后 HTTP/API、Push/preflight 顺序保持。 |
+
+本轮读取了源码、测试、完整候选补丁，并比较了 R9／R10 候选差异；未重新执行测试、生成或类型检查。计划中的执行结果不替代最终实现验证。
+
+## Primary-path and fallback verdict
+
+主路径保持：
+
+**正常请求组装 → 完整历史与末尾压缩指令 → 原摘要收尾；首次上下文超限时，按原 tail 边界调用同一 attempt 一次。**
+
+Native 新增的模型选择交付发生在压缩之前，属于现有模型选择合同的正常调用。唯一新增恢复分支仍是用户明确要求的一次去 tail 重试，应用诊断决策面为 0。
+
+计划级代码质量检查通过。R10 的增量集中在原适配入口，其他方法保持原引用；没有增加运行时检查、错误吞并、缓存或未来策略接口。
+
+## Release verdict
+
+**APPROVE — R10，第十轮全范围方案审计通过。**
+
+放行仅绑定：
+
+- Canonical plan：`docs/plans/compaction-cache-prefix.md`
+- Plan blob：`5f20cd88edb41fe74f96a47074fb7f9bccc6bb1e`
+- 固定基线：`4a160bef087afeb8261a0369ae1acee1215e9c68`
+- 本轮增量基准：`d906df6dd191baf681611e38ed0dc96038d17106`
+
+记录本次批准后，可实施该精确修订。最终完成仍须通过生成与预算核查、规定测试和类型检查、独立实现审计，以及用户指定顺序下的 HTTP/API 和线上 preflight。
+```
+
+### 第十一轮方案审计（R11）
+
+Invocation: `ses_dceec67bcffeBV5lvaPuKB4c7W`。记录前已核对正文blob `f0e06ef81536311830b32acdf5884984b2f425f8`。以下为独立审计原文：
+
+```markdown
+## Blocking findings
+
+No blocking findings.
+
+## Non-blocking findings
+
+**R11 的修正方向成立，B-05 保持已解决。**
+
+R10 将 `compact.model` 收紧为必填，破坏了现有共享 API 的类型合同。已直接核对三个消费者：
+
+- `packages/app/src/context/server-sync.tsx:227,233,494`
+- `packages/app/src/context/server-session.ts:196-200`
+- `packages/app/src/context/global-sync/bootstrap.ts:330-344`
+
+R11 恢复原可选参数，仅在提供当前选择时调用 `switchModel`。App 手动入口仍明确传入完整模型对象，因此当前模型及 variant 的交付保持有效。候选修正见 `D:/Temp/opencode/compaction-r9-probe.ts:275-283`。
+
+**一处记录可同步：** `docs/plans/compaction-cache-prefix.md:520` 仍写着 SDK 尚待正式生成，而 §15 已记录生成完成。当前 Git diff 确认三个生成文件共新增六行；这属于非阻断的历史状态说明修正。
+
+## Follow-up
+
+**F-01 保持原分类。** App 固定版本 Native Client 的 `compact` 响应预期与当前 Server 的 HTTP 204 合同仍有既有差异。R11 未改变该路径，本次继续不修响应兼容、不增加旁路。
+
+## Rejected speculation
+
+- 不要求修改 App 同步层来适配本次类型收紧。
+- 不要求新增缺参拒绝、默认模型推断、模型选择锁或错误恢复。
+- 不要求扩展 Native 公共协议、增加响应兼容层或未来 tail 策略接口。
+- 不增加临时提示的持久化、消失或清理测试。
+
+## Requirement and traceability coverage
+
+本轮覆盖原始需求、最新 App/Web 最小修改要求、完整 R11、Revision Delta、固定基线后的保留改动，以及当前全部任务相关生产、生成和测试差异。
+
+| 范围 | 审计结论 |
+|---|---|
+| 完整历史首发、末尾压缩指令 | 两代主路径保持正常 system/tools/messages 组装。 |
+| tail 短句及一次去 tail 重试 | 保留已批准设计；网络重试和最终错误仍归原 owner。 |
+| 自动模型及 variant | 继续沿用当前 turn 的选择。 |
+| 手动当前模型及 variant | V1 整体交付；Native 有选择时先完成原 `switchModel`，随后压缩。 |
+| App/Web 最小修改 | R11 只撤回必填类型收紧并保留原可选合同；共享同步层、状态管理和公共 Native 协议保持。 |
+| 原摘要、留尾及插件投影 | 既有行为和此前修复继续保留。 |
+| 预算 | 当前 R10 实际为九个手写生产文件、116 行，加生成六行共122行；R11目标预计120行。测试仍为四个文件、新增两个参数化用例。 |
+| 验证 | 既有前缀、重试、模型交付及600K／85%验收映射保持；正式 App 类型检查和扩大回归仍待完成。 |
+
+本轮执行了只读 Git 核查，当前任务差异的 `git diff --check` 通过。未重新执行测试或类型检查。被用户中止的 compiler-host 诊断继续记为未取得结果。
+
+## Primary-path and fallback verdict
+
+主路径保持：
+
+**正常请求组装 → 完整历史与末尾指令 → 原摘要收尾；首次上下文超限时，按原 tail 边界重试一次。**
+
+Native 未提供 `model` 时直接调用原 `compact`，属于原接口合同的 **pass-through**。提供选择时先交付完整引用，选择失败继续向调用方传播。该修正没有建立失败后的替代成功路径。
+
+计划级代码质量检查通过。恢复原参数合同能解决当前类型接线问题，改动集中在原适配入口，符合最新的最小修改要求。实际实现仍须通过包内类型检查及最终均长核查。
+
+## Release verdict
+
+**APPROVE — R11，第十一轮全范围方案审计通过。**
+
+放行仅绑定：
+
+- Canonical plan：`docs/plans/compaction-cache-prefix.md`
+- Plan blob：`f0e06ef81536311830b32acdf5884984b2f425f8`
+- 固定基线：`4a160bef087afeb8261a0369ae1acee1215e9c68`
+- 本轮增量基准：`d906df6dd191baf681611e38ed0dc96038d17106`
+
+本轮使用最后一轮已授权方案复审额度，尚余两轮实现审计额度。记录批准后可实施该精确修订；完成状态仍取决于规定测试、类型检查、预算核查、独立实现审计，以及指定顺序下的 HTTP/API 和线上 preflight。
+```
+
 ## 23. Implementation Evidence
+
+### 当前修订状态
+
+R11本地实现及独立实现审计已通过，可进入用户指定的提交/Push/HTTP顺序；最终线上验证仍待完成。任务增量为17个文件：9手写生产、3生成、4既有测试、本文档；生产增删120/140，新增2个参数化用例，无新测试文件。原始固定基线24个代码路径的完整diff为 `D:/Temp/opencode/compaction-r11-full.patch`（blob `72fa450f6bfb2f949dabeea81691911ddc9aa8f0`）；本轮增量为 `compaction-r11-increment.patch`（blob `b9703846c405c7940f1abe34db33b4582dc49b47`）。完整patch含TUI的6行既有视口修改，归属无关提交d50ece36e8，不计入本任务增量或放行。其余agent暂存内容保持原状。
+
+| 最终命令/范围 | 工作目录 | 结果 |
+| --- | --- | --- |
+| `bun run test test/session-runner.test.ts` | core | 105 pass、0 fail、1191 expect；43.46s |
+| `bun run test test/session-compaction.test.ts test/session-runner-message.test.ts test/session-runner-model.test.ts test/session-create.test.ts` | core | 53 pass、0 fail、290 expect |
+| `bun run test test/session/compaction.test.ts` | opencode | 76 pass、1既有skip、0 fail、336 expect；100.06s |
+| `bun run test test/session/prompt.test.ts -t 'manual compaction stops after summarizing retained tool tail\|auto compaction resumes without compacting retained old tail usage again\|session context:\|decide sends no tools\|decide starts context'` | opencode | 7 pass、0 fail、50 expect；14.47s |
+| `bun run test test/server/httpapi-sdk.test.ts` | opencode | 18 pass、0 fail、35 expect；47.49s |
+| `bun test src/utils/server-compat.test.ts` | app | 12 pass、0 fail、31 expect；365ms |
+| `bun test --timeout 30000 --only-failures test/benchmark.test.ts` | script/guard | 18 pass、0 fail、106 expect |
+| `bun typecheck` | core、opencode、tui、app、sdk/js，各包目录 | 五包均exit 0；App正式检查替代已中止的TEMP compiler-host诊断 |
+| `bun script/generate.ts` | 根目录 | exit 0；SDK、Client、OpenAPI按既有脚本生成，语义diff仅3文件6行 |
+| `bun script/guard/check.ts . --files <本轮16个代码/生成路径>` | 根目录 | 0错误，3条非阻断提示；没有修改规则或基线 |
+| `git diff --check` | 根目录 | exit 0 |
+| `bun D:/Temp/opencode/compaction-change-metrics.ts d906df6dd191baf681611e38ed0dc96038d17106 140 D:/Temp/opencode/compaction-r11-increment.patch` | 根目录 | exit 0；生产120行，所有手写文件均长<=1.2 |
+
+Auto模拟本地60K夹具的每轮输出原来仍为线上600K的12K，完整首发纳入刚完成输出后比例81.18%。现将payload随target等比例缩小，线上600K的payload仍为原6000次重复，85%断言和请求比较逻辑不变。本地最终working=59,867、shared=59,754、total=61,895，比例96.5409%；工作与压缩均auto。用户授权的真实完整前缀缓存实验98.1313%继续作为原始症状证据。
+
+旧排除tail的断言已按完整首发同步，保留所有留尾结果、重复压缩、最终错误和网络错误回归。Core readonly数组的Bun断言类型已改为展开预期值。新增生产恢复分支仅一次去tail；Native无model继续原pass-through，传入model则先交付现有选择接口；没有新缓存或未来接口。
+
+最终排版后又运行Core三个相关用例（3 pass/124 expect）、V1三个相关用例（3 pass/31 expect）和App全文件（12 pass/31 expect）。独立实现审计、提交、完整HTTP/API、线上600K和原冷/暖preflight仍待按既定顺序完成。F-01保留为范围外既有Native响应合同差异。
+
+### 实施期间的失败与修正
+
+R10已按批准候选实施到工作树，生产9手写文件116行，正常生成6行，合计122行。Core定点先2 fail，实施后2 pass/35 expect；V1定点先2 fail，实施后2 pass/22 expect；App两协议先2 fail，实施后全文件12 pass/31 expect。Core模板/投影/模型/Session四文件53 pass；生成成功，Client产物无语义差异。未提交。
+
+扩大回归后Core runner为104 pass/1 fail、V1 compaction为74 pass/1 skip/2 fail，均是此前“首发排除tail”的旧断言，按已批准完整首发要求同步。Core类型检查还发现readonly消息数组与Bun expect可变数组类型不兼容，预期值展开为新数组即可。
+
+App `bun typecheck` 在 `server-sync.tsx:227,233,494` 报TS2345/TS2322：R10收紧后的CompatibleApi不能交给原ServerApi消费者。R11撤回该类型收紧并保持原无选择调用；当前仓库仍停在R10，方案阶段用TEMP `R11_PROBE=1`验证，批准后再修改。其他已批准行为不变。旧test/build最终成功，旧guard冷compact性能失败仍待本轮原门禁验收。
 
 ### Post-Commit Verification and Repair Investigation
 
@@ -993,6 +1387,96 @@ Core 初次三例 red 原始输出：`C:/Users/Lenovo/.local/share/opencode/tool
 R2 原始执行日志保留在 D:/Temp/opencode/compaction-r2-*.log，旧代码差异在 D:/Temp/opencode/compaction-cache-r2-implementation.patch。它们仅说明旧候选当时通过其测试，不能代替本轮完整消息前缀验收。
 
 ## 24. Implementation Audit Record
+
+### 第六轮完整实现审计（R11）
+
+Invocation: `ses_dceec67bcffeBV5lvaPuKB4c7W`。静态审阅后在同一轮继续独立执行验证；记录前核对canonical blob为 `5d3366636bd1fdb9fbb522a5387a0cbba193e5f4`。以下为最终结论原文：
+
+```markdown
+## Blocking findings
+
+No blocking findings.
+
+## Non-blocking findings
+
+此前的执行证据缺口已解除。本轮独立复跑了获准的定点测试、五包类型检查、静态 Guard 和预算检查，全部通过；验证前后实现差异指纹一致。
+
+**差异归属说明：** 完整补丁中，`packages/tui/src/routes/session/index.tsx:1822-1827` 的六行视口布局修改来自已提交的 `d50ece36e8`，与本次压缩任务无关。本轮增量预算已排除这些修改，放行范围不扩展到该既有改动。
+
+## Follow-up
+
+**F-01 保持原分类。** App 固定版本 Native Client 的 `compact` 响应预期与当前 Server 的 HTTP 204 合同仍有既有差异。本次模型交付修改没有扩大该问题，继续留作范围外后续事项。
+
+原冷／暖性能验收仍属于本任务必需工作，按用户指定顺序在 Commit 后通过 Push/preflight 验收。
+
+## Rejected speculation
+
+- 不增加摘要格式门禁、多级缩减、备用模型或跨请求缓存。
+- 不增加临时提示落库、消失及清理断言。
+- Native 未提供模型时保留原接口行为；不新增缺参拒绝或默认模型推断。
+- 不扩展 App 同步层、Native 公共协议或响应兼容逻辑。
+
+## Requirement and traceability coverage
+
+已核对完整24个代码路径、全部任务相关 diff hunk、批准的 R11，以及直接相关的生产者和消费者。
+
+| 要求 | 实现审计结论 |
+|---|---|
+| 完整正常历史首发，末尾追加压缩指令 | 两代均保留正常 system/tools/messages；上传专用历史压平和二次裁短保持删除。 |
+| 一句 tail 数量说明 | 来自现有 tail 数量；去 tail 重试时移除该句。 |
+| 首次超限去 tail 重试一次 | 由 compaction 业务层调用同一 attempt；网络重试和最终错误保持原 owner。 |
+| 自动模型及 variant | 继续使用当前 turn 已采样的选择。 |
+| 手动当前模型及 variant | V1 整体交付；Native 使用现有 `switchModel` 后调用原 `compact`。 |
+| 原留尾、滚动摘要、插件投影与收尾 | 相关回归通过，B-05 保持已解决。 |
+| 测试敏感性 | 当前测试观察真实请求前缀、超限恢复及客户端序列化；旧“首发排除 tail”预期按新要求调整。 |
+| 本地前缀验收 | 工作请求和压缩请求均为 `auto`；连续共同前缀比例 **96.54%**，通过85%门槛。 |
+
+本次实际捕获：工作输入 **59,867**，共同前缀 **59,754**，压缩总输入 **61,896**。本地仍采用约60K规模，线上600K验收保持待执行。
+
+## Primary-path and fallback verdict
+
+主路径符合批准设计：
+
+**正常请求组装 → 完整历史与末尾指令 → 原摘要收尾；首次上下文超限时，按原 tail 边界重试一次。**
+
+唯一新增恢复分支对应用户明确授权。Native 可选模型参数保留原合同的 pass-through；模型选择失败继续传播，没有新增替代模型或吞错成功路径。应用诊断决策面为0。
+
+## Code quality verdict
+
+**本阶段代码质量与执行验证通过。**
+
+| 独立复跑项 | 结果 |
+|---|---|
+| Core runner | 105 pass，0 fail |
+| Core 模板、投影、模型、Session 四文件 | 53 pass，0 fail |
+| V1 compaction | 76 pass，1个既有 skip，0 fail |
+| V1 定点 prompt 回归 | 8 pass，0 fail |
+| SDK／HTTP 集成文件 | 18 pass，0 fail |
+| App 两协议适配测试 | 12 pass，0 fail |
+| benchmark 计量单元测试 | 18 pass，0 fail；未运行重型 benchmark |
+| 五包 `bun typecheck` | 全部退出码0 |
+| 静态 Guard | 0错误，4条非阻断提示 |
+| `git diff --check` | 通过 |
+
+合计 **290 pass、1个既有 skip、0 fail，2045次断言**。
+
+本轮生产增删为 **120/140行**：九个手写生产文件，加三个生成文件的六行。修改四个既有测试文件，新增两个参数化用例。手写生产和测试的新增行均长均满足1.2倍限制；生成 SDK 的 **1.344倍** 按用户明确授权保留生成器格式，行数全部计入预算。
+
+## Release verdict
+
+**APPROVE — R11 当前实现通过本轮完整独立实现审计，可进入用户指定的提交及后续验证流程。**
+
+结论绑定：
+
+- 当前 canonical blob：`5d3366636bd1fdb9fbb522a5387a0cbba193e5f4`
+- 完整实现 diff：`72fa450f6bfb2f949dabeea81691911ddc9aa8f0`
+- 本轮增量 diff：`b9703846c405c7940f1abe34db33b4582dc49b47`
+- 固定基线：`4a160bef087afeb8261a0369ae1acee1215e9c68`
+
+验证结束后，两份实现 diff 指纹均与送审值一致。本轮使用追加授权中的第一轮实现审计额度。
+
+最终完成仍须取得用户指定顺序下的完整 HTTP/API、线上600K／85%及原冷／暖 preflight 通过结果。
+```
 
 ### 第五轮完整实现审计（R8）
 

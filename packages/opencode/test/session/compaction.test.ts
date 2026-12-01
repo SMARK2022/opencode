@@ -2099,7 +2099,7 @@ describe("session.compaction.process", () => {
         expect(part?.type).toBe("compaction")
         expect(part?.tail_start_id).toBe(keep.id)
         expect(captured).toContain("zzzz")
-        expect(captured).not.toContain("keep tail")
+        expect(captured).toContain("keep tail")
 
         const filtered = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
         expect(filtered.map((msg) => msg.info.id).slice(0, 3)).toEqual([parent!, expect.any(String), keep.id])
@@ -2516,7 +2516,7 @@ describe("session.compaction.process", () => {
   )
 
   itCompaction.instance(
-    "summarizes only the head while keeping recent tail out of summary input",
+    "summarizes full history and retains the tail",
     () => {
       const stub = llm()
       let messages: LLM.StreamInput["messages"] = []
@@ -2548,7 +2548,7 @@ describe("session.compaction.process", () => {
         })
 
         const captured = JSON.stringify(messages)
-        expect(messages).toHaveLength(2)
+        expect(messages).toHaveLength(6)
         expect(messages[0]?.role).toBe("user")
         expect(captured).toContain("Use the conversation messages above")
         expect(captured).toContain("<conversation>")
@@ -2556,10 +2556,10 @@ describe("session.compaction.process", () => {
           captured.indexOf("Create a new anchored summary"),
         )
         expect(captured).toContain("older context")
-        expect(captured).not.toContain("keep this turn")
-        expect(captured).not.toContain("and this one too")
-        expect(captured).not.toContain("third retained turn")
-        expect(captured).not.toContain("fourth retained turn")
+        expect(captured).toContain("keep this turn")
+        expect(captured).toContain("and this one too")
+        expect(captured).toContain("third retained turn")
+        expect(captured).toContain("fourth retained turn")
         expect(captured).not.toContain("What did we do so far?")
       }).pipe(
         withCompaction({
@@ -2856,7 +2856,9 @@ describe("session.compaction.process", () => {
           auto: false,
         })
 
-        yield* createUserMessage(session.id, "LATEST_TAIL_SHOULD_STAY_OUT_OF_SUMMARY")
+        yield* createUserMessage(
+          session.id, "LATEST_TAIL_SHOULD_REMAIN",
+        )
         yield* createCompactionMarker(session.id)
 
         msgs = yield* ssn.messages({ sessionID: session.id })
@@ -2879,7 +2881,7 @@ describe("session.compaction.process", () => {
         expect(text).toContain("ACTIVE_TAIL_REPLY_SHOULD_REMAIN")
         expect(text).not.toContain('"text":"OLD_HEAD_USER_SHOULD_NOT_REAPPEAR"')
         expect(text).not.toContain("OLD_HEAD_TOOL_OUTPUT_SHOULD_NOT_REAPPEAR")
-        expect(text).not.toContain("LATEST_TAIL_SHOULD_STAY_OUT_OF_SUMMARY")
+        expect(text).toContain("LATEST_TAIL_SHOULD_REMAIN")
       }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 10_000 }) }))
     },
     { git: true },
