@@ -3,6 +3,7 @@ import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
 import { pathToFileURL } from "url"
 import { isPathPluginSpec, parsePluginSpecifier, resolvePathPluginTarget } from "@/plugin/shared"
 import path from "path"
+import { Filesystem } from "@/util/filesystem"
 
 export type Scope = "global" | "local"
 
@@ -13,6 +14,15 @@ export type Origin = {
   spec: ConfigPluginV1.Spec
   source: string
   scope: Scope
+}
+
+export async function dependencies(dir: string) {
+  const file = path.join(dir, "package.json")
+  const pkg: { dependencies?: Record<string, string>; devDependencies?: Record<string, string> } = (await Filesystem.exists(file))
+    ? JSON.parse((await Filesystem.readText(file)).replace(/^\uFEFF/, ""))
+    : {}
+  // SDK 的已发布版本独立于 CLI 版本，避免请求未发布的 fork 版本。
+  return { add: pkg.dependencies?.["@opencode-ai/plugin"] !== undefined || pkg.devDependencies?.["@opencode-ai/plugin"] !== undefined ? [] : [{ name: "@opencode-ai/plugin", version: "1.18.0" }] }
 }
 
 export async function load(dir: string) {

@@ -45,6 +45,8 @@ import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
 import { AccountTest } from "../fake/account"
 import { AuthTest } from "../fake/auth"
 import { NpmTest } from "../fake/npm"
+import { TuiConfig } from "@/config/tui"
+import { CurrentWorkingDirectory } from "@/config/tui-cwd"
 
 const unexpectedHttp = HttpClient.make((request) =>
   Effect.die(`unexpected http request: ${request.method} ${request.url}`),
@@ -100,12 +102,13 @@ const configLayer = (
     auth?: Layer.Layer<Auth.Service>
     account?: Layer.Layer<Account.Service>
     client?: HttpClient.HttpClient
+    npm?: Layer.Layer<Npm.Service>
   } = {},
 ) =>
   LayerNode.compile(LayerNode.group([Config.node, FSUtil.node, Env.node, CrossSpawnSpawner.node]), [
     [Auth.node, options.auth ?? AuthTest.empty],
     [Account.node, options.account ?? AccountTest.empty],
-    [Npm.node, NpmTest.noop],
+    [Npm.node, options.npm ?? NpmTest.noop],
     [httpClient, Layer.succeed(HttpClient.HttpClient, options.client ?? unexpectedHttp)],
   ])
 
@@ -2415,3 +2418,55 @@ test("parseManagedPlist handles empty config", async () => {
   )
   expect(config.$schema).toBe("https://opencode.ai/config.json")
 })
+
+for (const kind of ["server", "tui"]) {
+  it.instance(`${kind} plugin SDK installs a published default and preserves declared versions`, () => Effect.gen(function* () {
+    const test = yield* TestInstance
+    const build = yield* Effect.promise(() => Bun.build({ entrypoints: [path.join(import.meta.dir, "../../../plugin/src/tool.ts")], target: "bun" }))
+    expect(build.success).toBe(true)
+    const code = yield* Effect.promise(() => build.outputs[0].text())
+    for (const field of ["default", "dependencies", "devDependencies"]) {
+      const directory = path.join(test.directory, field)
+      const dir = path.join(directory, ".opencode")
+      const file = path.join(dir, "plugins", "probe.ts")
+      const marker = path.join(dir, "called.txt")
+      const version = field === "default" ? "1.18.0" : "1.14.20"
+      if (field !== "default") yield* Effect.promise(() => Bun.write(path.join(dir, "package.json"), (field === "devDependencies" ? "\uFEFF" : "") + JSON.stringify({ [field]: { "@opencode-ai/plugin": version } })))
+      yield* Effect.promise(() => Bun.write(file, `import { tool } from "@opencode-ai/plugin"; export default { id: "sdk.probe", ${kind}: async () => { const t = tool({description: "probe", args: {value: tool.schema.string()}, execute: async ({value}) => value}); await Bun.write(${JSON.stringify(marker)}, await t.execute({value: "ready"})); return {}; } }`))
+      if (kind === "tui") yield* Effect.promise(() => Bun.write(path.join(directory, "tui.json"), JSON.stringify({ plugin: [pathToFileURL(file).href] })))
+      const registry = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+        const url = new URL(request.url)
+        const manifest = (value: string) => ({ name: "@opencode-ai/plugin", version: value, type: "module", exports: { ".": "./index.js" } })
+        if (url.pathname.endsWith(".tgz")) {
+          return new Response(await new Bun.Archive({
+            "package/package.json": JSON.stringify(manifest(url.pathname.slice(1, -4))), "package/index.js": code,
+          }, { compress: "gzip" }).blob())
+        }
+        return Response.json({ name: "@opencode-ai/plugin", "dist-tags": { latest: "9.0.0" }, versions: Object.fromEntries(
+          ["1.18.0", "1.14.20", "9.0.0"].map((value) => [value, { ...manifest(value), dist: { tarball: `${url.origin}/${value}.tgz` } }]),
+        ) })
+      } })
+      yield* Effect.addFinalizer(() => Effect.promise(() => registry.stop(true)))
+      const prepare = Effect.gen(function* () {
+        const svc = kind === "server" ? yield* Config.Service : yield* TuiConfig.Service
+        yield* svc.get()
+        yield* svc.waitForDependencies()
+        const mod = yield* Effect.promise(() => import(pathToFileURL(file).href))
+        yield* Effect.promise(() => mod.default[kind]())
+        const installed = yield* Effect.promise(() => Bun.file(path.join(dir, "node_modules/@opencode-ai/plugin/package.json")).json())
+        expect(installed.version).toBe(version)
+        expect(yield* Effect.promise(() => Bun.file(marker).text())).toBe("ready")
+      }).pipe(Effect.scoped, provideInstanceEffect(directory), Effect.provide(Layer.fresh(Layer.merge(
+        configLayer({ npm: AppNodeBuilder.build(Npm.node) }),
+        AppNodeBuilder.build(TuiConfig.node).pipe(Layer.provide(Layer.succeed(CurrentWorkingDirectory, directory))),
+      ))))
+      yield* withProcessEnvs({ OPENCODE_NPM_REGISTRY: registry.url.href, NPM_CONFIG_CACHE: path.join(dir, "npm-cache"), NPM_CONFIG_AUDIT: "false" }, Effect.gen(function* () {
+        yield* prepare
+        const manifest = yield* Effect.promise(() => Bun.file(path.join(dir, "package.json")).text())
+        yield* Effect.promise(() => registry.stop(true))
+        yield* prepare
+        expect(yield* Effect.promise(() => Bun.file(path.join(dir, "package.json")).text())).toBe(manifest)
+      }))
+    }
+  }))
+}
