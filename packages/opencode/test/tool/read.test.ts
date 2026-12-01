@@ -714,6 +714,30 @@ describe("tool.read truncation", () => {
     }),
   )
 
+  it.instance("reads a deep text page without spending CPU on skipped content", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const filePath = path.join(test.directory, "deep.log")
+      const row = `2026-12-01T12:00:00Z ${"event payload ".repeat(17)}\n`
+      const offset = 262_146
+      yield* put(filePath, row.repeat(262_144) + "x".repeat(16 * 1024 - 1) + "\r\ntarget \u{1F60A}\r\nfollow-up")
+
+      const cpu = process.cpuUsage()
+      const result = yield* run({ filePath, offset, limit: 2 })
+      const userCPU = process.cpuUsage(cpu).user
+
+      expect(result.program?.value).toMatchObject({
+        type: "text-page",
+        content: "target \u{1F60A}\nfollow-up",
+        offset,
+        totalLines: 262_147,
+        totalLinesExact: true,
+        truncated: false,
+      })
+      expect(userCPU).toBeLessThan(550_000)
+    }),
+  )
+
   it.live("throws when offset is beyond end of file", () =>
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped()

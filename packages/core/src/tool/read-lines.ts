@@ -261,8 +261,55 @@ export function createTextPageParser(opts: ReadTextPageOptions) {
     }
   }
 
+  const skipPrefix = (chunk: Uint8Array) => {
+    const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+    const separator = (byte: number, from: number) => {
+      const found = bytes.indexOf(byte, from)
+      return found < 0 ? bytes.length : found
+    }
+    let index = 0
+    if (pendingCR) {
+      pendingCR = false
+      if (bytes[0] === 10) index++
+      finishLine()
+    }
+
+    let lf = separator(10, index)
+    let cr = separator(13, index)
+    while (count + 1 <= start) {
+      const next = Math.min(lf, cr)
+      if (next === bytes.length) {
+        lineHasContent ||= index < next
+        return next
+      }
+      index = next + 1
+      if (next === cr) {
+        if (index === bytes.length) {
+          pendingCR = true
+          return index
+        }
+        if (index === lf) lf = separator(10, ++index)
+        cr = separator(13, index)
+      } else {
+        lf = separator(10, index)
+      }
+      finishLine()
+    }
+    return index
+  }
+
+  const processPermissiveChunk = (chunk: Uint8Array) => {
+    // 跳过前缀仍须保留正文开头的 BOM，只有文件头才允许剥离。
+    const skipping =
+      mode === "content" && count + 1 <= start && opts.ignoreBOM !== false
+    const from = skipping && chunk.length ? skipPrefix(chunk) : 0
+    if (from === chunk.length) return
+    const bytes = from ? chunk.subarray(from) : chunk
+    processText(decoder.decode(bytes, { stream: true }), chunk.byteLength)
+  }
+
   const processChunk = (chunk: Uint8Array) => {
-    if (!opts.strictUtf8) return processText(decoder.decode(chunk, { stream: true }), chunk.byteLength)
+    if (!opts.strictUtf8) return processPermissiveChunk(chunk)
     let from = 0
     while (from < chunk.length && !stopped) {
       let end = from
