@@ -26,6 +26,7 @@ function ShellCard(props: { command: string; output: string }) {
   const [interaction, setInteraction] = createSignal<Record<string, boolean>>({})
   const text = `$ ${props.command}\n${props.output}`
   const value = {
+    width: 56,
     interaction: {
       get: (key: string) => interaction()[key] ?? false,
       set: (key: string, value: boolean) => setInteraction((previous) => ({ ...previous, [key]: value })),
@@ -42,9 +43,7 @@ function ShellCard(props: { command: string; output: string }) {
                   <BlockTool
                     title="bash"
                     autoReview={false}
-                    totalLines={text.split("\n").length}
-                    totalChars={text.length}
-                    preview={<text>{`$ ${props.command}`}</text>}
+                    preview={() => ({ hiddenRows: props.output.trimEnd().split("\n").length, render: () => <text>{`$ ${props.command}`}</text> })}
                   >
                     <text>{text}</text>
                   </BlockTool>

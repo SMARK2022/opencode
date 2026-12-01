@@ -33,10 +33,7 @@ test("block tool keeps content after collapse and re-expand", async () => {
       <BlockTool
         title="source · cell 3"
         autoReview={false}
-        // totals 只描述正文尺寸；24 行超过默认 20 行阈值，首帧必须直接挂载预览。
-        totalLines={output.split("\n").length}
-        totalChars={output.length}
-        preview={<text>{collapseToolOutput(output, 10, 600, false).output}</text>}
+        preview={() => ({ hiddenRows: 14, render: () => <text>{collapseToolOutput(output, 10, 600, false).output}</text> })}
       >
         <Body />
       </BlockTool>
@@ -86,6 +83,7 @@ function SessionContent(props: { stateDir: string; children: import("@opentui/so
   const [interaction, setInteraction] = createSignal<Record<string, boolean>>({})
   // BlockTool 在此 seam 只消费 interaction；上下文按真实读写字段提供，不复制无关 Session 状态。
   const value = {
+    width: 56,
     interaction: {
       get: (key: string) => interaction()[key] ?? false,
       set: (key: string, value: boolean) => setInteraction((previous) => ({ ...previous, [key]: value })),
@@ -149,9 +147,7 @@ test("block tool folds long body and tool error through one container", async ()
         title="shell"
         autoReview={false}
         part={errorPart(error)}
-        totalLines={output.split("\n").length}
-        totalChars={output.length}
-        preview={<text>{collapseToolOutput(output, 10, 600, false).output}</text>}
+        preview={() => ({ hiddenRows: 14, render: () => <text>{collapseToolOutput(output, 10, 600, false).output}</text> })}
       >
         <text>{output}</text>
       </BlockTool>
@@ -258,9 +254,7 @@ test("block tool restores expansion after rebuild", async () => {
           title="alpha"
           autoReview={false}
           part={part}
-          totalLines={output.split("\n").length}
-          totalChars={output.length}
-          preview={<text>{collapseToolOutput(output, 10, 600, false).output}</text>}
+          preview={() => ({ hiddenRows: 14, render: () => <text>{collapseToolOutput(output, 10, 600, false).output}</text> })}
         >
           <text>{output}</text>
         </BlockTool>
@@ -294,9 +288,7 @@ test("block tool without a part uses the native missing-key expansion fallback",
       <BlockTool
         title="local"
         autoReview={false}
-        totalLines={output.split("\n").length}
-        totalChars={output.length}
-        preview={<text>{collapseToolOutput(output, 10, 600, false).output}</text>}
+        preview={() => ({ hiddenRows: 14, render: () => <text>{collapseToolOutput(output, 10, 600, false).output}</text> })}
       >
         <text>{output}</text>
       </BlockTool>
@@ -326,9 +318,7 @@ test("block tool preserves selection and routes right click without toggling", a
       <BlockTool
         title="shell"
         autoReview={false}
-        totalLines={output.split("\n").length}
-        totalChars={output.length}
-        preview={<text>{collapseToolOutput(output, 10, 600, false).output}</text>}
+        preview={() => ({ hiddenRows: 14, render: () => <text>{collapseToolOutput(output, 10, 600, false).output}</text> })}
         onRightClick={() => rightClicks++}
       >
         <text>{output}</text>

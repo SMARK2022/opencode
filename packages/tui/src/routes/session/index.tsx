@@ -78,7 +78,7 @@ import {
   type PendingToolInputStats,
 } from "./pending-tool-input"
 // #224：notebook 工具的 inline/block 视图 seam——把 metadata.vscodeNotebook 翻译成 GenericTool 可消费的描述
-import { useVscodeNotebookToolView } from "./notebook-tool"
+import { notebookPreview, useVscodeNotebookToolView } from "./notebook-tool"
 // #154：pending/streaming 判定抽到 util，便于单测与去重
 import {
   assistantTurnDuration,
@@ -139,7 +139,7 @@ import { useTuiConfig } from "../../config"
 import { useClipboard } from "../../context/clipboard"
 import { reasoningSummary } from "../../context/thinking"
 import { getScrollAcceleration } from "../../util/scroll"
-import { collapseToolOutput } from "../../util/collapse-tool-output"
+import { collapseToolOutput, previewToolOutput, TOOL_PREVIEW_ROWS, withToolRows } from "../../util/collapse-tool-output"
 import { usePluginRuntime } from "../../plugin/runtime"
 import { DialogRetryAction } from "../../component/dialog-retry-action"
 import { getRevertDiffFiles } from "../../util/revert-diff"
@@ -2749,11 +2749,10 @@ type ToolProps = {
 }
 // #144：折叠预览沿用现有行数与字符预算，避免长单行绕过限幅
 // 长单行也会占满终端；800 是字符上界，窄屏仍沿用更小的宽度预算。
-const DEFAULT_BLOCK_CHAR_THRESHOLD = 800
-
-function previewText(input: string, maxLines: number, maxChars = DEFAULT_BLOCK_CHAR_THRESHOLD) {
+function previewText(input: string, limit: number, render: (text: string) => JSX.Element, numbered = false) {
   // 预览截断继续复用统一 Unicode 安全与字符预算，收放入口由 BlockTool 内置。
-  return collapseToolOutput(input, maxLines, Math.min(maxChars, DEFAULT_BLOCK_CHAR_THRESHOLD), false).output
+  const preview = previewToolOutput(input, limit, use().width, useRenderer().widthMethod, numbered)
+  if (preview) return { hiddenRows: preview.hiddenRows, render: () => <box maxHeight={TOOL_PREVIEW_ROWS} overflow="hidden">{render(preview.output)}</box> }
 }
 
 // #224：工具标题只承担单行摘要职责，不能承载多行源码。这个阈值只影响
@@ -2803,12 +2802,7 @@ function GenericTool(props: ToolProps) {
           <BlockTool
             title={view().title}
             part={props.part}
-            maxLines={view().maxLines ?? 10}
-            threshold={view().threshold ?? 20}
-            // Notebook 视图只申报实际内容尺寸，折叠与资源释放不再由视图层重复实现。
-            totalLines={view().totalLines}
-            totalChars={view().totalChars}
-            preview={view().preview}
+            preview={() => notebookPreview(view())}
           >
             {/* [0624] view().body 是工厂：BlockTool 每次展开重新调用，得到全新内容树 */}
             {view().body()}
@@ -2820,12 +2814,7 @@ function GenericTool(props: ToolProps) {
         <BlockTool
           title={`# ${props.tool} ${input(props.input)}`}
           part={props.part}
-          maxLines={10}
-          threshold={20}
-          totalLines={output().split("\n").length}
-          totalChars={output().length}
-          // 卡片只申报内容尺寸与预览，收放状态统一由 BlockTool 容器持有。
-          preview={<text fg={theme.text}>{previewText(output(), 10)}</text>}
+          preview={(limit) => previewText(output(), limit, (text) => <text fg={theme.text}>{text}</text>)}
         >
           <box gap={1}>
             <text fg={theme.text}>{output()}</text>
@@ -3325,11 +3314,7 @@ export function BlockTool(props: {
   contextView?: boolean
   contextLabel?: string
   maxLines?: number
-  threshold?: number
-  totalLines?: number
-  totalChars?: number
-  charThreshold?: number
-  preview?: JSX.Element
+  preview?: (limit: number) => { render: () => JSX.Element; hiddenRows?: number } | undefined
   // #214：autoReview=false 时跳过共享审查状态行——apply_patch 内部 BlockTool 由外部统一渲染
   autoReview?: false
   // 同一 Part 渲染多张卡片时由调用方提供逐文件区分键，避免展开状态互相串扰。
@@ -3343,25 +3328,23 @@ export function BlockTool(props: {
   const topMargin = useContext(ToolPartTopMargin)
   const [hover, setHover] = createSignal(false)
   const error = createMemo(() => (props.part?.state.status === "error" ? props.part.state.error : undefined))
+  const expandLabel = "Click to expand"
+  const footerRows = createMemo(() => 1 + (ctx.width >= expandLabel.length ? 1 : withToolRows(ctx.width, renderer.widthMethod, (rows) => rows(expandLabel))))
+  const candidate = createMemo(() => props.maxLines === 0 ? undefined : props.preview?.(footerRows() + 1))
+  const errorPreview = createMemo(() => {
+    const text = error()
+    if (text && props.maxLines !== 0) return previewToolOutput(text, footerRows() + 1, ctx.width, renderer.widthMethod)
+  })
   // 上下文状态优先于 hover，鼠标移入不能抹掉当前视图的颜色提示。
   const background = createMemo(() => {
     if (props.contextView) return theme.diffContextBg
     if (hover()) return theme.backgroundMenu
     return theme.backgroundPanel
   })
-  // maxLines 同时限定折叠预览高度；为 0 时运行态/审查卡可显式禁用折叠。
-  const previewLines = createMemo(() => props.maxLines ?? 10)
-  // 20 行是完整正文与预览的分界，避免把仅用于展示的 10 行预览高度误作折叠阈值。
-  const threshold = createMemo(() => props.threshold ?? 20)
-  // 800 字符覆盖终端自动换行后的视觉高度，长单行命令和 base64 错误不能绕过预算。
-  const charThreshold = createMemo(() => props.charThreshold ?? DEFAULT_BLOCK_CHAR_THRESHOLD)
   const collapsible = createMemo(() => {
-    if (previewLines() <= 0) return false
-    // 首帧必须同步决定折叠，避免超长 diff 先完整挂载再被预览替换。
-    // 错误与正文共用容器预算，卡片无需理解或申报错误尺寸。
-    const errorLines = error()?.split("\n").length ?? 0
-    const errorChars = error()?.length ?? 0
-    return (props.totalLines ?? 0) + errorLines > threshold() || (props.totalChars ?? 0) + errorChars > charThreshold()
+    const body = candidate()
+    if (body && body.hiddenRows === undefined) return true
+    return (body?.hiddenRows ?? 0) + (errorPreview()?.hiddenRows ?? 0) + Number(Boolean(body && error())) > footerRows()
   })
   // 展开状态存 Session interaction store，屏外销毁重建后仍保持；只有无状态键时才用本地 signal。
   const stateKey = createMemo(() => props.stateKey ?? (props.part ? `expanded:${props.part.id}` : undefined))
@@ -3382,14 +3365,9 @@ export function BlockTool(props: {
   }
   const collapsed = createMemo(() => collapsible() && !expanded())
   // preview getter 每次访问都会构造真实子树；存在性检查和挂载必须共用一棵树，防止弃用树泄漏 native handle。
-  const previewTree = createMemo(() => props.preview)
-  const errorPreview = createMemo(() => {
-    const text = error()
-    // 错误预览只负责限幅，展开后的完整错误仍由正文承担，两处不各自维护状态。
-    return text ? previewText(text, previewLines(), charThreshold()) : undefined
-  })
-  // 没有卡片预览时，错误预览也能支撑折叠态；短错误则继续随完整正文显示。
-  const hasPreview = createMemo(() => previewTree() !== undefined || errorPreview() !== undefined)
+  const previewTree = createMemo(() => collapsible() ? candidate()?.render() : undefined)
+  const hasPreview = () => previewTree() !== undefined
+  const shownError = () => collapsed() ? errorPreview()?.output ?? error() : error()
   return (
     <box
       ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
@@ -3444,31 +3422,20 @@ export function BlockTool(props: {
       <Show when={hasPreview()}>
         <box marginTop={collapsed() ? 1 : 0} visible={collapsed()}>
           {previewTree()}
-          <Show when={errorPreview()}>
-            {(text) => <text fg={theme.error}>{text()}</text>}
-          </Show>
         </box>
       </Show>
-      {/* 有预览时折叠即卸载正文，释放 Diff/Markdown native 资源；无预览时保留行高裁剪。 */}
       <Show when={!hasPreview() || !collapsed()}>
-        <box
-          marginTop={1}
-          maxHeight={!hasPreview() && collapsed() ? previewLines() : undefined}
-          overflow={!hasPreview() && collapsed() ? "hidden" : undefined}
-        >
-          {props.children}
-          {/* 未超预算的错误在这里完整显示；超预算错误随同一正文 owner 卸载。 */}
-          <Show when={error()}>
-            <box marginTop={1}>
-              <text fg={theme.error}>{error()}</text>
-            </box>
-          </Show>
+        <box marginTop={1}>{props.children}</box>
+      </Show>
+      <Show when={error()}>
+        <box marginTop={Number(!(hasPreview() && collapsed()))} maxHeight={collapsed() && errorPreview() ? TOOL_PREVIEW_ROWS : undefined} overflow="hidden">
+          <text fg={theme.error}>{shownError()}</text>
         </box>
       </Show>
       {/* 容器内置唯一收放入口，正文和错误一次切换。 */}
       <Show when={collapsible()}>
         <box marginTop={1}>
-          <text fg={theme.textMuted}>{expanded() ? "Click to collapse" : "Click to expand"}</text>
+          <text fg={theme.textMuted}>{expanded() ? "Click to collapse" : expandLabel}</text>
         </box>
       </Show>
     </box>
@@ -3522,13 +3489,10 @@ function Shell(props: ToolProps) {
           part={props.part}
           // 运行态和模型上下文视图通过 maxLines=0 禁用折叠，其它内容由容器统一计算。
           maxLines={isRunning() || showContextOutput() ? 0 : 10}
-          threshold={20}
-          totalLines={shellPreviewText().split("\n").length}
-          totalChars={shellPreviewText().length}
           onRightClick={contextOutputAvailable() ? toggleContextOutput : undefined}
           contextView={showContextOutput()}
           contextLabel="returned to model"
-          preview={<text fg={theme.text}>{previewText(shellPreviewText(), 10)}</text>}
+          preview={(limit) => previewText(shellPreviewText(), limit, (text) => <text fg={theme.text}>{text}</text>)}
         >
           <box gap={1}>
             {/* 运行态动效归意图标题，命令正文保持静态，便于定位和复制原始调用。 */}
@@ -3590,6 +3554,13 @@ function DiffPreview(props: { diff: string; filePath?: string; view: "split" | "
   )
 }
 
+function diffPreview(diff: string, view: "split" | "unified", limit: number, filePath?: string) {
+  const ctx = use()
+  const wrap = ctx.diffWrapMode() === "word" ? { width: ctx.width, widthMethod: useRenderer().widthMethod } : undefined
+  const preview = previewDiff(diff, TOOL_PREVIEW_ROWS, view, limit, wrap)
+  if (preview.hiddenRows > 0) return { hiddenRows: preview.hiddenRows, render: () => <DiffPreview diff={preview.diff} filePath={filePath} view={view} maxLines={TOOL_PREVIEW_ROWS} /> }
+}
+
 function Write(props: ToolProps) {
   const { theme, syntax } = useTheme()
   const pathFormatter = usePathFormatter()
@@ -3625,16 +3596,14 @@ function Write(props: ToolProps) {
     if (diffStyle === "stacked") return "unified"
     return ctx.width > 120 ? "split" : "unified"
   })
-  // diff 统计：计算添加/删除行数，超过 20 行时显示展开/收缩
   const diffStats = createMemo(() => {
     const d = diff()
-    if (!d) return { added: 0, removed: 0, total: 0 }
+    if (!d) return { added: 0, removed: 0 }
     // 0086 source 语义：+/- 计数用 startsWith（内容首字符为 +/- 的行也计入），
-    // total=diff 全部行数——大上下文覆写 diff 以 ctx 行为主，不得永久折叠
     const lines = d.split("\n")
     const added = lines.filter((line) => line.startsWith("+") && !line.startsWith("+++")).length
     const removed = lines.filter((line) => line.startsWith("-") && !line.startsWith("---")).length
-    return { added, removed, total: lines.length }
+    return { added, removed }
   })
   // 收缩与展开共享代码渲染语义；预览只消费 previewText 的十行预算，不新增解析或折叠状态。
   function WriteSource(sourceProps: { content: string }) {
@@ -3656,14 +3625,9 @@ function Write(props: ToolProps) {
       <Match when={isOverwrite()}>
         <BlockTool
           // 短 diff 独立挂载，折叠滚动不污染展开后的完整 diff。
-          preview={<DiffPreview diff={previewDiff(diff() ?? "", 10)} filePath={filepath()} view={diffView()} maxLines={10} />}
+          preview={(limit) => diffPreview(diff() ?? "", diffView(), limit, filepath())}
           title={"← Write " + pathFormatter.format(filepath()) + (diffStats().added > 0 || diffStats().removed > 0 ? ` (+${diffStats().added}/-${diffStats().removed})` : "")}
           part={props.part}
-          maxLines={10}
-          threshold={20}
-          // diff 统计包含文件头与上下文行，折叠阈值不能用新增/删除行数近似。
-          totalLines={diffStats().total}
-          totalChars={(diff() ?? "").length}
         >
           <DiffView diff={diff()!} filePath={filepath()} view={diffView()} />
         </BlockTool>
@@ -3673,12 +3637,8 @@ function Write(props: ToolProps) {
         <BlockTool
           title={"# Wrote " + pathFormatter.format(filepath())}
           part={props.part}
-          maxLines={10}
-          threshold={20}
-          totalLines={code().split("\n").length}
-          totalChars={code().length}
           // preview/body 分别创建组件实例，沿用 BlockTool 的驻留与正文重建所有权。
-          preview={<WriteSource content={previewText(code(), 10)} />}
+          preview={(limit) => previewText(code(), limit, (content) => <WriteSource content={content} />, true)}
         >
           {/* 正文始终使用完整源码，previewText 只进入折叠预览，避免展开后仍被截断。 */}
           <WriteSource content={code()} />
@@ -4050,23 +4010,17 @@ function Edit(props: ToolProps) {
       (sum, file) => ({ added: sum.added + file.additions, removed: sum.removed + file.deletions }),
       { added: 0, removed: 0 },
     )
-    // 收缩阈值仍按完整展示行数判断，不能用变更行数忽略上下文和文件头。
-    return { ...changes, total: diffContent().split("\n").length }
+    return changes
   })
   return (
     <Switch>
       <Match when={stringValue(props.metadata.diff) !== undefined}>
         <BlockTool
           // 与 Write 共用短 diff 的合法 hunk 重写，展开时仍显示完整内容。
-          preview={<DiffPreview diff={previewDiff(diffContent(), 10)} filePath={stringValue(props.input.filePath)} view={view()} maxLines={10} />}
+          preview={(limit) => diffPreview(diffContent(), view(), limit, stringValue(props.input.filePath))}
           // 保留路径格式化与 unknown 解码，只给真实变更附加统计后缀。
           title={"← Edit " + pathFormatter.format(stringValue(props.input.filePath)) + (stats().added > 0 || stats().removed > 0 ? ` +${stats().added} -${stats().removed}` : "")}
           part={props.part}
-          maxLines={10}
-          threshold={20}
-          // Edit 与 Write 共用同一尺寸申报合同，容器无需理解 diff 的内部结构。
-          totalLines={stats().total}
-          totalChars={diffContent().length}
         >
           <DiffView diff={diffContent()} filePath={stringValue(props.input.filePath)} view={view()} />
         </BlockTool>
@@ -4164,14 +4118,9 @@ function ApplyPatch(props: ToolProps) {
               // #214：autoReview=false——审查状态行由外层 box 统一渲染，避免每个文件块重复
               autoReview={false}
               // 无 patch 的删除摘要仍由正文 fallback 呈现；有 patch 才申报 DiffPreview。
-              preview={file.patch ? <DiffPreview diff={previewDiff(file.patch, 10)} filePath={file.filePath} view={view()} maxLines={10} /> : undefined}
+              preview={(limit) => file.patch ? diffPreview(file.patch, view(), limit, file.filePath) : undefined}
               title={title(file)}
               part={props.part}
-              maxLines={10}
-              threshold={20}
-              // 空 patch 只产生一行空内容且字符数为零，删除摘要卡不会误出现折叠入口。
-              totalLines={(file.patch ?? "").split("\n").length}
-              totalChars={(file.patch ?? "").length}
             >
               <Show
                 // 正文与折叠预览按相同patch就绪条件分流，避免删除diff只能看到预览。

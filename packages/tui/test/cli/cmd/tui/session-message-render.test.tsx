@@ -551,6 +551,86 @@ test("legacy message first multiline tool has no leading gap and separates follo
   }, { width: 100, height: 24 })
 })
 
+test.each(["bash", "write", "fixture_tool"])("effective tool fold leaves Unicode text within its budget open: %s", async (tool) => {
+  const info = assistant("msg_fold_unicode", 1)
+  const output = String.fromCodePoint(0x1f600).repeat(401) + " TEXT-TAIL"
+  const source = toolPart("part_fold_unicode", info.id, output)
+  const part = tool === "write"
+    ? completedToolPart(source.id, info.id, tool, { filePath: "alpha.txt", content: output }, { filepath: "alpha.txt" })
+    : { ...source, tool }
+  await withRenderedSession([info], { [info.id]: [part] }, async (app) => {
+    const frame = await waitForFrame(app, (frame) => frame.includes("TEXT-TAIL"))
+    expect(frame).not.toContain("Click to expand")
+  }, { width: 80, height: 60 })
+})
+
+test.each(["edit", "write", "apply_patch"])("effective tool fold uses wrapped diff rows rather than patch length: %s", async (tool) => {
+  const info = assistant("msg_fold_long_diff", 1)
+  for (const fixture of [{ width: 120, chars: 840 }, { width: 220, chars: 993 }]) {
+    const diff = ["--- a/alpha.txt", "+++ b/alpha.txt", "@@ -1 +1 @@", "-old", `+${"a".repeat(fixture.chars)}DIFF-TAIL`].join("\n")
+    const metadata = tool === "apply_patch"
+      ? { files: [{ type: "update", filePath: "alpha.txt", relativePath: "alpha.txt", deletions: 1, patch: diff }] }
+      : { exists: true, diff }
+    const part = completedToolPart("part_fold_long_diff", info.id, tool, { filePath: "alpha.txt" }, metadata)
+    await withRenderedSession([info], { [info.id]: [part] }, async (app) => {
+      if (fixture.width === 120) {
+        const frame = await waitForFrame(app, (frame) => frame.includes("DIFF-TAIL"))
+        expect(frame).not.toContain("Click to expand")
+        return
+      }
+      const frame = await waitForFrame(app, (frame) => frame.includes("Click to expand"))
+      const collapsedHeight = messageRoot(app, info.id).height
+      expect(frame).not.toContain("DIFF-TAIL")
+      await click(app, "Click to expand")
+      await waitForFrame(app, (frame) => frame.includes("DIFF-TAIL") && frame.includes("Click to collapse"))
+      expect(messageRoot(app, info.id).height - 2).toBeGreaterThan(collapsedHeight)
+    }, { width: fixture.width, height: 60 })
+  }
+})
+
+test.each([10, 12])("effective tool fold counts %s paired rows in split view", async (count) => {
+  const info = assistant("msg_fold_split", 1)
+  const diff = ["--- a/alpha.txt", "+++ b/alpha.txt", `@@ -1,${count} +1,${count} @@`,
+    ...Array.from({ length: count }, (_, i) => `-left ${i + 1}`),
+    ...Array.from({ length: count }, (_, i) => `+right ${i + 1}`)].join("\n")
+  const part = completedToolPart("part_fold_split", info.id, "edit", { filePath: "alpha.txt" }, { diff })
+  await withRenderedSession([info], { [info.id]: [part] }, async (app) => {
+    await waitForFrame(app, (frame) => frame.includes("left 10"))
+    const rows = messageFrame(app, info.id).join("\n")
+    expect(rows).toContain(`left ${count}`)
+    expect(rows).not.toContain("Click to expand")
+  }, { width: 200, height: 60 })
+  if (count === 10) {
+    await withRenderedSession([info], { [info.id]: [part] }, async (app) => {
+      const before = await waitForFrame(app, (frame) => frame.includes("Click to expand"))
+      expect(before).not.toContain("right 10")
+      await click(app, "Click to expand")
+      await waitForFrame(app, (frame) => frame.includes("right 10") && frame.includes("Click to collapse"))
+    }, { width: 120, height: 60 })
+  }
+})
+
+test("effective tool fold keeps the body budget separate from the wrapped footer", async () => {
+  const info = assistant("msg_fold_footer", 1)
+  const output = Array.from({ length: 11 }, (_, i) => `line ${i}`).join("\n")
+  const part = toolPart("part_fold_footer", info.id, output)
+  await withRenderedSession([info], { [info.id]: [part] }, async (app) => {
+    await waitForFrame(app, (frame) => frame.includes("line 7"))
+    const rows = messageFrame(app, info.id)
+    const last = rows.findIndex((row) => row.includes("line 7"))
+    expect(rows[last + 1].replaceAll("┃", "").trim()).toBe("")
+    expect(rows[last + 2]).toContain("Click to expand")
+    expect(rows.some((row) => row.includes("line 8"))).toBe(false)
+    await click(app, "Click to expand")
+    await waitForFrame(app, (frame) => frame.includes("line 10"))
+  }, { width: 80, height: 60 })
+  await withRenderedSession([info], { [info.id]: [part] }, async (app) => {
+    const frame = await waitForFrame(app, (frame) => frame.includes("line 10") || frame.includes("Click to"))
+    expect(frame).toContain("line 10")
+    expect(frame).not.toContain("Click to")
+  }, { width: 24, height: 60 })
+})
+
 test.each(["bash", "write", "write-overwrite", "edit", "apply_patch", "fixture_tool", "vscode_notebook_source"])("legacy card section gaps survive collapse and expand: %s", async (tool) => {
   const info = { ...assistant("msg_legacy_card", 1), finish: "tool-calls" }
   const output = Array.from({ length: 30 }, (_, index) => `card body line ${index}`).join("\n")

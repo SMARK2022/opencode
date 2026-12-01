@@ -23,12 +23,17 @@ export type VscodeNotebookToolView =
       // body 必须是工厂而不是预建 JSX：BlockTool 折叠会销毁内容树，重新展开时调用工厂
       // 得到全新 renderable；若复用同一个 JSX 对象，重挂载已销毁树会渲染空白。
       body: () => JSX.Element
-      preview?: JSX.Element
-      totalLines?: number
-      totalChars?: number
-      maxLines?: number
-      threshold?: number
+      preview?: () => JSX.Element
+      totalLines: number
+      totalChars: number
+      maxLines: number
+      threshold: number
     }
+
+export function notebookPreview(view: Extract<VscodeNotebookToolView, { mode: "block" }>) {
+  if (view.totalLines <= view.threshold && view.totalChars <= 800) return
+  return { render: view.preview || (() => <box maxHeight={view.maxLines} overflow="hidden">{view.body()}</box>) }
+}
 
 export function useVscodeNotebookToolView(props: {
   tool: Accessor<string>
@@ -129,8 +134,8 @@ export function useVscodeNotebookToolView(props: {
       totalLines,
       totalChars: visibleText.length,
       preview: insertSource !== undefined
-        ? <NotebookSourceCode source={insertSource} filePath={filePath} language={language} maxLines={10} />
-        : diff ? <NotebookDiff diff={previewDiff(diff, 10)} filePath={filePath} language={language} maxLines={10} /> : undefined,
+        ? () => <NotebookSourceCode source={insertSource} filePath={filePath} language={language} maxLines={10} />
+        : diff ? () => <NotebookDiff diff={previewDiff(diff, 10).diff} filePath={filePath} language={language} maxLines={10} /> : undefined,
       // #233：body 在插入源码、diff 和 summary 之间用嵌套 Show 切换
       body: () => (
         <box gap={1} flexDirection="column">
@@ -165,7 +170,7 @@ export function useVscodeNotebookToolView(props: {
       threshold: 20,
       totalLines: lines,
       totalChars: JSON.stringify(metadata).length,
-      preview: (
+      preview: () => (
         <box flexDirection="column">
           <text fg={theme.textMuted}>runtime={stringValue(metadata.runtime) ?? "unknown"} dirty={String(booleanValue(metadata.dirty) ?? "unknown")}</text>
           {/* #233：折叠预览优先展示最近失败的 cell——late failure 不被前 6 个成功 cell 掩盖 */}
@@ -186,7 +191,7 @@ export function useVscodeNotebookToolView(props: {
       threshold: 20,
       totalLines: output.split("\n").length,
       totalChars: output.length,
-      preview: <text fg={theme.text}>{previewText(output, 10)}</text>,
+      preview: () => <text fg={theme.text}>{previewText(output, 10)}</text>,
       body: () => <text fg={theme.text}>{output}</text>,
     }
   }
@@ -203,7 +208,7 @@ export function useVscodeNotebookToolView(props: {
       threshold: 20,
       totalLines: cells.length + artifacts.length + 2,
       totalChars: JSON.stringify(metadata).length,
-      preview: (
+      preview: () => (
         <box flexDirection="column">
           <For each={previewCells(cells)}>{(cell) => <text fg={execColor(stringValue(cell.exec))}>{previewCellLine(cell)}</text>}</For>
           <Show when={artifacts.length}>
@@ -227,7 +232,7 @@ export function useVscodeNotebookToolView(props: {
       threshold: 20,
       totalLines: artifacts.length + 2,
       totalChars: JSON.stringify(metadata).length,
-      preview: <NotebookArtifacts artifacts={artifacts.slice(0, 6)} />,
+      preview: () => <NotebookArtifacts artifacts={artifacts.slice(0, 6)} />,
       body: () => (
         <box flexDirection="column">
           <text fg={theme.textMuted}>Cell: {cellLabel(cell)} {stringValue(cell.kind)}/{stringValue(cell.lang)}</text>

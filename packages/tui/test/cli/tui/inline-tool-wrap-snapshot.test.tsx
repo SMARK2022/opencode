@@ -22,7 +22,7 @@ import {
   toolDisplay,
   autoReviewLabel,
 } from "../../../src/routes/session"
-import { collapseToolOutput } from "../../../src/util/collapse-tool-output"
+import { previewToolOutput, TOOL_PREVIEW_ROWS, withToolRows } from "../../../src/util/collapse-tool-output"
 import { goalContinuation } from "../../../src/routes/session/goal-continuation"
 
 let testSetup: Awaited<ReturnType<typeof testRender>> | undefined
@@ -360,13 +360,10 @@ describe("TUI inline tool wrapping", () => {
     const compiler = require("@babel/core") as {
       transformSync(source: string, options: Record<string, unknown>): { code?: string } | null
     }
-    // 编译实际模块常量，不能在 fixture 另写一套字符预算。
-    const budget = source.match(/^const DEFAULT_BLOCK_CHAR_THRESHOLD = \d+$/m)?.[0]
-    expect(budget).toBeDefined()
     // 组件恢复的私有上下文也编译原定义；不靠伪造 top-margin 回调让点击夹具通过。
     const margin = source.match(/^const ToolPartTopMargin = .+$/m)?.[0]
     expect(margin).toBeDefined()
-    const compiled = compiler.transformSync([budget, margin, ...functions].join("\n"), {
+    const compiled = compiler.transformSync([margin, ...functions].join("\n"), {
       filename: "session-review-fixture.tsx",
       configFile: false,
       babelrc: false,
@@ -408,7 +405,9 @@ describe("TUI inline tool wrapping", () => {
       SplitBorder,
       selectedForeground,
       MouseButton,
-      collapseToolOutput,
+      previewToolOutput,
+      TOOL_PREVIEW_ROWS,
+      withToolRows,
       // 执行生产 JSX 时注入同一个纯函数，避免另写 Goal 卡片判定。
       goalContinuation,
       stripAnsi,
@@ -447,10 +446,7 @@ describe("TUI inline tool wrapping", () => {
             complete={true}
             pending=""
             part={{ tool: kind, state: { status: "completed" } }}
-            // edit 卡片按 totals+preview 申报，展开状态由真实 BlockTool 容器而非 fixture 持有。
-            totalLines={kind === "edit" ? 30 : undefined}
-            totalChars={kind === "edit" ? 1000 : undefined}
-            preview={kind === "edit" ? <text>diff preview</text> : undefined}
+            preview={kind === "edit" ? () => ({ hiddenRows: 20, render: () => <text>diff preview</text> }) : undefined}
             onClick={() => parentClicks++}
           >
             {kind === "edit" ? <text>expanded diff body</text> : "Read external folder/secret key.txt"}

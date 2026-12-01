@@ -28,10 +28,7 @@ function PreviewContent(props: { text: string; onReady: () => void }) {
     <BlockTool
       title="bash"
       autoReview={false}
-      // 固定超阈值尺寸让预览在首帧真实挂载，泄漏检查不再依赖调用方条件预览。
-      totalLines={30}
-      totalChars={1000}
-      preview={<text>{props.text}</text>}
+      preview={() => ({ hiddenRows: 20, render: () => <text>{props.text}</text> })}
     >
       <text>{`${props.text}\napplied`}</text>
     </BlockTool>
@@ -42,6 +39,7 @@ function PreviewCard(props: { text: string; onReady: () => void }) {
   // 真实响应式 store 保证容器 use() 合同与生产 Session 一致。
   const [interaction, setInteraction] = createSignal<Record<string, boolean>>({})
   const value = {
+    width: 56,
     interaction: {
       get: (key: string) => interaction()[key] ?? false,
       set: (key: string, value: boolean) => setInteraction((previous) => ({ ...previous, [key]: value })),

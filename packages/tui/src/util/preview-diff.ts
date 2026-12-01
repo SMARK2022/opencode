@@ -1,11 +1,16 @@
-export function previewDiff(input: string, maxLines: number) {
+import { withLineNumberWidths, withToolRows } from "./collapse-tool-output"
+import type { WidthMethod } from "@opentui/core"
+
+export function previewDiff(input: string, maxLines: number, view: "split" | "unified" = "split", extra = 1, wrap?: { width: number; widthMethod: WidthMethod }) {
   // max(1,...) 防止 0/负预算把整个预览清空
   const limit = Math.max(1, maxLines)
   const src = input.split("\n")
   const out: string[] = []
   const body: string[] = []
   let oldStart = "", newStart = "", suffix = "", left = 0, right = 0, cut = false
-  // left/right 是分栏行预算：split 视图两侧独立计数，任一侧触顶即截断
+  let rows = 0
+  const wrapped: [string[], string[]][] = []
+  const lineNumbers = [0, 0]
   let expectedOld = 0,
     expectedNew = 0,
     changed = false
@@ -16,7 +21,7 @@ export function previewDiff(input: string, maxLines: number) {
   // #233：计数改为惰性函数——省略号 context 行 push 后行数变化，重复计数必须实时反映
   const oldVisible = () => body.filter((line) => line[0] === " " || line[0] === "-").length
   const newVisible = () => body.filter((line) => line[0] === " " || line[0] === "+").length
-  const flush = () => {
+  function flush() {
     if (!oldStart) return
 
     // 计数重写是本函数的核心契约：截断后 @@ 头若沿用原值，parsePatch 会按虚高行数越界读行
@@ -25,18 +30,19 @@ export function previewDiff(input: string, maxLines: number) {
     // #564：截断预览不注入 ` …` sentinel 行：hunk header 已按 oldVisible()/newVisible()
     // 重算为实际保留行数，parsePatch 依此即可解析；“还有更多”由 BlockTool footer 承载。
     changed ||= cut || countMismatch
-    out.push(
+    if (body.length || !cut) out.push(
       `@@ -${oldStart},${oldVisible()} +${newStart},${newVisible()} @@${suffix}`,
       ...body,
     )
+    if (view === "split") lineNumbers[0] = Math.max(lineNumbers[0], left && Number(oldStart) + left - 1)
+    lineNumbers[1] = Math.max(lineNumbers[1], right && Number(newStart) + right - 1)
     oldStart = newStart = suffix = ""
     expectedOld = expectedNew = left = right = 0
     body.length = 0
   }
 
-  for (let i = 0; i < src.length; i++) {
+  for (let i = 0; i < src.length && rows < limit + extra; i++) {
     const line = src[i]
-    if (cut) continue
 
     const hunk = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/)
     if (hunk) {
@@ -51,25 +57,22 @@ export function previewDiff(input: string, maxLines: number) {
       continue
     }
 
-    if (!oldStart) {
-      // 文件头（Index/---/+++）原样透传，预览保持完整 diff 结构
-      out.push(line)
+    if (oldStart && line[0] === "\\") {
+      if (!cut) body.push(line)
+      continue
+    }
+    // #233：完整 hunk 后可出现新的文件头或 patch 元数据——先 flush 再处理，
+    // #233：使类头源行只在预期 hunk 体消费期间才合法。
+    if (!oldStart || (left >= expectedOld && right >= expectedNew)) {
+      flush()
+      if (!cut) out.push(line)
       continue
     }
 
-    // #233：完整 hunk 后可出现新的文件头或 patch 元数据——先 flush 再处理，
-    // #233：使类头源行只在预期 hunk 体消费期间才合法。
-    // #233：此处基于可见行数判断完整性——被预算截断的 hunk 不满足计数，继续消费。
-    if (oldVisible() >= expectedOld && newVisible() >= expectedNew) {
-      flush()
-    }
-
     if (line[0] === " ") {
-      if (left >= limit || right >= limit) {
-        cut = true
-        continue
-      }
-      body.push(line)
+      if (wrap) wrapped.push([[line], view === "split" ? [line] : []])
+      if (rows++ < limit) body.push(line)
+      else cut = true
       left++
       right++
       continue
@@ -77,47 +80,63 @@ export function previewDiff(input: string, maxLines: number) {
 
     // #233：hunk 内 +/- 消费——`+++`/`---` 此时可能是合法源码行，仅按预期
     // #233：行数耗尽停止；已满足侧的行触发 flush 而非死循环。
-    if (line[0] === "-" || line[0] === "+") {
+    if (/^[+-]/.test(line)) {
       const del: string[] = []
       const add: string[] = []
       let j = i
-      // #233：seen 计数从当前 body 起算——已消费行不重复计入本 hunk 的预期配额
-      let seenOld = oldVisible()
-      let seenNew = newVisible()
-      while (src[j] && /^[+-]/.test(src[j])) {
-        if (seenOld >= expectedOld && seenNew >= expectedNew) break
-        if (src[j][0] === "-") {
-          if (seenOld >= expectedOld) break
-          del.push(src[j])
-          seenOld++
-          j++
-          continue
+      function collectChanges() {
+        while (src[j] && /^[+-]/.test(src[j])) {
+          const removed = src[j][0] === "-"
+          const side = removed ? del : add
+          if (side.length >= (removed ? expectedOld - left : expectedNew - right)) break
+          side.push(src[j++])
         }
-        if (seenNew >= expectedNew) break
-        add.push(src[j])
-        seenNew++
-        j++
       }
+      collectChanges()
       if (j === i) {
         // #233：畸形或已裁剪 hunk 对已满足侧再抛一行——防止外层循环对同一行无限重处理。
         // #564：flush 只把当前 body 写入 out（不再补省略号行），随后该行按原文透传。
         flush()
-        out.push(line)
+        if (!cut) out.push(line)
         continue
       }
-      // #233：左右预算独立截取——del/add 各自不超过 split 视图的可见额度
-      const dl = Math.min(del.length, limit - left)
-      const al = Math.min(add.length, limit - right)
-      body.push(...del.slice(0, dl), ...add.slice(0, al))
-      left += dl
-      right += al
-      cut ||= dl < del.length || al < add.length
+      appendGroup(del, add, i, j)
+      left += del.length
+      right += add.length
       // 一次性消费整组 +/-，外层循环不再重复处理已入账行
       i = j - 1
     }
   }
 
   flush()
-  // 未截断时返回原串引用，调用方可安全做 identity 比较
-  return changed ? out.join("\n") : input
+  if (wrap && rows < limit + extra) rows = wrappedDiffRows(wrapped, view, limit + extra, wrap, lineNumbers)
+  return { diff: changed ? out.join("\n") : input, hiddenRows: Math.max(0, rows - limit) }
+
+  function appendGroup(del: string[], add: string[], start: number, end: number) {
+    if (del.length) lineNumbers[0] = Math.max(lineNumbers[0], Number(oldStart) + left + del.length - 1)
+    const budget = Math.max(0, limit - rows)
+    const count = view === "split" ? Math.max(del.length, add.length) : end - start
+    if (view === "split") body.push(...del.slice(0, budget), ...add.slice(0, budget))
+    else body.push(...src.slice(start, Math.min(end, start + budget)))
+    rows += count
+    if (wrap && rows < limit + extra) wrapped.push(view === "split" ? [del, add] : [src.slice(start, end), []])
+    cut ||= count > budget
+  }
+}
+
+function wrappedDiffRows(groups: [string[], string[]][], view: "split" | "unified", limit: number, wrap: { width: number; widthMethod: WidthMethod }, lineNumbers: number[]) {
+  const width = Math.ceil((wrap.width - 1) / (view === "split" ? 2 : 1)) - 2
+  const last = view === "split" ? lineNumbers : lineNumbers.map(() => Math.max(...lineNumbers))
+  const signs = last.map((_, side) => 2 * Number(groups.some((group) => group[side].some((line) => line[0] !== " "))))
+  return withToolRows(width, wrap.widthMethod, (measure) => withLineNumberWidths((digits) => {
+    let total = 0
+    const [left, right] = last.map((line, side) => width - signs[side] - Math.max(digits, String(line).length))
+    const rows = (columns: number, line = " ") => measure(line.slice(1), columns)
+    for (const [del, add] of groups) {
+      for (let i = 0; i < Math.max(del.length, add.length) && total < limit; i++) {
+        total += Math.max(rows(left, del[i]), rows(right, add[i]))
+      }
+    }
+    return total
+  }, Math.min(...last) < 10 ? limit : 0))
 }

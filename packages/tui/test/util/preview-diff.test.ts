@@ -48,7 +48,7 @@ const completeSmall = `Index: /tmp/small.ts
 
 describe("previewDiff", () => {
   test("returns a parseable truncated diff with rewritten hunk counts", () => {
-    const preview = previewDiff(sample, 5)
+    const preview = previewDiff(sample, 5).diff
     const hunk = parsePatch(preview)[0]?.hunks[0]
 
     // #564：截断预览只保留真实正文行；折叠语义由 BlockTool footer 承载，预览不再注入 ` …` sentinel 行。
@@ -68,7 +68,7 @@ describe("previewDiff", () => {
 
   test("keeps small diffs unchanged", () => {
     // 小 diff 原样返回，避免无谓重建 Renderable
-    expect(previewDiff(completeSmall, 20)).toBe(completeSmall)
+    expect(previewDiff(completeSmall, 20).diff).toBe(completeSmall)
   })
 
   // #233：hunk 体内形似文件头的 +/- 行是合法源码——不得被误当 patch 头截断
@@ -83,7 +83,7 @@ describe("previewDiff", () => {
 --- legal removed source
 +new line
 +++ legal added source`
-    const hunk = parsePatch(previewDiff(input, 10))[0]?.hunks[0]
+    const hunk = parsePatch(previewDiff(input, 10).diff)[0]?.hunks[0]
 
     expect(hunk?.lines).toContain("--- legal removed source")
     expect(hunk?.lines).toContain("+++ legal added source")
@@ -101,7 +101,7 @@ describe("previewDiff", () => {
 -old line
 +new line
 +++ legal added source`
-    const hunk = parsePatch(previewDiff(input, 10))[0]?.hunks[0]
+    const hunk = parsePatch(previewDiff(input, 10).diff)[0]?.hunks[0]
 
     expect(hunk?.lines).toEqual(["-old line", "+new line", "+++ legal added source"])
     expect(hunk?.oldLines).toBe(1)
@@ -125,7 +125,7 @@ Index: /tmp/two.py
 @@ -1,1 +1,1 @@
 -old two
 +new two`
-    const patches = parsePatch(previewDiff(input, 10))
+    const patches = parsePatch(previewDiff(input, 10).diff)
 
     expect(patches).toHaveLength(2)
     expect(patches[0]?.hunks[0]?.lines).toContain("--- legal removed source")
@@ -146,7 +146,7 @@ Index: /tmp/two.py
 @@ -1,1 +1,1 @@
 -old two
 +new two`
-    const patches = parsePatch(previewDiff(input, 10))
+    const patches = parsePatch(previewDiff(input, 10).diff)
 
     expect(patches).toHaveLength(2)
     expect(patches[0]?.oldFileName).toBe("/tmp/one.py")
@@ -165,7 +165,7 @@ Index: /tmp/two.py
 -old
 +new
 +++ already satisfied side`
-    const preview = previewDiff(input, 10)
+    const preview = previewDiff(input, 10).diff
 
     // #564：不完整 hunk 同样不补 sentinel；already-satisfied 侧的行仍按原样保留在 hunk 之后。
     expect(preview).not.toContain(" …")
@@ -174,7 +174,7 @@ Index: /tmp/two.py
 
   test("repairs an already-clipped hunk before diff rendering", () => {
     // 上游已裁剪的 hunk 头计数失真，按实际可见行修复
-    const hunk = parsePatch(previewDiff(partialHunk, 10))[0]?.hunks[0]
+    const hunk = parsePatch(previewDiff(partialHunk, 10).diff)[0]?.hunks[0]
 
     // #564：已被截断的 hunk 末行是真实删除行而不是 ` …`；old/new 计数等于实际保留的 10/4。
     expect(hunk?.lines.at(-1)).toBe("-      title: item.id,")
