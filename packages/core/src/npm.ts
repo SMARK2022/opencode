@@ -99,6 +99,8 @@ const layer = Layer.effect(
           ...(yield* Effect.promise(() => NetworkProxy.npmProxyOptions(String(loadedOptions.registry ?? "https://registry.npmjs.org")))),
           // npm 自身不做长串重试，安装错误交回插件 loader 的现有重试与报告 owner。
           fetchRetries: 0,
+          // 运行时不消费审计报告，避免漏洞计算阻塞服务线程。
+          audit: false,
           // 下载有独立上限，慢代理不能让后台插件任务永远占有安装锁。
           fetchTimeout: 10_000,
         }

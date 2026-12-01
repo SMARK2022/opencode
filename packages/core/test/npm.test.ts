@@ -169,3 +169,62 @@ describe("Npm.install", () => {
     await expect(fs.stat(path.join(tmp.path, "node_modules", "dev-pkg"))).rejects.toThrow()
   })
 })
+
+for (const mode of ["add", "install"] as const) {
+  test(`Npm.${mode} installs runtime dependencies without requesting advisory reports`, async () => {
+    await using tmp = await tmpdir()
+    const requests: string[] = []
+    const manifest = { name: "fixture-audit", version: "1.0.0", type: "module", exports: "./index.js" }
+    const archive = await new Bun.Archive({
+      "package/package.json": JSON.stringify(manifest),
+      "package/index.js": "export const value = 42\n",
+    }, { compress: "gzip" }).blob()
+    const registry = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url)
+        requests.push(url.pathname)
+        if (url.pathname.startsWith("/-/npm/v1/security/")) return Response.json({})
+        if (url.pathname === "/fixture-audit.tgz") return new Response(archive)
+        if (url.pathname !== "/fixture-audit") return new Response("not found", { status: 404 })
+        return Response.json({
+          name: manifest.name,
+          "dist-tags": { latest: manifest.version },
+          versions: { [manifest.version]: { ...manifest, dist: { tarball: `${url.origin}/fixture-audit.tgz` } } },
+        })
+      },
+    })
+    const env = {
+      OPENCODE_NPM_REGISTRY: registry.url.href,
+      NPM_CONFIG_CACHE: path.join(tmp.path, "npm-cache"),
+      npm_config_audit: "true",
+      NPM_CONFIG_AUDIT: "true",
+    }
+    const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]))
+    Object.assign(process.env, env)
+    try {
+      await writePackage(tmp.path, { name: "fixture", dependencies: { [manifest.name]: manifest.version } })
+      const entry = await Npm.Service.use((npm) => mode === "add"
+        ? npm.add(`${manifest.name}@${manifest.version}`).pipe(Effect.map((result) => result.entrypoint))
+        : npm.install(tmp.path).pipe(Effect.as(pathToFileURL(path.join(tmp.path, "node_modules/fixture-audit/index.js")).href)),
+      ).pipe(Effect.scoped, Effect.provide(npmLayer(path.join(tmp.path, "cache"))), Effect.runPromise)
+      expect(entry).toBeDefined()
+      if (!entry) throw new Error("installed package has no entrypoint")
+      const installed = await import(entry)
+      expect(installed.value).toBe(42)
+      expect(requests.filter((url) => url.startsWith("/-/npm/v1/security/"))).toEqual([])
+      const failure = await Npm.Service.use((npm) => mode === "add"
+        ? npm.add("fixture-missing@1.0.0")
+        : npm.install(tmp.path, { add: [{ name: "fixture-missing", version: "1.0.0" }] }),
+      ).pipe(Effect.scoped, Effect.provide(npmLayer(path.join(tmp.path, "cache"))), Effect.flip, Effect.runPromise)
+      expect(failure).toMatchObject({ _tag: "NpmInstallFailedError" })
+    } finally {
+      registry.stop(true)
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }, 30_000)
+}
