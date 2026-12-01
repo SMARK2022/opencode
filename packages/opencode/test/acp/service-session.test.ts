@@ -1568,6 +1568,7 @@ describe("ACP service sessions", () => {
         directory: "/workspace",
         providerID,
         modelID,
+        variant: "default",
       },
     ])
   })
