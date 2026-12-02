@@ -1540,7 +1540,7 @@ export const {
           const match = search(store.session, sessionID, (session) => session.id)
           const session = match.found ? store.session[match.index] : undefined
           const summary = readAccounting(sessionID).read()
-          return projectAccounting(summary, contextLimit, { session, last: summary.latest ? { id: summary.latest.info.id } : undefined, parts: [] }, requestID, confirmed)
+          return projectAccounting(summary, contextLimit, { session, last: summary.latest ? { id: summary.latest.info.id } : undefined }, requestID, confirmed)
         },
         get(sessionID: string) {
           const match = search(store.session, sessionID, (s) => s.id)

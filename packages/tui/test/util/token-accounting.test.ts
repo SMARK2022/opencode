@@ -314,7 +314,7 @@ describe("tokenAccounting", () => {
   test("durable projection survives an empty visible history and preserves prepared input", () => {
     const tokens = { input: 9000, output: 700, reasoning: 30, cache: { read: 100, write: 20 } }
     const snapshot = (request: SessionRequestUsage) => tokenAccounting([], () => [], undefined, {
-      session: { tokens, request }, last: undefined, parts: [],
+      session: { tokens, request },
     })
     const request = { messageID: "u", input: 4000, output: 30, stepInput: 1000, stepOutput: 10, cost: 2 }
     // 窗口没有旧消息也不能截断持久累计，未记录会话费用时沿用零值。
@@ -359,7 +359,7 @@ describe("tokenAccounting", () => {
     }
     const tokens = { input: 9000, output: 700, reasoning: 30, cache: { read: 100, write: 20 } }
     const acc = tokenAccounting([history, last], (id) => parts[id] ?? [], undefined, {
-      session: { tokens, cost: 3, request }, last, parts: parts.a,
+      session: { tokens, cost: 3, request },
     })
     // 密度仍分别为 8/2，游标覆盖结果不重复计入；窗口缺少 parent user 时，不从含 cache 的投影反推 pure input。
     expect(acc.ratio.output).toBe(8)
@@ -368,7 +368,7 @@ describe("tokenAccounting", () => {
     expect(acc.session).toEqual({ input: 9777, output: 720, reasoning: 30, cacheRead: 100, cacheWrite: 20, cost: 3 })
     const native = { ...history, tokens: { input: 400, output: 80, reasoning: 20, cache: { read: 0, write: 0 } } }
     const calibrated = tokenAccounting([native, last], (id) => id === "old" ? parts.old.slice(0, 1) : parts.a,
-      undefined, { session: { tokens, request }, last, parts: parts.a })
+      undefined, { session: { tokens, request } })
     expect(calibrated.ratio.output).toBe(8)
     expect(calibrated.request.totalOutput).toBe(320)
   })
@@ -485,7 +485,7 @@ describe("tokenAccounting", () => {
     ]) {
       const request = { messageID: "1", assistantID: "2", cost: 0, estimatedInput: 120, inputEstimate: msg.inputEstimate, ...totals }
       const value = tokenAccounting([userMsg("1"), msg], () => parts, undefined, {
-        session: { request }, last: { id: msg.id }, parts,
+        session: { request },
       })
       // 累计更新前后使用各自同一份步骤基数，不能扣掉另一路刚到的确认数。
       expect(value.request).toMatchObject({ input: 100, output: 10, totalInput: 100, totalOutput: 10 })

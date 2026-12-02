@@ -938,7 +938,7 @@ it.live("session.processor effect tests capture reasoning from http mock", () =>
         const info = yield* session.get(chat.id)
         expect(info.request?.inputEstimate?.confirmed).toBe(false)
         const tokens = tokenAccounting([parent, handle.message], () => parts, undefined, {
-          session: info, last: handle.message, parts,
+          session: info, last: handle.message,
         }).request
         expect(tokens.input).toBeGreaterThan(0)
         expect(tokens.output).toBe(2)

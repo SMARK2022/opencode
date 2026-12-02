@@ -43,7 +43,7 @@ import { executeGoalSlashIntent } from "../../util/goal-http"
 import { openGoalDialog } from "../dialog-goal"
 import { type AutocompleteRef, Autocomplete } from "./autocomplete"
 import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
-import type { AssistantMessage, FilePart, UserMessage } from "@opencode-ai/sdk/v2"
+import type { FilePart, UserMessage } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
@@ -295,7 +295,6 @@ export function Prompt(props: PromptProps) {
     const session = sync.session.get(props.sessionID)
     const msg = sync.data.message[props.sessionID] ?? []
     // transcript 只保留 100 条，已确认总量不能由这个显示窗口重新累计。
-    const assistants = msg.filter((item): item is AssistantMessage => item.role === "assistant")
     const confirmed = session?.tokens
     if (!confirmed) {
       // 会话快照尚未到达时保留 index 6 的运行中零值占位，不从窗口推算历史总量。
@@ -312,16 +311,12 @@ export function Prompt(props: PromptProps) {
       if (!isRunning) return
       return { input: 0, output: 0, totalInput: 0, totalOutput: 0, context: undefined, cost: undefined }
     }
-    const requestAssistants = assistants.filter((item) => item.id === request?.assistantID)
-    const last = requestAssistants.at(-1)
     // #14 主值改为当前 step，括号改为当前请求累计，全局 tokens 不被改写。
 
-    // 当前助手缺失时仍显示 native 或已分页淘汰的确认投影，不恢复窗口累计。
-    const lastParts = last ? (sync.data.part[last.id] ?? []) : []
     // 同一共享 owner 给出 step 与 request 两种范围，各保留一次未确认尾部。
     // 密度随完整 request.inputEstimate 投影到达，100条窗口不再重新校准或累加确认点。
     // 统一统计入口保留完整请求投影与当前尾部，不因分页或首包前无助手而丢失计数。
-    const { input: currentInput, output: currentOutput, totalInput, totalOutput } = tokenAccounting(msg, (id) => sync.data.part[id] ?? [], undefined, { session, last, parts: lastParts }).request
+    const { input: currentInput, output: currentOutput, totalInput, totalOutput } = tokenAccounting(msg, (id) => sync.data.part[id] ?? [], undefined, { session }).request
     const requestTokens = currentInput + currentOutput
     const totalTokens = totalInput + totalOutput
     if (requestTokens <= 0 && totalTokens <= 0) {

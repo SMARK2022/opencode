@@ -3,7 +3,7 @@ import { useRouteData } from "../../context/route"
 import { useSync } from "../../context/sync"
 import { useTheme } from "../../context/theme"
 import { SplitBorder } from "../../ui/border"
-import type { AssistantMessage, UserMessage } from "@opencode-ai/sdk/v2"
+import type { UserMessage } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
 import { getContextLimit } from "../../util/token-estimate"
 import { tokenAccounting } from "../../util/token-accounting"
@@ -65,7 +65,6 @@ export function SubagentFooter() {
     // 会话运行中（非 idle）时即使没有助手回复也显示零值用量
     const isRunning = (status()?.type ?? "idle") !== "idle"
     const msg = messages()
-    const assistants = msg.filter((item): item is AssistantMessage => item.role === "assistant")
     // 子代理使用自己的全量投影，不能把父会话的工具轮次并入子代理流量。
     const confirmed = session()?.tokens
 
@@ -83,16 +82,12 @@ export function SubagentFooter() {
       if (!isRunning) return
       return { input: 0, output: 0, context: undefined, cost: undefined }
     }
-    const requestAssistants = assistants.filter((item) => item.id === request?.assistantID)
-    const last = requestAssistants.at(-1)
     // 主值属于当前 step，费用仍属于该子代理的完整当前请求。
 
-    // footer 的缓存只供未确认尾部，助手淘汰后不能丢掉已确认请求累计。
-    const lastParts = last ? (sync.data.part[last.id] ?? []) : []
     // 保留 step/request 区别；累计仍参与可见性判断，但不再追加到箭头后。
     // 子会话的 prepared 密度只随它自己的请求读取，父会话与旧模型确认样本不参与。
     // 子代理传自己的完整投影，沿既有节流与费用范围展示统计。
-    const { input: currentInput, output: currentOutput, totalInput, totalOutput } = tokenAccounting(msg, (id) => sync.data.part[id] ?? [], undefined, { session: session(), last, parts: lastParts }).request
+    const { input: currentInput, output: currentOutput, totalInput, totalOutput } = tokenAccounting(msg, (id) => sync.data.part[id] ?? [], undefined, { session: session() }).request
     const requestTokens = currentInput + currentOutput
     const totalTokens = totalInput + totalOutput
 

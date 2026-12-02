@@ -120,7 +120,7 @@ describe("tokenAccounting", () => {
   test("retains durable session totals outside the visible message window", () => {
     const acc = tokenAccounting([], () => [], undefined, {
       session: { tokens: { input: 12_300, output: 1_000, reasoning: 40, cache: { read: 20, write: 5 } }, cost: 0.01, request: undefined },
-      last: undefined, parts: [],
+      last: undefined,
     })
     // 空分页不能把持久账本抹成零；退出记录仍需要完整 input、output、reasoning 与 cost。
     expect(acc.session).toMatchObject({ input: 12_300, output: 1_000, reasoning: 40, cost: 0.01 })

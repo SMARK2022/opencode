@@ -1,4 +1,4 @@
-import type { AssistantMessage, UserMessage } from "@opencode-ai/sdk/v2"
+import type { UserMessage } from "@opencode-ai/sdk/v2"
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
@@ -36,7 +36,6 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
 
   const stateRaw = createMemo((): StateValue => {
     const messages = msg()
-    const assistants = messages.filter((item): item is AssistantMessage => item.role === "assistant")
     // plugin 的 session.get 直通 sync，复用同一服务端投影，不另建 sidebar 私有累计。
     const confirmed = session()?.tokens
     if (!confirmed) {
@@ -50,16 +49,12 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
     if (!request || (!request.assistantID && !isRunning())) {
       return { tokens: 0, totalTokens: 0, input: 0, output: 0, totalInput: 0, totalOutput: 0, percent: null, cost: 0 }
     }
-    const requestAssistants = assistants.filter((item) => item.id === request?.assistantID)
-    const last = requestAssistants.at(-1)
     // 当前 step 确认值由完整请求投影提供，窗口只保留流式字符近似的职责。
 
-    // 参数只含当前助手尾部，不能把其他请求的缓存 parts 传给共享计算。
-    const lastParts = last ? props.api.state.part(last.id) : []
     // 确认值低于估算时仍取真实 step，百分比和其他视图保持同一口径。
     // 插件读取同一冻结密度，不能另扫 sidebar 的消息窗口建立第二份历史估算。
     // 侧栏使用同一会话投影，保留未到首个助手及窗口外累计的显示。
-    const { input, output, totalInput, totalOutput } = tokenAccounting(messages, (id) => props.api.state.part(id), undefined, { session: session(), last, parts: lastParts }).request
+    const { input, output, totalInput, totalOutput } = tokenAccounting(messages, (id) => props.api.state.part(id), undefined, { session: session() }).request
     const tokens = input + output
     const totalTokens = totalInput + totalOutput
     // 未确认请求可用其用户模型；已确认 native 请求不依赖用户仍在显示窗口。

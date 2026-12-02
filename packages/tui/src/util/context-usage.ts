@@ -1131,7 +1131,7 @@ export async function computeContextData(input: ComputeContextDataInput): Promis
       ? item.id === input.session.request.assistantID
       : item.providerID === modelInfo.providerID && item.modelID === modelInfo.modelID))
   const acc = tokenAccounting(input.messages, (id) => input.parts[id] ?? [], maxTokens,
-    { session: input.session, last, parts: last ? input.parts[last.id] ?? [] : [] })
+    { session: input.session, last })
   // 分类与统计消费同一入口；会话累计来自持久 Session，不受可见消息窗口限制。
   const msg = messageTokens(compacted, ratio)
   const usage = { ...acc.session, total: acc.session.input + acc.session.output + acc.session.reasoning

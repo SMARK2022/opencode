@@ -1938,7 +1938,7 @@ describe("tui sync part delta coalesce (#186)", () => {
         expect(usage.request).toMatchObject({ input: 777, output: 2, totalInput: 777, totalOutput: 2, cost: 0 })
         // 原视图仍用旧入口；它必须读到同一共享数字，不要求每个下游改写。
         expect(tokenAccounting(sync.data.message.ses_1, (id) => sync.data.part[id] ?? [], undefined, {
-          session: sync.session.get("ses_1"), last: message, parts: sync.data.part[message.id] ?? [],
+          session: sync.session.get("ses_1"),
         }).request).toEqual(usage.request)
         expect(usage.session).toMatchObject({ input: 777, output: 2, cost: 0 })
         await sync.session.sync("ses_1", { force: true })

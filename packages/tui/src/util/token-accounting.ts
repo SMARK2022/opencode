@@ -4,7 +4,7 @@
 
 import { AttachmentToken } from "@opencode-ai/core/util/attachment-token"
 import { Token } from "@opencode-ai/core/util/token"
-import type { AssistantMessage, Part, Session } from "@opencode-ai/sdk/v2"
+import type { AssistantMessage, Session } from "@opencode-ai/sdk/v2"
 import { computeFinalTokens, measureOutput, measureTail, modelParts, type TokenPart } from "./token-estimate"
 
 // #122：缺校准样本时默认 4 字符约 1 token
@@ -76,8 +76,7 @@ type Msg = {
 
 type Projection = {
   session: Pick<Session, "tokens" | "cost" | "request"> | undefined
-  last: AssistantMessage | Pick<AssistantMessage, "id"> | undefined
-  parts: ReadonlyArray<Part>
+  last?: AssistantMessage | Pick<AssistantMessage, "id">
 }
 
 export type RequestTotals = { input: number; inputPure: number; output: number; cost: number }
