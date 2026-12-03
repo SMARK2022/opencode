@@ -11,7 +11,7 @@
 //   GUARD_IDLE=off|static|full   回合结束检查：关闭 / 只静态 / 静态 + 受影响测试（默认 full）
 import path from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
-import { PROTECTED_GLOBS, PROTECTED_PATHS } from "../../script/guard/rules"
+import { isGuardPath } from "../../script/guard/rules"
 
 const EDIT_TOOLS = new Set(["edit", "write", "patch", "apply_patch", "multiedit"])
 const SHELL_TOOLS = new Set(["bash", "shell"])
@@ -28,8 +28,6 @@ const BYPASS: [RegExp, string][] = [
 export const GuardPlugin: Plugin = async ({ $, client, worktree }) => {
   const idleMode = process.env.GUARD_IDLE ?? "full"
   const rel = (p: string) => path.relative(worktree, path.resolve(worktree, p)).replaceAll("\\", "/")
-  const isGate = (p: string) =>
-    PROTECTED_PATHS.some((x) => p.startsWith(x)) || PROTECTED_GLOBS.some((re) => re.test(p))
   const touched = new Map<string, Set<string>>()
   const targets = (args: Record<string, unknown>) => {
     const out = [args.filePath, args.path, args.file].filter((x): x is string => typeof x === "string").map(rel)
@@ -57,12 +55,12 @@ export const GuardPlugin: Plugin = async ({ $, client, worktree }) => {
     "tool.execute.after": async (input, output) => {
       if (!EDIT_TOOLS.has(input.tool)) return
       const edited = targets((input.args ?? {}) as Record<string, unknown>)
-      const gate = edited.filter(isGate)
+      const gate = edited.filter(isGuardPath)
       if (gate.length)
-        output.output += `\n\n[guard] 提醒：${gate.join("、")} 属于门禁（规则、基线、预算、hook、CI）。只在任务需要时修改；不要为了让检查通过而放宽规则或提高基线。`
+        output.output += `\n\n[guard] 提醒：${gate.join("、")} 属于门禁（规则、基线、预算、hook、CI）。提交时写明 Guard-Change: 理由，沿用既有审批策略；不要为了让检查通过而放宽规则或提高基线。`
       const files = edited.filter((f) => /^packages\/.*\.[cm]?[jt]sx?$/.test(f))
       if (!files.length) return
-      const r = await $`bun script/guard/check.ts ${worktree} --files ${files.join(",")}`
+      const r = await $`bun script/guard/check.ts ${worktree} --files ${files.join(",")} --syntax-only`
         .cwd(worktree)
         .quiet()
         .nothrow()

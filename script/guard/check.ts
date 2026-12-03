@@ -25,8 +25,10 @@ import {
   isPureForwarder,
   exportIndex,
   exportCommit,
+  commitSources,
   isTestFile,
   isSrcFile,
+  ts,
   type Pkg,
 } from "./lib"
 import {
@@ -43,13 +45,17 @@ import {
   OTHER_RULES,
   TYPE_ONLY_DEPS,
   GENERATED_SOURCES,
+  SEMANTIC_RULES,
+  isGuardPath,
+  GUARD_CHANGE_TRAILER,
   type Level,
 } from "./rules"
 import { graph, type Edge } from "./graph"
-import { syntax, SYNTAX_RULES } from "./syntax"
+import { syntax } from "./syntax"
 import { measure } from "./shape"
 import { renderMarkdown } from "./report"
 import { rangeSize, stagedSize, worktreeSize, type SizeHit } from "./size"
+import { identifyMatch, type Finding, type Hit } from "./identity"
 
 type Counts = Record<string, Record<string, number>>
 type Lines = Record<string, Record<string, number[]>>
@@ -70,6 +76,7 @@ export type Violation = {
   allowed: number
   lines: number[]
   fix: string
+  identity?: string
 }
 export type CheckResult = {
   mode: string
@@ -79,6 +86,7 @@ export type CheckResult = {
   violations: Violation[]
   totals: Record<string, { current: number; baseline: number }>
   notes: string[]
+  findings?: Finding[]
 }
 
 const args = process.argv.slice(2)
@@ -86,44 +94,58 @@ const repo = path.resolve(args[0] && !args[0].startsWith("--") ? args[0] : ".")
 const commitRef = flag(args, "--commit")
 const staged = args.includes("--staged")
 const since = flag(args, "--changed-since")
-// 写法规则检查改动文件。提交范围与全量模式读取完整依赖图（循环依赖、未修改的消费者）；
-// 暂存区和 --files 只解析改动文件的导入，除非改到了会影响解析结果的包元数据。
-const changedList = (out: string) => out.split("\n").map(posix).filter(Boolean)
+const inventory = args.includes("--inventory")
+const feedback = args.includes("--syntax-only")
+const changedList = (out: string) => out.split("\0").map(posix).filter(Boolean)
 const only: string[] | undefined =
   flag(args, "--files")
     ?.split(",")
     .map((f) => posix(f.trim()))
     .filter(Boolean) ??
   (staged && git(repo, "rev-parse", "--verify", "--quiet", "HEAD").ok
-    ? changedList(git(repo, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "HEAD").out)
+    ? changedList(git(repo, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD").out)
     : since
       ? changedList(
-          git(repo, "diff", "--name-only", "--diff-filter=ACMR", since, ...(commitRef ? [commitRef] : [])).out,
+          git(repo, "diff", "--name-only", "--no-renames", "-z", since, ...(commitRef ? [commitRef] : [])).out,
         )
       : undefined)
 const METADATA = /(^|\/)(package\.json|tsconfig(\.[^/]+)?\.json|bunfig\.toml)$/
-const partial = !!only && !since && !only.some((file) => METADATA.test(file))
-const mode = staged
-  ? "staged"
-  : commitRef
-    ? `commit ${commitRef}`
-    : since
-      ? `changed-since ${since}`
-      : only
-        ? "files"
-        : "worktree"
+const full = !feedback && (inventory || !only)
+const partial = feedback || (!full && !since && !only?.some((file) => METADATA.test(file)))
+const mode = inventory
+  ? "inventory"
+  : feedback
+    ? "feedback"
+    : staged
+      ? "staged"
+      : commitRef
+        ? `commit ${commitRef}`
+        : since
+          ? `changed-since ${since}`
+          : only
+            ? "files"
+            : "worktree"
 
 export const ruleInfo = (rule: string): { level: Level; fix: string } =>
   BOUNDARY_RULES[rule] ??
   SHAPE_RULES[rule] ??
+  SEMANTIC_RULES[rule] ??
   OTHER_RULES[rule] ??
   RATCHETS.find((r) => r.id === rule) ?? { level: "error", fix: "" }
 
-const STRUCTURED_RULES = new Set([...SYNTAX_RULES, "B10-dependency-cycle"])
+const STRUCTURED_RULES = new Set(["B10-dependency-cycle"])
+const OCCURRENCE_RULES = new Set([
+  ...RATCHETS.map((rule) => rule.id),
+  ...Object.keys(SHAPE_RULES),
+  ...Object.keys(SEMANTIC_RULES),
+  "ci-soft",
+  "ci-timeout",
+])
 const allowances = (baseline: Baseline, rule: string) =>
   baseline.version === 3 && STRUCTURED_RULES.has(rule) ? baseline.structured?.[rule] : baseline.counts[rule]
 
 async function main(): Promise<CheckResult> {
+  if (feedback && (staged || commitRef || since || !only)) throw new Error("--syntax-only 仅用于 --files 编辑反馈")
   for (const ref of [since, commitRef].filter((ref): ref is string => !!ref)) {
     const result = git(repo, "rev-parse", "--verify", `${ref}^{commit}`)
     if (!result.ok) throw new Error(`比较引用无效：${ref}：${result.err}`)
@@ -131,30 +153,59 @@ async function main(): Promise<CheckResult> {
   const snap = staged ? await exportIndex(repo) : commitRef ? await exportCommit(repo, commitRef) : undefined
   const root = snap?.dir ?? repo
   try {
-    return await analyze(root)
+    const base = since ?? (commitRef ? `${commitRef}^` : "HEAD")
+    const reference =
+      !inventory && git(repo, "rev-parse", "--verify", "--quiet", `${base}^{commit}`).ok ? base : undefined
+    const previous =
+      reference && !feedback && (full || only?.some((file) => /^packages\/.*\.[cm]?[jt]sx?$/.test(file)))
+        ? await exportCommit(repo, reference)
+        : undefined
+    try {
+      return await analyze(root, previous?.dir, previous ? undefined : reference)
+    } finally {
+      await previous?.cleanup()
+    }
   } finally {
     await snap?.cleanup()
   }
 }
 
-async function analyze(root: string): Promise<CheckResult> {
+async function analyze(root: string, previous?: string, reference?: string): Promise<CheckResult> {
   const notes: string[] = []
-  const counts: Counts = { "unneeded-guards": {} }
+  const counts: Counts = {}
   const lines: Lines = {}
-  const hit = (rule: string, key: string, line: number, n = 1) => {
+  const findings: Finding[] = []
+  const hit = (rule: string, key: string, line: number, n = 1, identity?: string) => {
     ;(counts[rule] ??= {})[key] = (counts[rule][key] ?? 0) + n
     ;((lines[rule] ??= {})[key] ??= []).push(line)
+    if (identity !== undefined) findings.push({ rule, file: key, line, identity, value: n })
   }
 
-  const pkgs = await loadPackages(root)
-  const all = await listFiles(root, "packages/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}")
-  const inScope = only ? all.filter((f) => only.includes(f)) : all
-  const sources = new Map(
-    await Promise.all(all.map(async (file) => [file, await Bun.file(path.join(root, file)).text()] as const)),
-  )
-  const dependencies = graph(root, pkgs, sources, repo, partial ? inScope : undefined)
+  const current = await sourceView(root, !partial)
+  const prior = previous || reference ? await sourceView(previous ?? repo, full, reference) : undefined
+  const pkgs = current.pkgs
+  const all = current.files
+  const sources = current.sources
+  const dependencies = current.dependencies
+  const selected = !full && only ? new Set(only) : undefined
+  const inScope = selected ? all.filter((file) => selected.has(file)) : all
   const imports = Map.groupBy(dependencies.edges, (edge) => edge.file)
-  const inspect = syntax(sources, dependencies.edges)
+  const inspect = current.inspect
+  const before: Finding[] = []
+  if (prior) {
+    const parse = prior.inspect
+    for (const file of prior.files) {
+      if ((selected && !selected.has(file)) || file.endsWith(".d.ts") || GENERATED_SOURCES.has(file)) continue
+      const text = prior.read(file)
+      if (text === undefined) continue
+      ratchets(file, text, parse(file), (rule, key, line, value, identity) => {
+        if (identity !== undefined) before.push({ rule, file: key, line, identity, value: value ?? 1 })
+      })
+      if (isSrcFile(file) && SHAPE_SCOPE.test(file)) before.push(...measure(text, file).findings)
+    }
+    before.push(...typed(previous ?? repo, selected ? prior.files.filter((file) => selected.has(file)) : prior.files))
+    before.push(...(await workflowFindings(previous ?? repo, prior.commit)))
+  }
 
   if (!partial)
     for (const dir of pkgs.byDir.keys())
@@ -177,6 +228,7 @@ async function analyze(root: string): Promise<CheckResult> {
     ratchets(file, text, parsed, hit)
     if (isSrcFile(file) && SHAPE_SCOPE.test(file)) {
       const m = measure(text, file)
+      findings.push(...m.findings)
       for (const [rule, n] of Object.entries(m.counts)) {
         if (!n) continue
         ;(counts[rule] ??= {})[file] = n
@@ -185,54 +237,35 @@ async function analyze(root: string): Promise<CheckResult> {
     }
   }
 
-  for (const [pkg, files] of Map.groupBy(
-    inScope.filter((file) =>
-      counts["defensive-check"]?.[file] && /(?<!\.d)\.tsx?$/.test(file),
-    ),
-    (file) => file.split("/src/")[0],
-  )) {
-    const result = Bun.spawnSync([
-      process.execPath,
-      path.join(import.meta.dir, "unneeded-guards.ts"),
-      repo, root, path.join(repo, pkg, "tsconfig.json"),
-      ...files.map((file) => path.join(repo, file)),
-    ], { stdout: "pipe", stderr: "pipe" })
-    if (result.exitCode !== 0)
-      throw new Error(result.stderr.toString())
-    const findings: {
-      file: string; line: number; message: string
-    }[] =
-      JSON.parse(result.stdout.toString())
-    for (const finding of findings) {
-      hit("unneeded-guards", finding.file, finding.line)
-      notes.push(finding.message)
-    }
+  for (const finding of typed(root, inScope)) {
+    hit(finding.rule, finding.file, finding.line, finding.value)
+    findings.push(finding)
   }
 
-  // CI 配置：软失败与超时覆盖
-  if (!only || only.some((f) => f.startsWith(".github/workflows/")))
-    for (const wf of await listFiles(root, ".github/workflows/*.{yml,yaml}")) {
-      if (only && !only.includes(wf)) continue
-      const text = await Bun.file(path.join(root, wf)).text()
-      for (const [rule, re] of [
-        ["ci-soft", /^\s*continue-on-error:\s*true/gm],
-        ["ci-timeout", /--timeout[ =]\d+/g],
-      ] as const)
-        for (const m of text.matchAll(re)) hit(rule, wf, lineAt(text, m.index ?? 0))
-    }
+  for (const finding of await workflowFindings(root)) {
+    hit(finding.rule, finding.file, finding.line, finding.value)
+    findings.push(finding)
+  }
 
   // 纯转发模块
-  const forwarders = (await listFiles(root, "packages/{opencode,cli}/src/**/*.{ts,tsx}")).filter(Boolean)
+  const forwarders = (partial ? inScope : all).filter((file) => /^packages\/(opencode|cli)\/src\/.*\.tsx?$/.test(file))
   const forwarderNow = new Set<string>()
-  for (const f of forwarders) if (isPureForwarder(f, await Bun.file(path.join(root, f)).text())) forwarderNow.add(f)
+  for (const f of forwarders) if (isPureForwarder(f, sources.get(f)!)) forwarderNow.add(f)
 
-  const baselinePath = flag(args, "--baseline") ?? path.join(root, "script/guard/baseline.json")
+  const previousPath = flag(args, "--previous-baseline")
+  const baselinePath = previousPath
+    ? path.join(root, "script/guard/baseline.json")
+    : (flag(args, "--baseline") ?? path.join(root, "script/guard/baseline.json"))
   if (args.includes("--write-baseline")) {
     if (only || staged) throw new Error("--write-baseline 只接受完整工作区或提交快照")
     const baseline: Baseline = {
       version: 3,
       generatedAt: new Date().toISOString(),
-      counts: sortCounts(Object.fromEntries(Object.entries(counts).filter(([rule]) => !STRUCTURED_RULES.has(rule)))),
+      counts: sortCounts(
+        Object.fromEntries(
+          Object.entries(counts).filter(([rule]) => rule in BOUNDARY_RULES && !STRUCTURED_RULES.has(rule)),
+        ),
+      ),
       forwarders: [...forwarderNow].sort(),
       forwarderTargets: Object.fromEntries(
         [...forwarderNow].sort().map((file) => [file, collectImports(file, sources.get(file)!).map((ref) => ref.spec)]),
@@ -244,7 +277,7 @@ async function analyze(root: string): Promise<CheckResult> {
       JSON.stringify(baseline, null, 1) + "\n",
     )
     notes.push(
-      `基线已写入：${Object.values(counts).reduce((s, c) => s + Object.keys(c).length, 0)} 条存量记录，${forwarderNow.size} 个纯转发模块`,
+      `基线已写入：${[baseline.counts, baseline.structured ?? {}].flatMap((rules) => Object.values(rules)).reduce((sum, values) => sum + Object.keys(values).length, 0)} 条存量记录，${forwarderNow.size} 个纯转发模块`,
     )
   }
 
@@ -257,12 +290,13 @@ async function analyze(root: string): Promise<CheckResult> {
   const baseline: Baseline = baselineFound
     ? validateBaseline(await baselineFile.json())
     : { version: 2, generatedAt: "", counts: {}, forwarders: [] }
+  const previousBaseline = previousPath ? validateBaseline(await Bun.file(previousPath).json()) : undefined
   if (!baselineFound)
     notes.push(
       "未找到 script/guard/baseline.json：全部存量都会被当作新增。首次接入请运行 bun script/guard/check.ts . --write-baseline",
     )
 
-  for (const f of baseline.forwarders)
+  for (const f of baseline.forwarders.filter((file) => !partial || only?.includes(file)))
     if (
       !forwarderNow.has(f) ||
       (baseline.forwarderTargets?.[f] &&
@@ -273,7 +307,11 @@ async function analyze(root: string): Promise<CheckResult> {
   const violations: Violation[] = []
   for (const [rule, perKey] of Object.entries(counts))
     for (const [key, n] of Object.entries(perKey)) {
-      const allowed = allowances(baseline, rule)?.[key] ?? 0
+      if (OCCURRENCE_RULES.has(rule)) continue
+      const allowed = Math.min(
+        allowances(baseline, rule)?.[key] ?? 0,
+        previousBaseline ? (allowances(previousBaseline, rule)?.[key] ?? 0) : Infinity,
+      )
       if (n <= allowed) continue
       const info = ruleInfo(rule)
       violations.push({
@@ -288,10 +326,43 @@ async function analyze(root: string): Promise<CheckResult> {
       })
     }
 
+  const identityKey = (finding: Finding) => JSON.stringify([finding.rule, finding.identity])
+  const previousHits = Map.groupBy(before, identityKey)
+  for (const [key, entries] of Map.groupBy(findings, identityKey)) {
+    const previous = previousHits.get(key) ?? []
+    const allowed = previous.reduce((sum, entry) => sum + entry.value, 0)
+    const count = entries.reduce((sum, entry) => sum + entry.value, 0)
+    if (count <= allowed) continue
+    const groups = [...Map.groupBy(entries, (entry) => entry.file)].map(([file, hits]) => {
+      const count = hits.reduce((sum, entry) => sum + entry.value, 0)
+      const stock = previous.filter((entry) => entry.file === file).reduce((sum, entry) => sum + entry.value, 0)
+      return { file, hits, count, retained: Math.min(count, stock) }
+    })
+    let movable = allowed - groups.reduce((sum, group) => sum + group.retained, 0)
+    for (const group of groups) {
+      const transfer = Math.min(group.count - group.retained, movable)
+      movable -= transfer
+      const permitted = group.retained + transfer
+      if (group.count <= permitted) continue
+      const first = group.hits[0]
+      if (first.message) notes.push(first.message)
+      violations.push({
+        ...ruleInfo(first.rule),
+        rule: first.rule,
+        file: group.file,
+        key: group.file,
+        count: group.count,
+        allowed: permitted,
+        lines: group.hits.map((entry) => entry.line),
+        identity: first.identity,
+      })
+    }
+  }
+
   // 改动规模：只看这一次改了什么，不读基线
   const size = sizeChecks()
   notes.push(...size.notes)
-  for (const h of size.hits) {
+  for (const h of [...size.hits, ...changeDeclarations()]) {
     const info = ruleInfo(h.rule)
     violations.push({
       rule: h.rule,
@@ -306,12 +377,8 @@ async function analyze(root: string): Promise<CheckResult> {
   }
 
   // C2：基线只能下降（CI 用目标分支的基线比较 PR 中的基线）
-  const prevPath = flag(args, "--previous-baseline")
-  if (prevPath) {
-    const prev = validateBaseline(await Bun.file(prevPath).json())
-    if (prev.counts["unneeded-guards"] &&
-        !baseline.counts["unneeded-guards"])
-      throw new Error("不能移除已初始化的 unneeded-guards 基线")
+  if (previousBaseline) {
+    const prev = previousBaseline
     if (baseline.version < prev.version)
       violations.push({
         rule: "C2-baseline-raised",
@@ -325,9 +392,7 @@ async function analyze(root: string): Promise<CheckResult> {
       })
     for (const [rule, perKey] of Object.entries(baseline.counts))
       for (const [key, n] of Object.entries(perKey))
-        if (!(
-          rule === "unneeded-guards" && !prev.counts[rule]
-        ) && n > (prev.counts[rule]?.[key] ?? 0))
+        if (n > (prev.counts[rule]?.[key] ?? 0))
           violations.push({
             rule: "C2-baseline-raised",
             level: "error",
@@ -378,12 +443,15 @@ async function analyze(root: string): Promise<CheckResult> {
   const totals: CheckResult["totals"] = {}
   for (const rule of new Set([
     ...Object.keys(counts),
+    ...before.map((entry) => entry.rule),
     ...Object.keys(baseline.counts),
     ...Object.keys(baseline.structured ?? {}),
   ]))
     totals[rule] = {
       current: sum(counts[rule]),
-      baseline: sum(rule.startsWith("B") && !partial ? allowances(baseline, rule) : scoped(allowances(baseline, rule))),
+      baseline: OCCURRENCE_RULES.has(rule)
+        ? before.filter((entry) => entry.rule === rule).reduce((sum, entry) => sum + entry.value, 0)
+        : sum(rule.startsWith("B") && !partial ? allowances(baseline, rule) : scoped(allowances(baseline, rule))),
     }
 
   violations.sort((a, b) =>
@@ -397,7 +465,105 @@ async function analyze(root: string): Promise<CheckResult> {
     violations,
     totals,
     notes,
+    ...(inventory ? { findings } : {}),
   }
+}
+
+async function workflowFindings(root: string, commit?: ReturnType<typeof commitSources>) {
+  const findings: Finding[] = []
+  if (only && !only.some((file) => file.startsWith(".github/workflows/"))) return findings
+  const pattern = ".github/workflows/*.{yml,yaml}"
+  const glob = new Bun.Glob(pattern)
+  const files = (commit ? commit.files.filter((file) => glob.match(file)) : await listFiles(root, pattern)).filter(
+    (file) => !only || only.includes(file),
+  )
+  const texts = commit?.read(files)
+  for (const file of files) {
+    const text = commit ? texts?.get(file) : await Bun.file(path.join(root, file)).text()
+    if (text === undefined) continue
+    for (const [rule, pattern] of [
+      ["ci-soft", /^\s*continue-on-error:\s*true/gm],
+      ["ci-timeout", /--timeout[ =]\d+/g],
+    ] as const)
+      for (const match of text.matchAll(pattern))
+        findings.push({ rule, file, line: lineAt(text, match.index), identity: match[0].trim(), value: 1 })
+  }
+  return findings
+}
+
+async function sourceView(root: string, complete: boolean, reference?: string) {
+  const pkgs = await loadPackages(root)
+  const pattern = "packages/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"
+  const glob = new Bun.Glob(pattern)
+  const commit = reference ? commitSources(repo, reference) : undefined
+  const files = commit ? commit.files.filter((file) => glob.match(file)) : await listFiles(root, pattern)
+  const available = new Set(files)
+  const parsed = complete || full || !only ? files : files.filter((file) => only.includes(file))
+  const sources = commit
+    ? commit.read(parsed)
+    : new Map(
+        await Promise.all(parsed.map(async (file) => [file, await Bun.file(path.join(root, file)).text()] as const)),
+      )
+  const dependencies = graph(root, pkgs, sources, repo, parsed, files)
+  const definitions = dependencies.edges.flatMap((edge) =>
+    edge.local && !edge.type && edge.target && available.has(edge.target) ? edge.target : [],
+  )
+  const read = (file: string) => {
+    if (!available.has(file)) return
+    const text =
+      sources.get(file) ??
+      (commit ? commit.read([file, ...definitions]).get(file) : readFileSync(path.join(root, file), "utf8"))
+    if (text !== undefined) sources.set(file, text)
+    return text
+  }
+  const inspect = syntax(sources, dependencies.edges, {
+    read,
+    resolve: (file, spec, kind) => {
+      const target = dependencies.resolve(file, { spec, kind, type: false })
+      return target.local ? target.target : undefined
+    },
+  })
+  return {
+    pkgs,
+    files,
+    sources,
+    dependencies,
+    read,
+    inspect: (file: string) => inspect(file, new Set(applicable(file).map((rule) => rule.id))),
+    commit,
+  }
+}
+
+function typed(root: string, scope: string[]) {
+  if (feedback) return []
+  const findings: Finding[] = []
+  for (const [pkg, files] of Map.groupBy(
+    scope.filter(
+      (file) =>
+        isSrcFile(file) && SHAPE_SCOPE.test(file) && /(?<!\.d)\.[cm]?tsx?$/.test(file) && !GENERATED_SOURCES.has(file),
+    ),
+    (file) => file.split("/src/")[0],
+  )) {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        path.join(import.meta.dir, "unneeded-guards.ts"),
+        repo,
+        root,
+        path.join(repo, pkg, "tsconfig.json"),
+        "--stdin",
+      ],
+      {
+        stdin: Buffer.from(JSON.stringify(files.map((file) => path.join(repo, file)))),
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    )
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+    const entries: Finding[] = JSON.parse(result.stdout.toString())
+    findings.push(...entries)
+  }
+  return findings
 }
 
 function validateBaseline(value: unknown): Baseline {
@@ -411,7 +577,8 @@ function validateBaseline(value: unknown): Baseline {
     throw new Error("基线版本或兼容入口无效")
   for (const counts of [baseline.counts, ...(baseline.version === 3 ? [baseline.structured] : [])]) {
     if (!counts || typeof counts !== "object" || Array.isArray(counts)) throw new Error("基线计数缺失或无效")
-    for (const perKey of Object.values(counts)) {
+    for (const [rule, perKey] of Object.entries(counts)) {
+      if (!(rule in BOUNDARY_RULES)) continue
       if (!perKey || typeof perKey !== "object" || Array.isArray(perKey)) throw new Error("基线规则计数无效")
       if (Object.values(perKey).some((count) => !Number.isSafeInteger(count) || count < 0))
         throw new Error("基线计数必须为非负安全整数")
@@ -427,7 +594,26 @@ function validateBaseline(value: unknown): Baseline {
       ))
   )
     throw new Error("结构化基线必须固定每个兼容入口的转发目标")
-  return baseline
+  return {
+    ...baseline,
+    counts: Object.fromEntries(Object.entries(baseline.counts).filter(([rule]) => rule in BOUNDARY_RULES)),
+    ...(baseline.version === 3
+      ? {
+          structured: Object.fromEntries(
+            Object.entries(baseline.structured ?? {}).filter(([rule]) => STRUCTURED_RULES.has(rule)),
+          ),
+        }
+      : {}),
+  }
+}
+
+function changeDeclarations(): SizeHit[] {
+  const message = flag(args, "--message")
+  if (!staged || !message) return []
+  if (new RegExp(`^${GUARD_CHANGE_TRAILER}:[ \\t]*\\S[^\\r\\n]*\\r?$`, "m").test(readFileSync(message, "utf8")))
+    return []
+  const file = changedList(git(repo, "diff", "--cached", "--name-only", "--no-renames", "-z").out).find(isGuardPath)
+  return file ? [{ rule: "guard-change", key: "暂存区", file, count: 1, allowed: 0 }] : []
 }
 
 function sizeChecks(): { hits: SizeHit[]; notes: string[] } {
@@ -499,25 +685,40 @@ function boundary(
   }
 }
 
+function applicable(file: string) {
+  const test = isTestFile(file)
+  const src = isSrcFile(file)
+  return RATCHETS.filter(
+    (rule) =>
+      (rule.scope !== "src" || src) &&
+      (rule.scope !== "test" || test) &&
+      (!rule.packages || rule.packages.test(file)) &&
+      (!rule.only || rule.only.test(file)) &&
+      !rule.exclude?.test(file),
+  )
+}
+
 function ratchets(
   file: string,
   text: string,
-  parsed: Map<string, number[]>,
-  hit: (r: string, k: string, l: number) => void,
+  parsed: Map<string, Hit[]>,
+  hit: (r: string, k: string, l: number, n?: number, identity?: string) => void,
 ) {
-  const test = isTestFile(file)
-  const src = isSrcFile(file)
-  for (const r of RATCHETS) {
-    if (r.scope === "src" && !src) continue
-    if (r.scope === "test" && !test) continue
-    if (r.packages && !r.packages.test(file)) continue
-    if (r.only && !r.only.test(file)) continue
-    if (r.exclude?.test(file)) continue
-    if (SYNTAX_RULES.has(r.id)) {
-      for (const line of parsed.get(r.id) ?? []) hit(r.id, file, line)
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
+  for (const r of applicable(file)) {
+    if (!r.pattern) {
+      for (const entry of parsed.get(r.id) ?? []) hit(r.id, file, entry.line, 1, entry.identity)
       continue
     }
-    for (const m of text.matchAll(r.pattern)) hit(r.id, file, lineAt(text, m.index ?? 0))
+    for (const m of text.matchAll(r.pattern)) {
+      const entry = identifyMatch(
+        source,
+        m.index,
+        m[0].length,
+        r.id === "history-comment" || /@ts-|(?:oxlint|eslint)-disable/.test(m[0]),
+      )
+      hit(r.id, file, entry.line, 1, entry.identity)
+    }
   }
 }
 

@@ -97,12 +97,20 @@ test("Guard 改动选择自身测试，不把非主线包加入选测", async ()
     "packages/sdk-next/package.json": pkg("sdk-next", { "@fixture/core": "workspace:*" }),
     "packages/sdk-next/test/import-boundaries.test.ts": 'import "@fixture/core"',
     "packages/schema/test/schema.test.ts": "",
+    "script/guard/package.json": JSON.stringify({
+      scripts: { test: "bun test --timeout 37000 --only-failures ./test" },
+    }),
     "script/guard/test/rule.test.ts": "",
   })
   const result = await planAffected(repo, ["script/guard/affected.ts"])
   expect(result.plan.map((p) => p.pkg)).toEqual(["script/guard"])
   expect(result.plan.at(-1)?.tests).toEqual(["script/guard/test/rule.test.ts"])
-  for (const changed of ["packages/core/src/value.ts", "packages/sdk-next/test/import-boundaries.test.ts", "bun.lock"]) {
+  expect(result.plan.at(-1)?.command).toEqual(["bun", "test", "--timeout", "37000", "--only-failures"])
+  for (const changed of [
+    "packages/core/src/value.ts",
+    "packages/sdk-next/test/import-boundaries.test.ts",
+    "bun.lock",
+  ]) {
     const { plan } = await planAffected(repo, [changed])
     expect(plan.map((p) => p.pkg)).not.toContain("packages/sdk-next")
   }

@@ -18,8 +18,8 @@
 import path from "node:path"
 import os from "node:os"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { git, gitPath, flag, posix, originRepo } from "./lib"
-import { MAIN_BRANCH } from "./rules"
+import { git, gitPath, flag, posix, originRepo, exportIndex, exportCommit } from "./lib"
+import { MAIN_BRANCH, PROTECTED_PATHS, PROTECTED_GLOBS } from "./rules"
 import { guardPlan, ALWAYS_RUN } from "./affected-rules"
 import { HTTPAPI, HTTP_MODES } from "./affected"
 import { selectTests } from "./select-tests"
@@ -46,7 +46,11 @@ async function step(name: string, detail: string, cmd: string[], opts: StepOptio
     cwd: opts.cwd ?? repo,
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, FORCE_COLOR: "0" },
+    env: {
+      ...process.env,
+      FORCE_COLOR: "0",
+      GUARD_TYPESCRIPT: process.env.GUARD_TYPESCRIPT ?? require.resolve("typescript"),
+    },
   })
   let out = ""
   const read = async (stream: ReadableStream<Uint8Array>) => {
@@ -72,6 +76,51 @@ async function step(name: string, detail: string, cmd: string[], opts: StepOptio
   if (state === "ok")
     for (const l of out.split("\n")) if (l.includes("已按 Guard-Allow-Large 放行")) UI.sub(l.replace(/^ℹ\s*/, ""))
   return { state, out, code }
+}
+
+async function ruleCheck(detail: string, params: string[], base: string, files: string[]) {
+  const policy = await exportCommit(repo, base, ["script/guard"])
+  try {
+    const dir = path.join(policy.dir, "script/guard")
+    const baseline = path.join(dir, "baseline.json")
+    const result = await step("规则检查", detail, [
+      "bun",
+      path.join(dir, "check.ts"),
+      repo,
+      ...params,
+      "--previous-baseline",
+      baseline,
+    ])
+    if (result.state !== "ok") return
+    if (
+      !files.some(
+        (file) =>
+          PROTECTED_PATHS.some((prefix) => file.startsWith(prefix)) ||
+          PROTECTED_GLOBS.some((pattern) => pattern.test(file)),
+      )
+    )
+      return
+    const commit = flag(params, "--commit")
+    const snapshot = params.includes("--staged")
+      ? await exportIndex(repo)
+      : commit
+        ? await exportCommit(repo, commit)
+        : undefined
+    try {
+      await step("候选规则", detail, [
+        "bun",
+        path.join(snapshot?.dir ?? repo, "script/guard/check.ts"),
+        repo,
+        ...params,
+        "--previous-baseline",
+        baseline,
+      ])
+    } finally {
+      await snapshot?.cleanup()
+    }
+  } finally {
+    await policy.cleanup()
+  }
 }
 
 function saveLog(name: string, text: string) {
@@ -263,9 +312,7 @@ function testJobs(plans: Plan[]) {
     }
     const cwd = path.join(repo, plan.pkg)
     const ordinary = plan.tests.filter((t) => !HTTP_MODES.has(t))
-    const rel = plan.full ? [] : ordinary.map(
-      (t) => `./${posix(path.relative(cwd, path.join(repo, t)))}`,
-    )
+    const rel = plan.full ? [] : ordinary.map((t) => `./${posix(path.relative(cwd, path.join(repo, t)))}`)
     const jobs = [
       async () =>
         step(
@@ -279,10 +326,15 @@ function testJobs(plans: Plan[]) {
       ...(plan.full || ordinary.length ? jobs : []),
       ...plan.tests
         .filter((t) => HTTP_MODES.has(t))
-        .map((t) => () => step("HTTP API", t, [
-          "bun", "test", path.join(repo, HTTPAPI),
-          "--test-name-pattern", `^${HTTP_MODES.get(t)}$`,
-        ], { cwd: here })),
+        .map(
+          (t) => () =>
+            step(
+              "HTTP API",
+              t,
+              ["bun", "test", path.join(repo, HTTPAPI), "--test-name-pattern", `^${HTTP_MODES.get(t)}$`],
+              { cwd: here },
+            ),
+        ),
     ]
   })
   return { jobs, deferred }
@@ -348,15 +400,12 @@ async function push() {
   // 规则检查与选测试互不依赖，同时进行
   if (testing) syncMaps()
   const [, selection] = await Promise.all([
-    step("规则检查", `${since}..${sha.slice(0, 8)} · ${range.length} 个文件`, [
-      "bun",
-      path.join(here, "check.ts"),
-      repo,
-      "--commit",
-      sha,
-      "--changed-since",
+    ruleCheck(
+      `${since}..${sha.slice(0, 8)} · ${range.length} 个文件`,
+      ["--commit", sha, "--changed-since", base],
       base,
-    ]),
+      range,
+    ),
     testing ? planTests(range) : undefined,
   ])
 
@@ -406,24 +455,19 @@ async function push() {
 async function main() {
   if (tier === "commit") {
     const message = flag(args, "--message")
-    await step("规则检查", "暂存区", [
-      "bun",
-      path.join(here, "check.ts"),
-      repo,
-      "--staged",
-      ...(message ? ["--message", message] : []),
-    ])
+    const changed = git(repo, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD")
+    if (!changed.ok) throw new Error(changed.err)
+    await ruleCheck(
+      "暂存区",
+      ["--staged", ...(message ? ["--message", message] : [])],
+      "HEAD",
+      changed.out.split("\0").filter(Boolean),
+    )
   } else if (tier === "stop") {
     const files = (flag(args, "--files") ?? "").split(",").map(posix).filter(Boolean)
     if (!files.length) return 0
     const [, selection] = await Promise.all([
-      step("规则检查", `本会话 ${files.length} 个文件`, [
-        "bun",
-        path.join(here, "check.ts"),
-        repo,
-        "--files",
-        files.join(","),
-      ]),
+      ruleCheck(`本会话 ${files.length} 个文件`, ["--files", files.join(",")], "HEAD", files),
       testsMode === "off" ? undefined : planTests(files),
     ])
     if (!failures.length && selection) {

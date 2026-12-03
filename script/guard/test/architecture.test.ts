@@ -9,13 +9,17 @@ async function fixture(files: Record<string, string>) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-architecture-"))
   for (const name of ["schema", "core", "app", "tui", "opencode", "sdk/js"])
     await Bun.write(
+      path.join(dir, "packages", name, "tsconfig.json"),
+      JSON.stringify({ compilerOptions: { strict: true, noLib: true } }),
+    )
+  for (const name of ["schema", "core", "app", "tui", "opencode", "sdk/js"])
+    await Bun.write(
       path.join(dir, "packages", name, "package.json"),
       JSON.stringify({
         name: name === "sdk/js" ? "@opencode-ai/sdk" : `@opencode-ai/${name}`,
         exports: { "./*": "./src/*.ts" },
       }),
     )
-  for (const [file, source] of Object.entries(files)) await Bun.write(path.join(dir, file), source)
   const git = (...args: string[]) => {
     const result = Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe" })
     if (result.exitCode) throw new Error(result.stderr.toString())
@@ -24,6 +28,7 @@ async function fixture(files: Record<string, string>) {
   git("init", "-q")
   git("add", "-A")
   git("-c", "user.name=guard", "-c", "user.email=guard@example.test", "commit", "-qm", "base")
+  for (const [file, source] of Object.entries(files)) await Bun.write(path.join(dir, file), source)
   return {
     dir,
     git,
@@ -35,11 +40,16 @@ async function fixture(files: Record<string, string>) {
         stdout: "pipe",
         stderr: "pipe",
       })
-      const report: { violations: { rule: string }[] } = (await Bun.file(output).exists())
+      const report: { violations: { rule: string }[]; files?: number } = (await Bun.file(output).exists())
         ? await Bun.file(output).json()
         : { violations: [] }
+      if (args.includes("--write-baseline")) {
+        git("add", "packages", "script/guard/baseline.json")
+        git("-c", "user.name=guard", "-c", "user.email=guard@example.test", "commit", "-qm", "stock")
+      }
       return {
         code: process.exitCode,
+        files: report.files,
         rules: report.violations.map((entry) => entry.rule),
         error: process.stderr.toString(),
       }
@@ -49,6 +59,35 @@ async function fixture(files: Record<string, string>) {
 }
 
 describe("能力规则按绑定和语法结构判定", () => {
+  test("Effect 恢复的别名、转发和具名回调不能隐藏替代成功", async () => {
+    await using fx = await fixture({
+      "packages/core/src/bridge.ts":
+        'export { orElseSucceed as recover, catchTag as catchFailure, succeed as ok, fail as reject } from "effect/Effect"',
+      "packages/core/src/a.ts":
+        'import { recover, catchFailure, ok, reject } from "./bridge"; const fallback = () => ok(0); export const a = recover(task, () => 0); export const b = catchFailure(task, "Failure", fallback); export const c = catchFailure(task, "Failure", error => isTimeout(error) ? ok(0) : reject(error)); export const d = catchFailure(task, "Failure", error => isTimeout(error) ? reject(error) : reject(error))',
+    })
+    const result = await fx.run("--files", "packages/core/src/a.ts", "--syntax-only")
+    expect(result.rules.filter((rule) => rule === "fallback")).toHaveLength(3)
+    expect(result.code).toBe(1)
+  })
+
+  test("catch 内重新抛错和返回失败通道不属于替代成功", async () => {
+    await using fx = await fixture({
+      "packages/core/src/a.ts": [
+        'import { Effect, Schema } from "effect"; export async function a() { try { await work() } catch (error) { return Promise.reject(error) } }; export const b = task.catch(error => Promise.reject(error)); export const c = Effect.catch(task, error => Effect.fail(error))',
+        'class XxxError extends Schema.TaggedErrorClass<XxxError>()("XxxError", {}) {}',
+        "export function* d() { try { work() } catch (error) { return yield* Effect.fail(error) } }",
+        "export function* e() { try { work() } catch (error) { return yield* new XxxError({}) } }",
+      ].join("\n"),
+    })
+    expect((await fx.run()).rules).not.toContain("fallback")
+    await fx.write(
+      "packages/core/src/a.ts",
+      'import { Effect } from "effect"; export function* f() { try { work() } catch { return yield* Effect.succeed(0) } }',
+    )
+    expect((await fx.run()).rules).toContain("fallback")
+  })
+
   const cases = [
     ["packages/core/src/tool/a.ts", 'import { Effect as Fx } from "effect"; Fx["catchCause"](() => 1)', "tool-cause"],
     [
@@ -189,7 +228,7 @@ describe("能力规则按绑定和语法结构判定", () => {
   })
 })
 
-test("tsconfig 别名改变后重新检查未改动的消费者", async () => {
+test("tsconfig 变化保持完整架构图，语义选区仍只含改动源码", async () => {
   await using fx = await fixture({
     "packages/schema/tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@shared/*": ["./src/*"] } } }),
     "packages/schema/src/a.ts": 'export { value } from "@shared/value"',
@@ -203,8 +242,32 @@ test("tsconfig 别名改变后重新检查未改动的消费者", async () => {
   )
   fx.git("add", "-A")
   const result = await fx.run("--staged")
+  expect(result.files).toBe(0)
   expect(result.rules).toContain("B4-relative-escape")
   expect(result.code).toBe(1)
+})
+
+test("暂存区只检查改动文件，选中消费者仍使用暂存类型", async () => {
+  const file = "packages/core/src/types.ts"
+  const before = "export type Value = { label: string } | undefined"
+  await using fx = await fixture({
+    [file]: before,
+    "packages/core/src/session/read.ts":
+      'import type { Value } from "../types"; export const read = (value: Value) => value?.label',
+  })
+  await fx.run("--write-baseline")
+  await fx.write(file, "export type Value = { label: string }")
+  fx.git("add", file)
+  await fx.write(file, before)
+  const result = await fx.run("--staged")
+  expect(result.files).toBe(1)
+  expect(result.rules).not.toContain("unneeded-guards")
+  await fx.write(
+    "packages/core/src/session/read.ts",
+    'import type { Value } from "../types"; export const read = (value: Value) => value?.label; export const extra = 1',
+  )
+  fx.git("add", "packages/core/src/session/read.ts")
+  expect((await fx.run("--staged")).rules).toContain("unneeded-guards")
 })
 
 test("JavaScript 源码同样执行定时器限制", async () => {
@@ -243,7 +306,7 @@ test("历史依赖环逐边冻结，新增闭环失败", async () => {
   })
   await fx.run("--write-baseline")
   await fx.write("packages/core/src/b.ts", 'import { a } from "./a"; export const b = () => a')
-  expect((await fx.run()).rules).toContain("B10-dependency-cycle")
+  expect((await fx.run("--changed-since", "HEAD")).rules).toContain("B10-dependency-cycle")
 })
 
 test("无效比较引用和语法错误使分析失败", async () => {
@@ -260,7 +323,10 @@ test("结构化基线禁止移除、降版或用无效计数放行", async () =>
   await fx.write("previous.json", JSON.stringify(original))
   await fx.write("script/guard/baseline.json", JSON.stringify({ ...original, structured: null }))
   expect((await fx.run()).code).toBe(2)
-  await fx.write("script/guard/baseline.json", JSON.stringify({ ...original, counts: { "raw-timer": { file: "1" } } }))
+  await fx.write(
+    "script/guard/baseline.json",
+    JSON.stringify({ ...original, counts: { "B1-package-deps": { file: "1" } } }),
+  )
   expect((await fx.run()).code).toBe(2)
   await fx.write("script/guard/baseline.json", JSON.stringify({ ...original, version: 2 }))
   expect((await fx.run("--previous-baseline", path.join(fx.dir, "previous.json"))).rules).toContain(
@@ -280,6 +346,8 @@ test("提交快照复用已安装的外部 tsconfig，源码仍取自提交", as
     "node_modules/@tsconfig/bun/tsconfig.json",
     JSON.stringify({ compilerOptions: { verbatimModuleSyntax: true } }),
   )
+  fx.git("add", "-A")
+  fx.git("-c", "user.name=guard", "-c", "user.email=guard@example.test", "commit", "-qm", "snapshot")
   expect((await fx.run()).code).toBe(0)
   expect((await fx.run("--staged")).code).toBe(0)
   expect((await fx.run("--commit", "HEAD")).code).toBe(0)

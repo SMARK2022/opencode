@@ -5,6 +5,51 @@ import os from "node:os"
 import { mkdtemp, rm } from "node:fs/promises"
 import { git } from "../lib"
 
+const bash =
+  process.platform === "win32" ? path.resolve(git(import.meta.dir, "--exec-path").out, "../../../bin/bash.exe") : "bash"
+
+test("PR、push 和 preflight 均执行固定 policy 的规则脚本", async () => {
+  const workflow = YAML.parse(
+    await Bun.file(path.resolve(import.meta.dir, "../../../.github/workflows/guard.yml")).text(),
+  ) as {
+    jobs: { rules: { steps: { name?: string; run?: string }[] } }
+  }
+  const script = workflow.jobs.rules.steps.find((step) => step.name === "准备规则来源")?.run
+  if (!script) throw new Error("缺少规则来源步骤")
+  const dir = await mkdtemp(path.join(os.tmpdir(), "guard-trusted-workflow-"))
+  try {
+    expect(git(dir, "init", "-q").ok).toBe(true)
+    await Bun.write(path.join(dir, "script/guard/check.ts"), 'console.log("trusted-policy"); process.exit(1)')
+    await Bun.write(path.join(dir, ".github/workflows/guard.yml"), "name: fixture")
+    await Bun.write(path.join(dir, "node_modules/.keep"), "")
+    expect(git(dir, "add", "script", ".github").ok).toBe(true)
+    expect(git(dir, "-c", "user.name=guard", "-c", "user.email=guard@example.test", "commit", "-qm", "policy").ok).toBe(
+      true,
+    )
+    const policy = git(dir, "rev-parse", "HEAD").out
+    await Bun.write(path.join(dir, "script/guard/check.ts"), 'console.log("candidate-policy"); process.exit(0)')
+    for (const mode of ["pr", "push", "preflight"]) {
+      const result = Bun.spawnSync([bash, "--noprofile", "--norc", "-e", "-c", `${script}\nbun "$dir/check.ts"`], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          MODE: mode,
+          POLICY: policy,
+          GITHUB_WORKSPACE: dir,
+          RUNNER_TEMP: path.join(dir, mode),
+          GITHUB_OUTPUT: path.join(dir, "output"),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      expect(result.stdout.toString()).toContain("trusted-policy")
+      expect(result.exitCode).toBe(1)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () => {
   const file = path.resolve(import.meta.dir, "../../../.github/workflows/guard.yml")
   const workflow = YAML.parse(await Bun.file(file).text()) as {
@@ -24,7 +69,7 @@ test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () =>
     { WANT_TESTS: "", WANT_BENCH: "true", expected: 1 },
   ]
   for (const { expected, ...values } of cases) {
-    const result = Bun.spawnSync(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script!], {
+    const result = Bun.spawnSync([bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script!], {
       env: {
         ...process.env,
         PLAN: "success",
@@ -38,9 +83,7 @@ test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () =>
     })
     expect(result.exitCode).toBe(expected)
   }
-  const candidate = workflow.jobs.rules.steps.find(
-    (step) => step.name === "候选规则、自测与基线收紧",
-  )?.run
+  const candidate = workflow.jobs.rules.steps.find((step) => step.name === "候选规则、自测与基线收紧")?.run
   if (!candidate) throw new Error("缺少候选规则步骤")
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-candidate-"))
   try {
@@ -54,16 +97,18 @@ test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () =>
     const base = run("write-tree")
     const blob = run("hash-object", "-w", "input")
     const failures = ["full", "", "typecheck", "test", "git"]
-    const paths = [
-      "script/guard/test/workflow.test.ts",
-      "script/guard/check.ts",
-    ]
+    const paths = ["script/guard/test/workflow.test.ts", "script/guard/check.ts"]
     for (const [index, file] of paths.entries()) {
       run("read-tree", base)
       run("update-index", "--add", "--cacheinfo", `100644,${blob},${file}`)
       const tree = run("write-tree")
       for (const failure of index === 0 ? failures : ["full"]) {
-        const result = Bun.spawnSync(["bash", "-e", "-c", `
+        const result = Bun.spawnSync(
+          [
+            bash,
+            "-e",
+            "-c",
+            `
           git() { command git "\${@/HEAD/$TREE}"; }
           bun() {
             name=full
@@ -74,22 +119,24 @@ test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () =>
             [ "$FAILURE" != "$name" ]
           }
           ${candidate}
-        `], {
-          cwd: dir,
-          env: {
-            ...process.env,
-            POLICY: failure === "git" ? "missing-policy" : base,
-            TREE: tree,
-            FAILURE: failure,
-            DIR: dir,
+        `,
+          ],
+          {
+            cwd: dir,
+            env: {
+              ...process.env,
+              POLICY: failure === "git" ? "missing-policy" : base,
+              TREE: tree,
+              FAILURE: failure,
+              DIR: dir,
+            },
+            stdout: "pipe",
+            stderr: "pipe",
           },
-          stdout: "pipe",
-          stderr: "pipe",
-        })
+        )
         const full = index > 0
         expect(result.exitCode === 0).toBe(!failure || (!full && failure === "full"))
-        if (failure === "" || failure === "full")
-          expect(result.stdout.toString().includes("full")).toBe(full)
+        if (failure === "" || failure === "full") expect(result.stdout.toString().includes("full")).toBe(full)
       }
     }
   } finally {
@@ -110,7 +157,7 @@ test("规则检查复用提交规模理由，不再请求 GitHub 审批", async 
       for (const failure of ["0", "7"]) {
         const result = Bun.spawnSync(
           [
-            "bash",
+            bash,
             "--noprofile",
             "--norc",
             "-e",
@@ -146,13 +193,11 @@ test("规则检查复用提交规模理由，不再请求 GitHub 审批", async 
         )
         expect(result.exitCode).toBe(Number(failure))
         const checks = result.stdout.toString().trim().split("\n")
-        expect(checks).toHaveLength(failure === "7" || mode !== "pr" ? 1 : 2)
+        expect(checks).toHaveLength(1)
         for (const args of checks) {
           expect(args.includes("--no-trailer")).toBe(false)
           expect(args.includes("--allow-large")).toBe(false)
-          expect(args.includes("--previous-baseline")).toBe(
-            mode !== "pr" || args.includes("--quiet"),
-          )
+          expect(args.includes("--previous-baseline")).toBe(true)
         }
       }
     }

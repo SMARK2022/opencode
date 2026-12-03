@@ -62,18 +62,29 @@ export async function loadPackages(root: string) {
   return { byDir, byName, dirOf }
 }
 
-export type ImportRef = { spec: string; line: number; type: boolean; kind: "import" | "export" | "dynamic" | "require" | "import-type" }
+export type ImportRef = {
+  spec: string
+  line: number
+  type: boolean
+  kind: "import" | "export" | "dynamic" | "require" | "import-type"
+}
 
 // 用 TypeScript AST 收集全部模块引用。Bun.Transpiler.scanImports 会丢掉 import type 与 import("x").T。
 export function collectImports(file: string, text: string): ImportRef[] {
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const sf = ts.createSourceFile(
+    file,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  )
   const out: ImportRef[] = []
   let checker: import("typescript").TypeChecker | undefined
   const globalRequire = (node: Node) => {
     if (!checker) {
       const options = { noResolve: true, noLib: true, noEmit: true, allowJs: true }
       const host = ts.createCompilerHost(options)
-      host.getSourceFile = (name) => name === file ? sf : undefined
+      host.getSourceFile = (name) => (name === file ? sf : undefined)
       checker = ts.createProgram([file], options, host).getTypeChecker()
     }
     return !checker.getSymbolAtLocation(node)
@@ -95,8 +106,12 @@ export function collectImports(file: string, text: string): ImportRef[] {
       if (spec) out.push({ spec, line: lineOf(n), type: typeOnly, kind: "import" })
     } else if (ts.isExportDeclaration(n) && n.moduleSpecifier) {
       const spec = lit(n.moduleSpecifier)
-      const typeOnly = n.isTypeOnly || !!n.exportClause && ts.isNamedExports(n.exportClause) &&
-        n.exportClause.elements.length > 0 && n.exportClause.elements.every((entry) => entry.isTypeOnly)
+      const typeOnly =
+        n.isTypeOnly ||
+        (!!n.exportClause &&
+          ts.isNamedExports(n.exportClause) &&
+          n.exportClause.elements.length > 0 &&
+          n.exportClause.elements.every((entry) => entry.isTypeOnly))
       if (spec) out.push({ spec, line: lineOf(n), type: typeOnly, kind: "export" })
     } else if (ts.isImportEqualsDeclaration(n) && ts.isExternalModuleReference(n.moduleReference)) {
       const spec = lit(n.moduleReference.expression)
@@ -107,7 +122,8 @@ export function collectImports(file: string, text: string): ImportRef[] {
     } else if (ts.isCallExpression(n)) {
       const callee = n.expression
       const spec = lit(n.arguments[0])
-      if (spec && callee.kind === ts.SyntaxKind.ImportKeyword) out.push({ spec, line: lineOf(n), type: false, kind: "dynamic" })
+      if (spec && callee.kind === ts.SyntaxKind.ImportKeyword)
+        out.push({ spec, line: lineOf(n), type: false, kind: "dynamic" })
       if (spec && ts.isIdentifier(callee) && callee.text === "require" && globalRequire(callee))
         out.push({ spec, line: lineOf(n), type: false, kind: "require" })
     }
@@ -119,7 +135,13 @@ export function collectImports(file: string, text: string): ImportRef[] {
 
 // 纯转发模块：除注释外只有 `export ... from "..."`
 export function isPureForwarder(file: string, text: string) {
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const sf = ts.createSourceFile(
+    file,
+    text,
+    ts.ScriptTarget.Latest,
+    false,
+    file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  )
   return sf.statements.length > 0 && sf.statements.every((s) => ts.isExportDeclaration(s) && !!s.moduleSpecifier)
 }
 
@@ -140,16 +162,64 @@ export async function exportIndex(repo: string) {
   }
 }
 
+export function commitSources(repo: string, ref: string) {
+  const tree = git(repo, "ls-tree", "-r", "-z", ref)
+  if (!tree.ok) throw new Error(`git ls-tree ${ref} 失败：${tree.err}`)
+  const objects = new Map(
+    tree.out
+      .split("\0")
+      .filter(Boolean)
+      .flatMap((entry) => {
+        const at = entry.indexOf("\t")
+        const metadata = entry.slice(0, at).split(" ")
+        return metadata[1] === "blob" ? [[entry.slice(at + 1), metadata[2]] as const] : []
+      }),
+  )
+  const sources = new Map<string, string>()
+  return {
+    files: [...objects.keys()].filter((file) => !IGNORED_DIR.test(file)),
+    read(files: string[]) {
+      const pending = [...new Set(files)].filter((file) => objects.has(file) && !sources.has(file))
+      if (!pending.length) return sources
+      const result = Bun.spawnSync(["git", "-C", repo, "cat-file", "--batch"], {
+        stdin: Buffer.from(pending.map((file) => objects.get(file)).join("\n") + "\n"),
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      if (result.exitCode !== 0) throw new Error(`git cat-file 失败：${result.stderr.toString()}`)
+      let offset = 0
+      for (const file of pending) {
+        const end = result.stdout.indexOf(10, offset)
+        const size = Number(result.stdout.subarray(offset, end).toString().split(" ")[2])
+        // Git 的长度按字节计算，源码可能包含多字节字符。
+        sources.set(file, result.stdout.subarray(end + 1, end + 1 + size).toString())
+        offset = end + size + 2
+      }
+      return sources
+    },
+  }
+}
+
 // 把某个提交的树导出到临时目录（pre-push 检查 HEAD，而不是可能混有其他 Agent 改动的工作区）
-export async function exportCommit(repo: string, ref: string) {
+export async function exportCommit(repo: string, ref: string, paths: string[] = []) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-commit-"))
-  const archive = Bun.spawnSync(["git", "-C", repo, "archive", "--format=tar", ref], { stdout: "pipe", stderr: "pipe" })
-  if (archive.exitCode !== 0) throw new Error(`git archive ${ref} 失败：${archive.stderr.toString()}`)
-  const tar = Bun.spawnSync(["tar", "-x", "-C", dir], { stdin: archive.stdout, stderr: "pipe" })
-  if (tar.exitCode !== 0) throw new Error(`tar 解包失败：${tar.stderr.toString()}`)
-  return { dir, cleanup: () => rm(dir, { recursive: true, force: true }) }
+  const cleanup = () => rm(dir, { recursive: true, force: true })
+  try {
+    const archive = Bun.spawnSync(["git", "-C", repo, "archive", "--format=tar", ref, ...paths], {
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    if (archive.exitCode !== 0) throw new Error(`git archive ${ref} 失败：${archive.stderr.toString()}`)
+    const tar = Bun.spawnSync(["tar", "-x", "-C", dir], { stdin: archive.stdout, stderr: "pipe" })
+    if (tar.exitCode !== 0) throw new Error(`tar 解包失败：${tar.stderr.toString()}`)
+    return { dir, cleanup }
+  } catch (error) {
+    await cleanup()
+    throw error
+  }
 }
 
 export const isTestFile = (f: string) =>
-  /(^|\/)(test|tests|e2e|test-browser|__tests__|storybook|\.storybook)\//.test(f) || /\.(test|spec|stories)\.[cm]?[jt]sx?$/.test(f)
+  /(^|\/)(test|tests|e2e|test-browser|__tests__|storybook|\.storybook)\//.test(f) ||
+  /\.(test|spec|stories)\.[cm]?[jt]sx?$/.test(f)
 export const isSrcFile = (f: string) => /^packages\/.+\/src\//.test(f) && !isTestFile(f)

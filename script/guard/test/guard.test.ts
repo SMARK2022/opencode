@@ -22,29 +22,48 @@ async function fixture(files: Record<string, string>, opts: { extraPkgs?: Record
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-fixture-"))
   for (const [d, name] of Object.entries({ ...PKGS, ...opts.extraPkgs })) {
     await Bun.write(path.join(dir, "packages", d, "package.json"), JSON.stringify({ name }))
-    await Bun.write(path.join(dir, "packages", d, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, noLib: true } }))
+    await Bun.write(
+      path.join(dir, "packages", d, "tsconfig.json"),
+      JSON.stringify({ compilerOptions: { strict: true, noLib: true } }),
+    )
   }
-  for (const [f, text] of Object.entries(files)) await Bun.write(path.join(dir, f), text)
   const git = (...a: string[]) => Bun.spawnSync(["git", "-C", dir, ...a], { stdout: "pipe", stderr: "pipe" })
   git("init", "-q")
   git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A")
   git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+  for (const [f, text] of Object.entries(files)) await Bun.write(path.join(dir, f), text)
   return {
     dir,
     git,
     write: (f: string, text: string) => Bun.write(path.join(dir, f), text),
     run: async (...extra: string[]) => {
       const out = path.join(dir, ".guard.json")
-      const p = Bun.spawnSync(["bun", CHECK, dir, "--json", out, "--quiet", ...extra], { stdout: "pipe", stderr: "pipe" })
+      const p = Bun.spawnSync(["bun", CHECK, dir, "--json", out, "--quiet", ...extra], {
+        stdout: "pipe",
+        stderr: "pipe",
+      })
       const json = (await Bun.file(out).exists()) ? await Bun.file(out).json() : undefined
-      return { code: p.exitCode, rules: (json?.violations ?? []).map((v: { rule: string }) => v.rule) as string[], json, stderr: p.stderr.toString() }
+      if (extra.includes("--write-baseline")) {
+        git("add", "packages", "script/guard/baseline.json")
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "stock")
+      }
+      return {
+        code: p.exitCode,
+        rules: (json?.violations ?? []).map((v: { rule: string }) => v.rule) as string[],
+        json,
+        stderr: p.stderr.toString(),
+      }
     },
     cleanup: () => rm(dir, { recursive: true, force: true }),
     [Symbol.asyncDispose]: () => rm(dir, { recursive: true, force: true }),
   }
 }
 
-async function expectRules(files: Record<string, string>, rules: string[], opts?: { extraPkgs?: Record<string, string> }) {
+async function expectRules(
+  files: Record<string, string>,
+  rules: string[],
+  opts?: { extraPkgs?: Record<string, string> },
+) {
   const fx = await fixture(files, opts)
   const r = await fx.run()
   await fx.cleanup()
@@ -70,34 +89,59 @@ describe("依赖矩阵 B1：值、类型、动态、re-export、require、import
       expect(r.code).toBe(1)
     })
   test("protocol 依赖 schema → 通过", async () => {
-    const r = await expectRules({ "packages/protocol/src/a.ts": `import { s } from "@opencode-ai/schema/x"\nexport const p = s` }, [])
+    const r = await expectRules(
+      { "packages/protocol/src/a.ts": `import { s } from "@opencode-ai/schema/x"\nexport const p = s` },
+      [],
+    )
     expect(r.code).toBe(0)
   })
 })
 
 describe("B2 界面包只能使用 core 的登记叶子入口", () => {
   test("app → core/util/flock（同目录的宿主能力）→ 失败", () =>
-    expectRules({ "packages/app/src/a.ts": `import { lock } from "@opencode-ai/core/util/flock"\nexport const l = lock` }, ["B2-core-entry"]))
+    expectRules(
+      { "packages/app/src/a.ts": `import { lock } from "@opencode-ai/core/util/flock"\nexport const l = lock` },
+      ["B2-core-entry"],
+    ))
   test("app → core/util/path → 通过", () =>
     expectRules({ "packages/app/src/a.ts": `import { p } from "@opencode-ai/core/util/path"\nexport const q = p` }, []))
   test("tui → core/session/part-view → 失败", () =>
-    expectRules({ "packages/tui/src/a.ts": `import { v } from "@opencode-ai/core/session/part-view"\nexport const w = v` }, ["B2-core-entry"]))
+    expectRules(
+      { "packages/tui/src/a.ts": `import { v } from "@opencode-ai/core/session/part-view"\nexport const w = v` },
+      ["B2-core-entry"],
+    ))
 })
 
 describe("B3–B7 包内边界", () => {
   test("core 新代码引用 ./v1 → 失败", () =>
-    expectRules({ "packages/core/src/session/a.ts": `import { x } from "../v1/session/x"\nexport const y = x` }, ["B3-core-v1"]))
+    expectRules({ "packages/core/src/session/a.ts": `import { x } from "../v1/session/x"\nexport const y = x` }, [
+      "B3-core-v1",
+    ]))
   test("相对路径读取另一个包的 txt 资产 → 失败", () =>
-    expectRules({ "packages/tui/src/a.ts": `import p from "../../core/src/prompt.txt"\nexport const q = p` }, ["B4-relative-escape"]))
+    expectRules({ "packages/tui/src/a.ts": `import p from "../../core/src/prompt.txt"\nexport const q = p` }, [
+      "B4-relative-escape",
+    ]))
   test("server handler 导入 drizzle-orm → 失败", () =>
-    expectRules({ "packages/server/src/handlers/a.ts": `import { eq } from "drizzle-orm"\nexport const e = eq` }, ["B5-server-storage"]))
+    expectRules({ "packages/server/src/handlers/a.ts": `import { eq } from "drizzle-orm"\nexport const e = eq` }, [
+      "B5-server-storage",
+    ]))
   test("renderer 引用 main 实现 → 失败", () =>
-    expectRules({ "packages/desktop/src/renderer/a.ts": `import { w } from "../main/windows"\nexport const v = w` }, ["B6-desktop-zones"]))
+    expectRules({ "packages/desktop/src/renderer/a.ts": `import { w } from "../main/windows"\nexport const v = w` }, [
+      "B6-desktop-zones",
+    ]))
   test("renderer 以类型方式引用 preload/types → 通过", () =>
-    expectRules({ "packages/desktop/src/renderer/a.ts": `import type { Api } from "../preload/types"\nexport type A = Api` }, []))
+    expectRules(
+      { "packages/desktop/src/renderer/a.ts": `import type { Api } from "../preload/types"\nexport type A = Api` },
+      [],
+    ))
   test("生产代码引用测试 fixture → 失败", () =>
-    expectRules({ "packages/core/src/a.ts": `import { f } from "../test/fixture/f"\nexport const g = f` }, ["B7-prod-imports-test"]))
-  test("未登记的新包 → 失败", () => expectRules({ "packages/newpkg/src/a.ts": `export const a = 1` }, ["B0-unregistered-package"], { extraPkgs: { newpkg: "@opencode-ai/newpkg" } }))
+    expectRules({ "packages/core/src/a.ts": `import { f } from "../test/fixture/f"\nexport const g = f` }, [
+      "B7-prod-imports-test",
+    ]))
+  test("未登记的新包 → 失败", () =>
+    expectRules({ "packages/newpkg/src/a.ts": `export const a = 1` }, ["B0-unregistered-package"], {
+      extraPkgs: { newpkg: "@opencode-ai/newpkg" },
+    }))
 })
 
 describe("能力与写法棘轮", () => {
@@ -106,60 +150,215 @@ describe("能力与写法棘轮", () => {
   test("tui/src/util/signal.ts 是登记的调度入口 → 通过", () =>
     expectRules({ "packages/tui/src/util/signal.ts": `export const t = (f: () => void) => setTimeout(f, 10)` }, []))
   test("Solid async effect → 失败", () =>
-    expectRules({ "packages/tui/src/a.tsx": `import { createEffect } from "solid-js"\ncreateEffect(async () => {})` }, ["solid-async-effect"]))
+    expectRules({ "packages/tui/src/a.tsx": `import { createEffect } from "solid-js"\ncreateEffect(async () => {})` }, [
+      "solid-async-effect",
+    ]))
   test("测试里 new Function 执行源码 → 失败", () =>
     expectRules({ "packages/tui/test/a.test.ts": `const f = new Function("return 1")\nf()` }, ["test-source-exec"]))
   test("历史型注释 → 失败；说明约束的中文注释 → 通过", async () => {
     await expectRules({ "packages/core/src/a.ts": `// #263：这里先这样处理\nexport const a = 1` }, ["history-comment"])
-    const result = await expectRules({ "packages/core/src/a.ts": `// 名称缺省时显示为匿名，与 TUI 占位文案保持一致\nexport const label = (n: string | undefined) => n ?? "anonymous"` }, ["defensive-check"])
+    const result = await expectRules(
+      {
+        "packages/core/src/a.ts": `// 名称缺省时显示为匿名，与 TUI 占位文案保持一致\nexport const label = (n: string | undefined) => n ?? "anonymous"`,
+      },
+      [],
+    )
     expect(result.rules).not.toContain("history-comment")
   })
-  test("新增 defensive-check 阻断提交", async () => {
-    const r = await expectRules({ "packages/core/src/a.ts": `export const f = (a?: { b?: number }) => a?.b ?? 0` }, ["defensive-check"])
-    expect(r.code).toBe(1)
+  test("新增合法的可选值检查通过", async () => {
+    const r = await expectRules({ "packages/core/src/a.ts": `export const f = (a?: { b?: number }) => a?.b ?? 0` }, [])
+    expect(r.code).toBe(0)
   })
-  test("fallback 默认阻断", () => expectRules({
-    "packages/core/src/a.ts": "export function a() { try { return 1 } catch { return 0 } }",
-  }, ["fallback"]))
+  test("fallback 默认阻断", () =>
+    expectRules(
+      {
+        "packages/core/src/a.ts": "export function a() { try { return 1 } catch { return 0 } }",
+      },
+      ["fallback"],
+    ))
+  test("没有判空语法的恒等断言也进入类型硬门禁", () =>
+    expectRules(
+      {
+        "packages/core/src/a.ts": "export const value = (n: number) => n as number",
+      },
+      ["unneeded-guards"],
+    ))
 })
 
 test("暂存区的类型变化默认触发 unneeded-guards，未暂存修复不影响结果", async () => {
   const file = "packages/core/src/a.ts"
   const source = "export const a = (x: { value: number } | undefined) => x?.value\n"
   await using fx = await fixture({ [file]: source })
-  await fx.write("script/guard/baseline.json", JSON.stringify({
-    version: 2, generatedAt: "", counts: { "defensive-check": { [file]: 1 } }, forwarders: [],
-  }))
+  await fx.write(
+    "script/guard/baseline.json",
+    JSON.stringify({
+      version: 2,
+      generatedAt: "",
+      counts: {},
+      forwarders: [],
+    }),
+  )
   await fx.write(file, source.replace(" | undefined", ""))
   fx.git("add", "-A")
   await fx.write(file, source)
   const result = await fx.run("--staged")
   expect(result.rules).toContain("unneeded-guards")
   expect(result.code).toBe(1)
-  expect(result.json.notes.join()).toContain("?.  类型为 { value: number; }，不可能为空")
+  expect(result.json.notes.join()).toContain("?.  类型为 { value: number; }")
 })
 
 describe("基线：按边登记，只减不增", () => {
-  test("仅首次登记新增规则，不能移除后重建", async () => {
+  test("保护路径提交需要独立 Guard-Change 理由，规模理由不代替规则理由", async () => {
     await using fx = await fixture({})
     await fx.run("--write-baseline")
-    const baseline = await Bun.file(path.join(fx.dir, "script/guard/baseline.json")).json()
-    const previous = path.join(fx.dir, "previous.json")
-    const legacy = structuredClone(baseline)
-    delete legacy.counts["unneeded-guards"]
-    await Bun.write(previous, JSON.stringify(legacy))
-    await fx.write("script/guard/baseline.json", JSON.stringify({ ...baseline, counts: { "unneeded-guards": { "packages/core/src/a.ts": 1 } } }))
-    expect((await fx.run("--previous-baseline", previous)).code).toBe(0)
-    await Bun.write(previous, JSON.stringify(baseline))
-    expect((await fx.run("--previous-baseline", previous)).rules).toContain("C2-baseline-raised")
-    await fx.write("script/guard/baseline.json", JSON.stringify(legacy))
-    expect((await fx.run("--previous-baseline", previous)).code).toBe(2)
+    await fx.write("script/guard/rules.ts", "export const rules = []")
+    fx.git("add", "script/guard/rules.ts")
+    const message = path.join(fx.dir, "message.txt")
+    await Bun.write(message, "chore: rules\n\nGuard-Allow-Large: approved size")
+    expect((await fx.run("--staged", "--message", message)).rules).toContain("guard-change")
+    await Bun.write(message, "chore: rules\n\nGuard-Change: approved rules")
+    expect((await fx.run("--staged", "--message", message)).code).toBe(0)
+    fx.git("reset", "--", "script/guard/rules.ts")
+    await fx.write(".opencode/skills/example/SKILL.md", "# Example")
+    fx.git("add", ".opencode/skills/example/SKILL.md")
+    await Bun.write(message, "chore: prompt")
+    expect((await fx.run("--staged", "--message", message)).code).toBe(0)
   })
-  test("已登记的违规放行；同一文件换个目标新增违规 → 失败", async () => {
-    const fx = await fixture({ "packages/schema/src/a.ts": `import { a } from "@opencode-ai/core/x"\nexport const b = a` })
+
+  test("提交范围不追溯历史规则声明", async () => {
+    await using fx = await fixture({})
+    await fx.run("--write-baseline")
+    await fx.write("script/guard/rules.ts", "export const rules = []")
+    fx.git("add", "script/guard/rules.ts")
+    fx.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "rules\n\nGuard-Change: initial rules")
+    const base = fx.git("rev-parse", "HEAD").stdout.toString().trim()
+    fx.git("mv", "script/guard/rules.ts", "rules.ts")
+    fx.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "move")
+    expect((await fx.run("--commit", "HEAD", "--changed-since", base)).rules).not.toContain("guard-change")
+  })
+
+  test("存量类型违规继承，inventory 展示原始发现，轻量反馈不能冒充暂存检查", async () => {
+    const file = "packages/core/src/a.ts"
+    await using fx = await fixture({ [file]: "export const read = (value: { label: string }) => value?.label" })
     await fx.run("--write-baseline")
     expect((await fx.run()).code).toBe(0)
-    await fx.write("packages/schema/src/a.ts", `import { a } from "@opencode-ai/core/x"\nimport { c } from "@opencode-ai/core/y"\nexport const b = [a, c]`)
+    const inventory = await fx.run("--inventory")
+    expect(inventory.json.mode).toBe("inventory")
+    expect(inventory.rules).toContain("unneeded-guards")
+    expect((await fx.run("--files", file, "--syntax-only")).json.mode).toBe("feedback")
+    expect((await fx.run("--staged", "--files", file, "--syntax-only")).code).toBe(2)
+  })
+
+  test("违规表达式格式与行偏移不变身份，新增副本仍失败", async () => {
+    const file = "packages/core/src/a.ts"
+    await using fx = await fixture({ [file]: "export const start = () => setTimeout(work, 1)" })
+    await fx.run("--write-baseline")
+    await fx.write(file, "\nexport const start = () => setTimeout(\n/* schedule */ work, 1\n)")
+    expect((await fx.run()).code).toBe(0)
+    await fx.write(file, "export const start = () => { setTimeout(work, 1); setTimeout(work, 1) }")
+    expect((await fx.run()).rules).toContain("raw-timer")
+  })
+
+  test("错误处理的日志编辑与跨文件搬移保留额度，复制仍失败", async () => {
+    const from = "packages/core/src/z.ts"
+    const to = "packages/core/src/a.ts"
+    const source =
+      'export function run() { try { work() } catch(e) { console.log("old"); return 0 } }; export const ignore = () => task.catch(() => {})'
+    await using fx = await fixture({ [from]: source })
+    await fx.run("--write-baseline")
+    await fx.write(from, source.replace('"old"', '"new"'))
+    expect((await fx.run("--files", from, "--syntax-only")).code).toBe(0)
+    fx.git("mv", from, to)
+    expect((await fx.run("--files", `${from},${to}`, "--syntax-only")).code).toBe(0)
+    await fx.write(from, source)
+    const result = await fx.run("--files", `${from},${to}`, "--syntax-only")
+    expect(result.rules).toContain("fallback")
+    expect(result.rules).toContain("swallow")
+    expect(
+      result.json.violations
+        .filter((v: { rule: string }) => ["fallback", "swallow"].includes(v.rule))
+        .map((v: { file: string }) => v.file),
+    ).toEqual([to, to])
+  })
+
+  test("历史注释和类型禁用注释不能等量替换", async () => {
+    const file = "packages/core/src/a.ts"
+    await using fx = await fixture({
+      [file]: "export const before = 1\n// #517 old\n// @ts-ignore old\nexport const value = 1",
+    })
+    await fx.run("--write-baseline")
+    await fx.write(file, "export const before = 1\r\n// #517 old\r\n// @ts-ignore old\r\nexport const value = 1")
+    expect((await fx.run("--files", file, "--syntax-only")).code).toBe(0)
+    await fx.write(file, "export const before = 1\n// #518 new\n// @ts-ignore new\nexport const value = 1")
+    const result = await fx.run()
+    expect(result.rules).toContain("history-comment")
+    expect(result.rules).toContain("type-escape")
+  })
+
+  test("工作流正则违规也不能等量替换", async () => {
+    const file = ".github/workflows/fixture.yml"
+    await using fx = await fixture({ [file]: "steps:\n  - run: bun test --timeout 30000\n" })
+    await fx.run("--write-baseline")
+    fx.git("add", file)
+    fx.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "workflow")
+    await fx.write(file, "steps:\n  - run: bun test --timeout 40000\n")
+    expect((await fx.run()).rules).toContain("ci-timeout")
+  })
+
+  test("一个函数减少复杂度不能抵消另一个函数增加", async () => {
+    const file = "packages/core/src/a.ts"
+    const fn = (name: string, n: number) =>
+      `export function ${name}(x: number) { ${Array.from({ length: n }, (_, i) => `if (x === ${i}) return ${i};`).join("\n")} }`
+    await using fx = await fixture({ [file]: fn("a", 11) + "\n" + fn("b", 9) })
+    await fx.run("--write-baseline")
+    await fx.write(file, fn("a", 9) + "\n" + fn("b", 11))
+    const result = await fx.run()
+    expect(result.rules).toContain("cc-excess")
+    expect(result.code).toBe(1)
+  })
+
+  test("删除另一个类的方法不能转移函数复杂度额度", async () => {
+    const file = "packages/core/src/a.ts"
+    const method = (name: string, n: number) =>
+      `export class ${name} { run(x: number) { ${Array.from({ length: n }, (_, i) => `if (x === ${i}) return ${i};`).join("\n")} } }`
+    await using fx = await fixture({ [file]: method("A", 11) + "\n" + method("B", 9) })
+    await fx.run("--write-baseline")
+    await fx.write(file, method("B", 11))
+    expect((await fx.run()).rules).toContain("cc-excess")
+  })
+
+  test("同文件删除旧违规不能兑换另一处新增违规", async () => {
+    const file = "packages/core/src/a.ts"
+    await using fx = await fixture({ [file]: "export const start = () => setTimeout(work, 1)" })
+    await fx.run("--write-baseline")
+    await fx.write(file, "export const start = () => setInterval(work, 1)")
+    const result = await fx.run("--changed-since", "HEAD")
+    expect(result.code).toBe(1)
+    expect(result.rules).toContain("raw-timer")
+  })
+
+  test("基线只持久化架构允许项，不保存发生类计数", async () => {
+    await using fx = await fixture({
+      "packages/schema/src/a.ts": 'export { a } from "@opencode-ai/core/x"',
+      "packages/core/src/a.ts": "export const start = () => setTimeout(work, 1)",
+    })
+    await fx.run("--write-baseline")
+    const baseline = await Bun.file(path.join(fx.dir, "script/guard/baseline.json")).json()
+    expect(baseline.counts["B1-package-deps"]).toBeDefined()
+    expect(baseline.counts["unneeded-guards"]).toBeUndefined()
+    expect(baseline.counts["defensive-check"]).toBeUndefined()
+    expect(baseline.structured["raw-timer"]).toBeUndefined()
+  })
+  test("已登记的违规放行；同一文件换个目标新增违规 → 失败", async () => {
+    const fx = await fixture({
+      "packages/schema/src/a.ts": `import { a } from "@opencode-ai/core/x"\nexport const b = a`,
+    })
+    await fx.run("--write-baseline")
+    expect((await fx.run()).code).toBe(0)
+    await fx.write(
+      "packages/schema/src/a.ts",
+      `import { a } from "@opencode-ai/core/x"\nimport { c } from "@opencode-ai/core/y"\nexport const b = [a, c]`,
+    )
     const r = await fx.run()
     expect(r.code).toBe(1)
     expect(r.json.violations[0].key).toContain("@opencode-ai/core/y")
@@ -168,16 +367,26 @@ describe("基线：按边登记，只减不增", () => {
   test("已登记的纯转发模块长出实现 → 失败", async () => {
     const fx = await fixture({ "packages/opencode/src/compat.ts": `export { a } from "@opencode-ai/core/x"\n` })
     await fx.run("--write-baseline")
-    await fx.write("packages/opencode/src/compat.ts", `export { a } from "@opencode-ai/core/x"\nexport const patched = 1\n`)
+    await fx.write(
+      "packages/opencode/src/compat.ts",
+      `export { a } from "@opencode-ai/core/x"\nexport const patched = 1\n`,
+    )
     expect((await fx.run()).rules).toContain("F1-forwarder-lock")
     await fx.cleanup()
   })
-  test("PR 抬高基线 → C2 失败", async () => {
-    const fx = await fixture({ "packages/core/src/a.ts": `export const a = 1` })
+  test("候选基线收紧立即生效，抬高由 C2 阻断", async () => {
+    const file = "packages/schema/src/a.ts"
+    const fx = await fixture({ [file]: 'export { a } from "@opencode-ai/core/x"' })
     await fx.run("--write-baseline")
     const prev = path.join(fx.dir, "prev.json")
     await Bun.write(prev, await Bun.file(path.join(fx.dir, "script/guard/baseline.json")).text())
-    await fx.write("packages/core/src/a.ts", `export const t = () => setTimeout(() => {}, 1)`)
+    const baseline = await Bun.file(prev).json()
+    await fx.write(
+      "script/guard/baseline.json",
+      JSON.stringify({ ...baseline, counts: { ...baseline.counts, "B1-package-deps": {} } }),
+    )
+    expect((await fx.run("--baseline", prev, "--previous-baseline", prev)).rules).toContain("B1-package-deps")
+    await fx.write(file, 'export { a } from "@opencode-ai/core/x"; export { b } from "@opencode-ai/core/y"')
     await fx.run("--write-baseline")
     expect((await fx.run("--previous-baseline", prev)).rules).toContain("C2-baseline-raised")
     await fx.cleanup()
@@ -201,7 +410,8 @@ describe("暂存区模式检查即将提交的内容", () => {
 })
 
 describe("改动规模：按提交计，不读基线", () => {
-  const body = (n: number, tag = "v") => Array.from({ length: n }, (_, i) => `export const ${tag}${i} = ${i}`).join("\n") + "\n"
+  const body = (n: number, tag = "v") =>
+    Array.from({ length: n }, (_, i) => `export const ${tag}${i} = ${i}`).join("\n") + "\n"
   const msg = async (fx: { dir: string }, text: string) => {
     const f = path.join(fx.dir, ".msg")
     await Bun.write(f, text)
@@ -216,7 +426,11 @@ describe("改动规模：按提交计，不读基线", () => {
     const blocked = await fx.run("--staged", "--message", await msg(fx, "feat: 大功能"))
     expect(blocked.rules).toContain("change-size")
     expect(blocked.code).toBe(1)
-    const allowed = await fx.run("--staged", "--message", await msg(fx, "feat: 大功能\n\nGuard-Allow-Large: 会话分组是一个整体"))
+    const allowed = await fx.run(
+      "--staged",
+      "--message",
+      await msg(fx, "feat: 大功能\n\nGuard-Allow-Large: 会话分组是一个整体"),
+    )
     expect(allowed.code).toBe(0)
     expect(allowed.json.notes.join()).toContain("会话分组是一个整体")
     expect((await fx.run("--staged")).rules).not.toContain("change-size")
@@ -237,20 +451,27 @@ describe("改动规模：按提交计，不读基线", () => {
     await fx.cleanup()
   })
 
-  test("只有一个导入方的小新文件 → 失败；两个导入方或只被入口转出 → 通过", async () => {
-    const fx = await fixture({ "packages/core/src/a.ts": `export const a = 1\n`, "packages/core/src/b.ts": `export const b = 2\n` })
+  test("只有一个导入方的小新文件 → 失败；两个导入方 → 通过", async () => {
+    const fx = await fixture({
+      "packages/core/src/a.ts": `export const a = 1\n`,
+      "packages/core/src/b.ts": `export const b = 2\n`,
+    })
     await fx.run("--write-baseline")
     await fx.write("packages/core/src/helper.ts", `export const twice = (n: number) => n * 2\n`)
     await fx.write("packages/core/src/a.ts", `import { twice } from "./helper"\nexport const a = twice(1)\n`)
     fx.git("add", "-A")
     const one = await fx.run("--staged", "--message", await msg(fx, "refactor"))
     expect(one.rules).toContain("tiny-module")
-    expect(one.json.violations.find((v: { rule: string }) => v.rule === "tiny-module").key).toContain("packages/core/src/a.ts")
+    expect(one.json.violations.find((v: { rule: string }) => v.rule === "tiny-module").key).toContain(
+      "packages/core/src/a.ts",
+    )
     await fx.write("packages/core/src/b.ts", `import { twice } from "./helper"\nexport const b = twice(2)\n`)
     fx.git("add", "-A")
     expect((await fx.run("--staged", "--message", await msg(fx, "refactor"))).rules).not.toContain("tiny-module")
     await fx.cleanup()
+  })
 
+  test("小新文件只被目录入口转出 → 通过", async () => {
     const barrel = await fixture({ "packages/core/src/a.ts": `export const a = 1\n` })
     await barrel.run("--write-baseline")
     await barrel.write("packages/core/src/util/helper.ts", `export const twice = (n: number) => n * 2\n`)
@@ -258,14 +479,23 @@ describe("改动规模：按提交计，不读基线", () => {
     barrel.git("add", "-A")
     expect((await barrel.run("--staged", "--message", await msg(barrel, "feat"))).rules).not.toContain("tiny-module")
     await barrel.cleanup()
+  })
 
-    // handlers.ts 逐个导入 handlers/*：沿用目录登记约定的新文件不算拆碎
-    const registry = await fixture({ "packages/server/src/handlers.ts": `import { a } from "./handlers/a"\nexport const all = [a]\n`, "packages/server/src/handlers/a.ts": body(50) })
+  test("目录聚合器登记同类小新文件 → 通过", async () => {
+    const registry = await fixture({
+      "packages/server/src/handlers.ts": `import { a } from "./handlers/a"\nexport const all = [a]\n`,
+      "packages/server/src/handlers/a.ts": body(50),
+    })
     await registry.run("--write-baseline")
     await registry.write("packages/server/src/handlers/b.ts", `export const b = 1\n`)
-    await registry.write("packages/server/src/handlers.ts", `import { a } from "./handlers/a"\nimport { b } from "./handlers/b"\nexport const all = [a, b]\n`)
+    await registry.write(
+      "packages/server/src/handlers.ts",
+      `import { a } from "./handlers/a"\nimport { b } from "./handlers/b"\nexport const all = [a, b]\n`,
+    )
     registry.git("add", "-A")
-    expect((await registry.run("--staged", "--message", await msg(registry, "feat"))).rules).not.toContain("tiny-module")
+    expect((await registry.run("--staged", "--message", await msg(registry, "feat"))).rules).not.toContain(
+      "tiny-module",
+    )
     await registry.cleanup()
   })
 
@@ -283,7 +513,11 @@ describe("改动规模：按提交计，不读基线", () => {
     await commit("packages/core/src/f1.ts", body(320, "x"), "feat: 一\n\nGuard-Allow-Large: 已确认")
     await commit("packages/core/src/f2.ts", body(320, "y"), "feat: 二")
     const r = await fx.run("--commit", "HEAD", "--changed-since", base)
-    expect(r.json.violations.filter((v: { rule: string }) => v.rule === "change-size").map((v: { key: string }) => v.key.split(" ")[1])).toEqual(["feat:"])
+    expect(
+      r.json.violations
+        .filter((v: { rule: string }) => v.rule === "change-size")
+        .map((v: { key: string }) => v.key.split(" ")[1]),
+    ).toEqual(["feat:"])
     expect(r.json.violations.find((v: { rule: string }) => v.rule === "change-size").key).toContain("二")
     const strict = await fx.run("--commit", "HEAD", "--changed-since", base, "--no-trailer")
     expect(strict.json.violations.filter((v: { rule: string }) => v.rule === "change-size").length).toBe(2)

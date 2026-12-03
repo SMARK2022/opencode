@@ -1,6 +1,6 @@
 name: guard
 # 机械门禁的 CI 侧：plan 根据改动决定测试平台和是否运行 A/B 基准。
-# PR 按目标分支规则检查。
+# 所有模式按固定 policy 检查。
 #   workflow_dispatch 本地 pre-push 固定待推送的 SHA 和比较基准，在线上运行该计划。
 #   push dev1-smark   规则与契约仍验证；相同输入已有成功 preflight 时，复用平台测试和基准结果。
 #
@@ -96,12 +96,9 @@ jobs:
           PLATFORMS: ${{ inputs.platforms }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          dir=script/guard
-          if [ "$MODE" = pr ]; then
-            mkdir -p "$RUNNER_TEMP/policy"
-            git archive "$POLICY" script/guard | tar -x -C "$RUNNER_TEMP/policy"
-            dir="$RUNNER_TEMP/policy/script/guard"
-          fi
+          mkdir -p "$RUNNER_TEMP/policy"
+          git archive "$POLICY" script/guard | tar -x -C "$RUNNER_TEMP/policy"
+          dir="$RUNNER_TEMP/policy/script/guard"
           bun "$dir/ci.ts" plan --base "$BASE" --platforms "$PLATFORMS"
 
   rules:
@@ -116,20 +113,16 @@ jobs:
       - uses: ./.github/actions/setup-bun
         with:
           install-flags: --frozen-lockfile
-      # PR 用目标分支上的规则、基线与脚本：PR 自己改 script/guard 不能放宽对自己的检查
+      # 候选提交使用比较前已落地的规则，规则变更另走候选自测。
       - name: 准备规则来源
         id: src
         env:
           MODE: ${{ needs.plan.outputs.mode }}
           POLICY: ${{ needs.plan.outputs.policy }}
         run: |
-          dir="$GITHUB_WORKSPACE/script/guard"
-          if [ "$MODE" = pr ]; then
-            mkdir -p "$RUNNER_TEMP/base"
-            git archive "$POLICY" script/guard .github/workflows/guard.yml | tar -x -C "$RUNNER_TEMP/base"
-            ln -s "$GITHUB_WORKSPACE/node_modules" "$RUNNER_TEMP/base/node_modules"
-            dir="$RUNNER_TEMP/base/script/guard"
-          fi
+          mkdir -p "$RUNNER_TEMP/base"
+          git archive "$POLICY" script/guard .github/workflows/guard.yml | tar -x -C "$RUNNER_TEMP/base"
+          dir="$RUNNER_TEMP/base/script/guard"
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
       - name: 规则检查
         env:
@@ -138,18 +131,9 @@ jobs:
           BASE: ${{ needs.plan.outputs.base }}
           DIR: ${{ steps.src.outputs.dir }}
         run: |
-          extra=()
-          if [ "$MODE" != pr ] &&
-            git cat-file -e "$BASE:script/guard/baseline.json" 2>/dev/null; then
-            git show "$BASE:script/guard/baseline.json" > "$RUNNER_TEMP/prev-baseline.json"
-            extra+=(--previous-baseline "$RUNNER_TEMP/prev-baseline.json")
-          fi
-          bun "$DIR/check.ts" . --commit HEAD --changed-since "$BASE" --baseline "$DIR/baseline.json" "${extra[@]}" \
+          bun "$DIR/check.ts" . --commit HEAD --changed-since "$BASE" \
+            --previous-baseline "$DIR/baseline.json" \
             --annotate --diff-base "$BASE" --json guard.json --markdown "$GITHUB_STEP_SUMMARY"
-          if [ "$MODE" = pr ]; then
-            bun "$DIR/check.ts" . --commit HEAD --changed-since "$BASE" \
-              "${extra[@]}" --baseline script/guard/baseline.json --previous-baseline "$DIR/baseline.json" --quiet
-          fi
       - name: 契约与打包边界测试
         if: success() || failure()
         env:
@@ -157,9 +141,10 @@ jobs:
           DIR: ${{ steps.src.outputs.dir }}
         run: bun "$DIR/gate.ts" contracts
       - name: 候选规则、自测与基线收紧
-        if: (success() || failure()) && needs.plan.outputs.mode == 'pr' && needs.plan.outputs.protected == 'true'
+        if: (success() || failure()) && needs.plan.outputs.protected == 'true'
         env:
           POLICY: ${{ needs.plan.outputs.policy }}
+          BASE: ${{ needs.plan.outputs.base }}
           GUARD_TYPESCRIPT: ${{ github.workspace }}/node_modules/typescript
           DIR: ${{ steps.src.outputs.dir }}
         run: |
@@ -174,7 +159,8 @@ jobs:
             ':!script/guard/test' \
             ':!script/guard/README.md')
           if [ -n "$changed" ]; then
-            bun script/guard/check.ts . --commit HEAD --previous-baseline "$DIR/baseline.json" --quiet
+            bun script/guard/check.ts . --commit HEAD --changed-since "$BASE" \
+              --previous-baseline "$DIR/baseline.json" --quiet
           fi
       - name: 上传规则报告
         if: always()
@@ -348,7 +334,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }} # 只用来下载覆盖率图（release guard-coverage-map）
           GUARD_TYPESCRIPT: ${{ github.workspace }}/node_modules/typescript
-        run: bun script/guard/gate.ts suites --since "${{ needs.plan.outputs.base }}"
+          POLICY: ${{ needs.plan.outputs.policy }}
+          BASE: ${{ needs.plan.outputs.base }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/policy"
+          git archive "$POLICY" script/guard | tar -x -C "$RUNNER_TEMP/policy"
+          bun "$RUNNER_TEMP/policy/script/guard/gate.ts" suites --since "$BASE"
       - name: 上传门禁失败日志
         if: failure() && steps.gate.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

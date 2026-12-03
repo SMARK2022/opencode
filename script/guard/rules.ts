@@ -138,11 +138,30 @@ export type Ratchet = {
   packages?: RegExp
   only?: RegExp
   exclude?: RegExp
-  pattern: RegExp
+  pattern?: RegExp
   fix: string
 }
 
 const BUSINESS = /^packages\/(core|opencode)\/src\/(session|tool|permission)\//
+export const VALIDATION_SCOPE = /^packages\/(?:(core|opencode)\/src\/(session|tool|permission)\/|tui\/src\/)/
+export const SEMANTIC_RULES: Record<string, { level: Level; fix: string }> = {
+  "no-impossible-branch": {
+    level: "error",
+    fix: "同一条件已在提前退出路径中排除。删除后续不可达的防御分支。",
+  },
+  "no-presentation-roundtrip": {
+    level: "error",
+    fix: "内部展示文本不得再解析为业务数据。保留结构化结果，在最终展示处格式化。",
+  },
+  "boundary-only-validation": {
+    level: "error",
+    fix: "业务层禁止重新解码 unknown。把原始输入解码放回实际边界，向消费者提供明确领域类型。",
+  },
+  "normalization-owner-only": {
+    level: "error",
+    fix: "配置默认值归声明该字段的 Config/Schema 所有。消费者使用已规范化的字段。",
+  },
+}
 
 export const RATCHETS: Ratchet[] = [
   // 生命周期与能力入口
@@ -160,7 +179,6 @@ export const RATCHETS: Ratchet[] = [
     scope: "src",
     packages: RUNTIME,
     exclude: /^packages\/tui\/src\/util\/signal\.ts$/,
-    pattern: /\b(setTimeout|setInterval|setImmediate|queueMicrotask|requestAnimationFrame|requestIdleCallback)\s*\(/g,
     fix: "裸定时器是时序补丁。用 Effect.sleep/Schedule 绑定 scope；TUI 用 util/signal 中的具名调度。",
   },
   {
@@ -188,7 +206,6 @@ export const RATCHETS: Ratchet[] = [
     scope: "src",
     exclude:
       /^packages\/(core\/src\/effect\/runtime|opencode\/src\/acp\/service|opencode\/src\/effect\/app-runtime|opencode\/src\/effect\/run-service|stats\/core\/src\/runtime)\.ts$/,
-    pattern: /\bManagedRuntime\.make\b/g,
     fix: "业务代码禁止创建 ManagedRuntime。通过 AppRuntime / runtime façade 执行，或在登记的装配入口声明。",
   },
   {
@@ -196,7 +213,6 @@ export const RATCHETS: Ratchet[] = [
     level: "error",
     scope: "src",
     only: BUSINESS,
-    pattern: /\bEffect\.run(Promise|Fork|Sync|PromiseExit|SyncExit|Callback)\b/g,
     fix: "业务目录不直接启动 Effect 执行器。走已有 runtime façade 或 EffectBridge。",
   },
   {
@@ -220,7 +236,6 @@ export const RATCHETS: Ratchet[] = [
     level: "error",
     scope: "src",
     only: /^packages\/[^/]+\/src\/tool\//,
-    pattern: /\bEffect\.(catchCause|catchCauseIf|catchAllCause|ignoreCause)\b/g,
     fix: "工具叶子只处理声明的类型错误；中断与 defect 交给执行器。",
   },
   {
@@ -237,7 +252,6 @@ export const RATCHETS: Ratchet[] = [
     scope: "src",
     only: /^packages\/schema\/src\//,
     exclude: /\/v1\//,
-    pattern: /\bSchema\.(Any|mutable)\b/g,
     fix: "当前契约禁止 Schema.Any / Schema.mutable。外部数据用 Unknown 并在边界解码。",
   },
   {
@@ -245,16 +259,20 @@ export const RATCHETS: Ratchet[] = [
     level: "error",
     scope: "src",
     packages: /^packages\/(tui|app|ui|session-ui|desktop|enterprise)\//,
-    pattern: /\bcreate(Effect|RenderEffect|Memo|Computed)\(\s*(on\([^)]*?,\s*)?async\b/g,
     fix: "响应式计算保持同步。异步读取用 createResource，写操作放进具名 action。",
   },
   // 错误处理与类型
   {
+    id: "fallback",
+    level: "error",
+    scope: "src",
+    packages: RUNTIME,
+    fix: "catch 后返回替代成功值。将恢复策略放回实际契约所有者，普通消费者传播失败。",
+  },
+  {
     id: "swallow",
     level: "error",
     scope: "all",
-    pattern:
-      /catch\s*(\([^)]*\))?\s*\{\s*\}|\.catch\(\s*\(\s*\w*\s*\)\s*=>\s*(\{\s*\}|undefined|null|void 0)\s*\)|Effect\.ignore\b|Effect\.catch\w*\(\s*\(\)\s*=>\s*Effect\.(void|succeed)/g,
     fix: "吞错把失败伪装成成功。返回类型化错误，或让失败沿调用链传播。",
   },
   {
@@ -283,7 +301,6 @@ export const RATCHETS: Ratchet[] = [
     id: "test-sleep",
     level: "error",
     scope: "test",
-    pattern: /\b(Effect\.sleep|Bun\.sleep|sleep|setTimeout|setInterval)\s*\(/g,
     fix: "固定等待会在慢机器上随机失败。用 pollWithTimeout / awaitWithTimeout / Deferred / TestClock。",
   },
   {
@@ -344,14 +361,9 @@ export const SHAPE_RULES: Record<string, { level: Level; fix: string }> = {
     fix: "同步 IO / spawnSync 会阻塞整个事件循环。改用 Effect FileSystem / ChildProcessSpawner 的异步接口。",
   },
   "poll-loop": { level: "error", fix: "循环里 sleep 轮询。改为订阅事件、Deferred 或 Stream。" },
-  "defensive-check": {
-    level: "error",
-    fix: "新增的 ?. / ?? / === undefined。类型已保证非空时删除。",
-  },
-  fallback: { level: "error", fix: "catch 后返回替代值 = 第二条成功路径。确属契约才保留。" },
   "unneeded-guards": {
     level: "error",
-    fix: "类型已保证非空，新增判空超过基线。删除重复检查后再提交。",
+    fix: "类型已保证结果。删除重复校验或恒等转换，让内部代码直接消费上游契约。",
   },
   "await-in-loop": {
     level: "warn",
@@ -363,11 +375,21 @@ export const SHAPE_RULES: Record<string, { level: Level; fix: string }> = {
 // 阈值取自本 fork 的历史：src 非测试代码单个提交净增 p90≈290 行；>2000 行的文件上游只有 8 个。
 // 超出时由人放行：提交信息里写一行 `Guard-Allow-Large: 理由`，带这行的 git commit 在 OpenCode 里会弹出确认。
 export const ALLOW_LARGE_TRAILER = "Guard-Allow-Large"
+export const GUARD_CHANGE_TRAILER = "Guard-Change"
+export const isGuardPath = (file: string) =>
+  file.startsWith("script/guard/") ||
+  file === ".opencode/plugins/guard.ts" ||
+  file.startsWith(".husky/") ||
+  /^\.github\/workflows\/guard[^/]*\.yml$/.test(file)
 export const CHANGE_BUDGET = 300 // 单个提交：src 非测试代码净增行数（新文件同样计入）
 export const BIG_FILE_LINES = 2000 // 超过这个行数的文件……
 export const BIG_FILE_GROWTH = 100 // ……单个提交里最多净增这么多行
 export const TINY_MODULE_LINES = 40 // 新文件少于这么多有效行且只有一个导入方 → 合并回去
 export const OTHER_RULES: Record<string, { level: Level; fix: string }> = {
+  "guard-change": {
+    level: "error",
+    fix: `受保护规则变更必须写明 ${GUARD_CHANGE_TRAILER}: 理由，沿用仓库既有权限审批策略。规模放行不代替规则变更声明。`,
+  },
   "change-size": {
     level: "error",
     fix: `单个提交净增超过 ${CHANGE_BUDGET} 行。拆成几个各自完整的提交；确属一个整体时，在提交信息里写 \`${ALLOW_LARGE_TRAILER}: 理由\` 交给人确认。`,

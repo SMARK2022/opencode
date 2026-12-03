@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { Glob } from "bun"
 import path from "node:path"
 import os from "node:os"
 import { mkdtemp, readdir, rm } from "node:fs/promises"
@@ -190,6 +191,22 @@ test("gate reports early failures before the output tail and keeps each suite lo
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-failure-summary-"))
   try {
     expect(Bun.spawnSync(["git", "init", "-q", dir]).exitCode).toBe(0)
+    await installPolicy(dir)
+    expect(Bun.spawnSync(["git", "-C", dir, "add", "script/guard"]).exitCode).toBe(0)
+    expect(
+      Bun.spawnSync([
+        "git",
+        "-C",
+        dir,
+        "-c",
+        "user.name=guard",
+        "-c",
+        "user.email=guard@example.test",
+        "commit",
+        "-qm",
+        "policy",
+      ]).exitCode,
+    ).toBe(0)
     const pkg = path.join(dir, "packages/llm")
     const other = path.join(dir, "packages/plugin")
     await Bun.write(
@@ -244,6 +261,8 @@ test("parallel gates keep their selected test plans isolated and remove temporar
   try {
     const git = (...args: string[]) => Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe" })
     expect(git("init", "-q").exitCode).toBe(0)
+    await installPolicy(dir)
+    expect(git("add", "script/guard").exitCode).toBe(0)
     expect(
       git("-c", "user.name=guard", "-c", "user.email=guard@example.test", "commit", "--allow-empty", "-qm", "fixture")
         .exitCode,
@@ -329,7 +348,6 @@ test("leak checks respect suite ownership and concurrent cleanup", async () => {
   }
 })
 
-
 async function leakRun(source: string) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-leak-test-"))
   try {
@@ -384,6 +402,25 @@ describe("资源泄漏在整轮测试结束时判定", () => {
   })
 })
 
+async function installPolicy(dir: string) {
+  const source = path.resolve(import.meta.dir, "..")
+  for await (const file of new Glob("**/*.ts").scan(source)) {
+    if (file.replaceAll("\\", "/").startsWith("test/")) continue
+    await Bun.write(path.join(dir, "script/guard", file), Bun.file(path.join(source, file)))
+  }
+  await Bun.write(
+    path.join(dir, "script/guard/baseline.json"),
+    JSON.stringify({
+      version: 3,
+      generatedAt: "",
+      counts: {},
+      structured: {},
+      forwarders: [],
+      forwarderTargets: {},
+    }),
+  )
+}
+
 async function gateRepo(files: Record<string, string>) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-push-test-"))
   const git = (...args: string[]) => Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe" })
@@ -394,18 +431,47 @@ async function gateRepo(files: Record<string, string>) {
     return git("rev-parse", "HEAD").stdout.toString().trim()
   }
   git("init", "-q")
+  await installPolicy(dir)
+  for (const pkg of new Set(Object.keys(files).flatMap((file) => file.match(/^packages\/([^/]+)\//)?.[1] ?? [])))
+    await Bun.write(
+      path.join(dir, "packages", pkg, "tsconfig.json"),
+      JSON.stringify({ compilerOptions: { strict: true, noLib: true } }),
+    )
   await commit(files)
   const push = (env: Record<string, string>, ...args: string[]) => {
-    const result = Bun.spawnSync([process.execPath, path.resolve(import.meta.dir, "../gate.ts"), "push", ...args], {
+    const result = Bun.spawnSync([process.execPath, path.join(dir, "script/guard/gate.ts"), "push", ...args], {
       cwd: dir,
-      env: { ...process.env, GITHUB_ACTIONS: "false", GUARD_MAP_SYNC: "off", ...env },
+      env: {
+        ...process.env,
+        GITHUB_ACTIONS: "false",
+        GUARD_MAP_SYNC: "off",
+        GUARD_TYPESCRIPT: require.resolve("typescript"),
+        ...env,
+      },
       stdout: "pipe",
       stderr: "pipe",
     })
-    return { code: result.exitCode, output: result.stdout.toString() + result.stderr.toString() }
+    return {
+      code: result.exitCode,
+      output: result.stdout.toString() + result.stderr.toString(),
+    }
   }
   return { dir, commit, push, [Symbol.asyncDispose]: () => rm(dir, { recursive: true, force: true }) }
 }
+
+test("候选检查脚本不能为同一提交里的违规放行", async () => {
+  await using repo = await gateRepo({
+    "packages/core/package.json": JSON.stringify({ name: "@opencode-ai/core" }),
+    "packages/core/src/value.ts": "export const value = 1",
+  })
+  await repo.commit({
+    "script/guard/check.ts": "process.exit(0)",
+    "packages/core/src/value.ts": "export const value = () => setTimeout(work, 1)",
+  })
+  const result = repo.push({ GUARD_TESTS: "off", GUARD_PREFLIGHT: "off" }, "--since", "HEAD~1")
+  expect(result.code).toBe(1)
+  expect(result.output).toContain("raw-timer")
+})
 
 test("同一提交与基准通过一次后，再次 push 直接跳过；GUARD_TESTS=off 只提示", async () => {
   await using repo = await gateRepo({ "README.md": "fixture\n" })

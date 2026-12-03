@@ -11,8 +11,9 @@ export function graph(
   sources: Map<string, string>,
   dependencies = root,
   parse?: string[],
+  available: Iterable<string> = sources.keys(),
 ) {
-  const files = new Set(sources.keys())
+  const files = new Set(available)
   const configurations = new Map<string, CompilerOptions>()
   const cache = ts.createModuleResolutionCache(root, (file) => file)
   const dependencyPath = (file: string) => {
@@ -52,65 +53,62 @@ export function graph(
       ]),
     ].find((candidate) => files.has(candidate))
   }
-  const edges: Edge[] = (parse ?? [...sources.keys()]).flatMap((file) =>
-    collectImports(file, sources.get(file) ?? "").map((ref) => {
-      const config = options(file)
-      const aliases = Object.entries(config.paths ?? {})
-        .filter(([key]) => patternValue(key, ref.spec) !== undefined)
-        .sort(([a], [b]) => patternOrder(a, b))
-      const pkg = [...packages.byName.values()]
-        .filter((pkg) => ref.spec === pkg.name || ref.spec.startsWith(`${pkg.name}/`))
-        .sort((a, b) => b.name.length - a.name.length)[0]
-      const local = ref.spec.startsWith(".") || ref.spec.startsWith("#") || aliases.length > 0 || !!pkg
-      const resolve = () => {
-        for (const [key, values] of aliases) {
-          const base = config.baseUrl ?? (typeof config.pathsBasePath === "string" ? config.pathsBasePath : root)
-          for (const value of values) {
-            const candidate = posix(
-              path.relative(root, path.resolve(base, value.replaceAll("*", patternValue(key, ref.spec)!))),
-            )
-            const target = existing(candidate)
-            if (target) return target
-          }
-        }
-        if (pkg && pkg.json.exports !== undefined) {
-          const subpath = ref.spec === pkg.name ? "." : `./${ref.spec.slice(pkg.name.length + 1)}`
-          const value = pkg.json.exports
-          const nested =
-            value &&
-            typeof value === "object" &&
-            !Array.isArray(value) &&
-            Object.keys(value).some((key) => key.startsWith("."))
-          const entries = nested ? Object.entries(value) : [[".", value]]
-          const match = entries
-            .filter(([key]) => patternValue(key as string, subpath) !== undefined)
-            .sort(([a], [b]) => patternOrder(a as string, b as string))[0]
-          if (!match) return
-          const conditions = new Set([
-            ...(ref.type ? ["types"] : []),
-            "bun",
-            "node",
-            ...(config.customConditions ?? []),
-            ref.kind === "require" ? "require" : "import",
-          ])
-          const target = exportTarget(match[1], conditions)
-          if (!target) return
-          const candidate = pjoin(
-            "packages",
-            pkg.dir,
-            target.replaceAll("*", patternValue(match[0] as string, subpath)!),
+  const resolve = (file: string, ref: Pick<ImportRef, "spec" | "type" | "kind">) => {
+    const config = options(file)
+    const aliases = Object.entries(config.paths ?? {})
+      .filter(([key]) => patternValue(key, ref.spec) !== undefined)
+      .sort(([a], [b]) => patternOrder(a, b))
+    const pkg = [...packages.byName.values()]
+      .filter((pkg) => ref.spec === pkg.name || ref.spec.startsWith(`${pkg.name}/`))
+      .sort((a, b) => b.name.length - a.name.length)[0]
+    const local = ref.spec.startsWith(".") || ref.spec.startsWith("#") || aliases.length > 0 || !!pkg
+    const target = () => {
+      for (const [key, values] of aliases) {
+        const base = config.baseUrl ?? (typeof config.pathsBasePath === "string" ? config.pathsBasePath : root)
+        for (const value of values) {
+          const candidate = posix(
+            path.relative(root, path.resolve(base, value.replaceAll("*", patternValue(key, ref.spec)!))),
           )
-          return existing(candidate) ?? candidate
-        }
-        const found = ts.resolveModuleName(ref.spec, path.join(root, file), config, ts.sys, cache).resolvedModule
-        if (found) return posix(path.relative(root, found.resolvedFileName))
-        if (ref.spec.startsWith(".")) {
-          const candidate = pjoin(path.posix.dirname(file), ref.spec)
-          return existing(candidate) ?? candidate
+          const target = existing(candidate)
+          if (target) return target
         }
       }
-      return { ...ref, file, local, target: resolve() }
-    }),
+      if (pkg && pkg.json.exports !== undefined) {
+        const subpath = ref.spec === pkg.name ? "." : `./${ref.spec.slice(pkg.name.length + 1)}`
+        const value = pkg.json.exports
+        const nested =
+          value &&
+          typeof value === "object" &&
+          !Array.isArray(value) &&
+          Object.keys(value).some((key) => key.startsWith("."))
+        const entries = nested ? Object.entries(value) : [[".", value]]
+        const match = entries
+          .filter(([key]) => patternValue(key as string, subpath) !== undefined)
+          .sort(([a], [b]) => patternOrder(a as string, b as string))[0]
+        if (!match) return
+        const conditions = new Set([
+          ...(ref.type ? ["types"] : []),
+          "bun",
+          "node",
+          ...(config.customConditions ?? []),
+          ref.kind === "require" ? "require" : "import",
+        ])
+        const target = exportTarget(match[1], conditions)
+        if (!target) return
+        const candidate = pjoin("packages", pkg.dir, target.replaceAll("*", patternValue(match[0] as string, subpath)!))
+        return existing(candidate) ?? candidate
+      }
+      const found = ts.resolveModuleName(ref.spec, path.join(root, file), config, ts.sys, cache).resolvedModule
+      if (found) return posix(path.relative(root, found.resolvedFileName))
+      if (ref.spec.startsWith(".")) {
+        const candidate = pjoin(path.posix.dirname(file), ref.spec)
+        return existing(candidate) ?? candidate
+      }
+    }
+    return { local, target: target() }
+  }
+  const edges: Edge[] = (parse ?? [...sources.keys()]).flatMap((file) =>
+    collectImports(file, sources.get(file) ?? "").map((ref) => ({ ...ref, file, ...resolve(file, ref) })),
   )
   const transpilers = new Map<string, Bun.Transpiler>()
   let runtime: Edge[] | undefined
@@ -128,6 +126,7 @@ export function graph(
     }))
   return {
     edges,
+    resolve,
     get cycles() {
       return cyclicEdges(emitted(), files)
     },

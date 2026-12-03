@@ -1,21 +1,19 @@
 import type { Node, Program, SourceFile, TypeChecker } from "typescript"
 import { ts } from "./lib"
+import { identify, functionIdentity, isFunction, type Hit } from "./identity"
 
-export const SYNTAX_RULES = new Set([
-  "raw-timer",
-  "runtime-create",
-  "effect-run-business",
-  "tool-cause",
-  "schema-any",
-  "solid-async-effect",
-  "swallow",
-  "test-sleep",
-])
-
-export function syntax(sources: Map<string, string>, edges: { file: string; spec: string; target?: string }[] = []) {
+export function syntax(
+  sources: Map<string, string>,
+  edges: { file: string; spec: string; target?: string }[] = [],
+  access?: {
+    read(file: string): string | undefined
+    resolve(file: string, spec: string, kind: "import" | "require"): string | undefined
+  },
+) {
   const options = {
     noResolve: true,
     noLib: true,
+    types: [],
     noEmit: true,
     allowJs: true,
     target: ts.ScriptTarget.Latest,
@@ -26,6 +24,7 @@ export function syntax(sources: Map<string, string>, edges: { file: string; spec
   const targets = new Map(
     edges.filter((edge) => edge.target).map((edge) => [edge.file + "\0" + edge.spec, edge.target!]),
   )
+  const text = (file: string) => sources.get(file) ?? access?.read(file)
 
   function context(file: string) {
     const saved = contexts.get(file)
@@ -34,10 +33,11 @@ export function syntax(sources: Map<string, string>, edges: { file: string; spec
       contexts.set(file, saved)
       return saved
     }
-    if (!sources.has(file)) throw new Error(`未载入源码：${file}`)
+    const content = text(file)
+    if (content === undefined) throw new Error(`未载入源码：${file}`)
     const host = ts.createCompilerHost(options, true)
     host.fileExists = (name) => name === file
-    host.readFile = (name) => (name === file ? sources.get(file) : undefined)
+    host.readFile = (name) => (name === file ? content : undefined)
     const program = ts.createProgram([file], options, host)
     const source = program.getSourceFile(file)
     if (!source) throw new Error(`未载入源码：${file}`)
@@ -56,8 +56,13 @@ export function syntax(sources: Map<string, string>, edges: { file: string; spec
   }
 
   function moduleOrigin(node: Node, spec: string) {
-    const target = targets.get(node.getSourceFile().fileName + "\0" + spec)
-    return target && sources.has(target) ? ["local", target] : moduleName(spec)
+    const file = node.getSourceFile().fileName
+    const kind =
+      ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "require"
+        ? "require"
+        : "import"
+    const target = targets.get(file + "\0" + spec) ?? access?.resolve(file, spec, kind)
+    return target && text(target) !== undefined ? ["local", target] : moduleName(spec)
   }
 
   function member(base: string[] | undefined, name: string, seen: Set<Node>): string[] | undefined {
@@ -224,15 +229,87 @@ export function syntax(sources: Map<string, string>, edges: { file: string; spec
     return false
   }
 
-  return (file: string) => {
+  function returnsSuccess(
+    value: Node | undefined,
+    effectOnly = false,
+    seen = new Set<Node>(),
+    result = false,
+  ): boolean {
+    const node = unwrap(value)
+    if (!node || seen.has(node)) return false
+    const visited = new Set(seen).add(node)
+    if (
+      ts.isArrowFunction(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isFunctionDeclaration(node) ||
+      ts.isMethodDeclaration(node)
+    ) {
+      if (result) return !effectOnly
+      return !!node.body && returnsSuccess(node.body, effectOnly, visited, !ts.isBlock(node.body))
+    }
+    if (ts.isBlock(node)) {
+      const scan = (child: Node): boolean => {
+        if (ts.isFunctionLike(child)) return false
+        if (ts.isReturnStatement(child)) return returnsSuccess(child.expression, effectOnly, visited, true)
+        return ts.forEachChild(child, scan) ?? false
+      }
+      return ts.forEachChild(node, scan) ?? false
+    }
+    if (!result && ts.isObjectLiteralExpression(node))
+      return node.properties.some((property) =>
+        returnsSuccess(ts.isPropertyAssignment(property) ? property.initializer : property, effectOnly, visited),
+      )
+    if (ts.isIdentifier(node)) {
+      for (const declaration of checker(node).getSymbolAtLocation(node)?.declarations ?? []) {
+        if (ts.isVariableDeclaration(declaration) && declaration.initializer)
+          return returnsSuccess(declaration.initializer, effectOnly, visited, result)
+        if (ts.isFunctionDeclaration(declaration)) return returnsSuccess(declaration, effectOnly, visited, result)
+      }
+    }
+    if (!result) return false
+    if (ts.isYieldExpression(node)) return returnsSuccess(node.expression, true, visited, true)
+    if (ts.isConditionalExpression(node))
+      return (
+        returnsSuccess(node.whenTrue, effectOnly, visited, true) ||
+        returnsSuccess(node.whenFalse, effectOnly, visited, true)
+      )
+    if (ts.isVoidExpression(node)) return false
+    const name = origin(ts.isCallExpression(node) ? node.expression : node)?.join("/")
+    if (/^(global\/Promise\/reject|effect\/Effect\/(fail\w*|die\w*|interrupt))$/.test(name ?? "")) return false
+    if (!effectOnly) return !(checker(node).getTypeAtLocation(node).flags & ts.TypeFlags.Never)
+    if (/^effect\/Effect\/(succeed|void)$/.test(name ?? "")) return true
+    return (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "pipe" &&
+      returnsSuccess(node.expression.expression, true, visited, true)
+    )
+  }
+
+  return (file: string, enabled?: ReadonlySet<string>) => {
     const current = context(file)
     const source = current.source
     const diagnostic = current.program.getSyntacticDiagnostics(source)[0]
     if (diagnostic) throw new Error(`${file}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}`)
-    const hits = new Map<string, number[]>()
+    const hits = new Map<string, Hit[]>()
+    const names = new Map<string, number>()
+    const positions = new Map<string, number>()
+    let owner = ""
     const hit = (rule: string, node: Node) => {
+      if (enabled && !enabled.has(rule)) return
       const lines = hits.get(rule) ?? []
-      lines.push(source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1)
+      if (rule === "fallback" || rule === "swallow") {
+        const key = `${rule}/${owner}`
+        const ordinal = positions.get(key) ?? 0
+        positions.set(key, ordinal + 1)
+        lines.push({
+          line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1,
+          identity: `${owner}/${ordinal}`,
+        })
+        hits.set(rule, lines)
+        return
+      }
+      lines.push(identify(node))
       hits.set(rule, lines)
     }
     const capability = (name: string | undefined, node: Node) => {
@@ -257,6 +334,8 @@ export function syntax(sources: Map<string, string>, edges: { file: string; spec
         hit("test-sleep", node)
     }
     const visit = (node: Node) => {
+      const parent = owner
+      if (node === source || isFunction(node)) owner = functionIdentity(node, owner, names)
       if (ts.isCallExpression(node)) {
         const name = origin(node.expression)?.join("/")
         capability(name, node)
@@ -270,12 +349,25 @@ export function syntax(sources: Map<string, string>, edges: { file: string; spec
           hit("swallow", node)
         if (/^effect\/Effect\/catch\w*$/.test(name ?? "") && emptyEffectCallback(node.arguments[0], origin))
           hit("swallow", node)
+        if (
+          name === "effect/Effect/orElseSucceed" ||
+          (/^effect\/Effect\/(catch\w*|orElse\w*)$/.test(name ?? "") && returnsSuccess(node.arguments.at(-1), true)) ||
+          (ts.isPropertyAccessExpression(node.expression) &&
+            node.expression.name.text === "catch" &&
+            returnsSuccess(node.arguments[0]))
+        )
+          hit("fallback", node)
       }
       if (ts.isCatchClause(node) && node.block.statements.length === 0) hit("swallow", node)
-      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      if (ts.isCatchClause(node) && returnsSuccess(node.block)) hit("fallback", node)
+      if (
+        (!enabled || enabled.has("schema-any")) &&
+        (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+      ) {
         if (origin(node)?.join("/") === "effect/Schema/Any") hit("schema-any", node)
       }
       if (
+        (!enabled || enabled.has("schema-any")) &&
         ts.isIdentifier(node) &&
         !ts.isImportSpecifier(node.parent) &&
         origin(node)?.join("/") === "effect/Schema/Any"
@@ -298,6 +390,7 @@ export function syntax(sources: Map<string, string>, edges: { file: string; spec
         }
       }
       ts.forEachChild(node, visit)
+      owner = parent
     }
     visit(source)
     return hits

@@ -8,11 +8,7 @@ import { guardPlan, closure, ALWAYS_RUN, FULL_RATIO } from "./affected-rules"
 
 export const TEST_FILE = /[._](test|spec)\.[cm]?[jt]sx?$/
 export const HTTPAPI = "script/guard/httpapi.test.js"
-export const HTTP_MODES = new Map(
-  ["coverage", "auth", "effect"].map(
-    (mode) => [`${HTTPAPI}#${mode}`, mode],
-  ),
-)
+export const HTTP_MODES = new Map(["coverage", "auth", "effect"].map((mode) => [`${HTTPAPI}#${mode}`, mode]))
 export type TestPlan = {
   pkg: string
   mode: "full" | "files"
@@ -26,7 +22,7 @@ export async function planAffected(repo: string, changed: string[]) {
 
   const pkgs = await loadPackages(repo)
   const files = await listFiles(repo, "packages/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}")
-  files.push(...await listFiles(repo, HTTPAPI))
+  files.push(...(await listFiles(repo, HTTPAPI)))
   const sources = new Map<string, string>()
   for (const file of files) sources.set(file, await Bun.file(path.join(repo, file)).text())
   const imports = Map.groupBy(graph(repo, pkgs, sources).edges, (edge) => edge.file)
@@ -45,8 +41,7 @@ export async function planAffected(repo: string, changed: string[]) {
     }
 
   // 独立 sdk-next 套件与 Playwright E2E 不进主线门禁；它们的源码仍参与依赖分析。
-  for (const test of HTTP_MODES.keys())
-    link(reverse, HTTPAPI, test)
+  for (const test of HTTP_MODES.keys()) link(reverse, HTTPAPI, test)
   const tests = [
     ...files.filter((f) => TEST_FILE.test(f) && policy.suite(f)),
     ...(sources.has(HTTPAPI) ? HTTP_MODES.keys() : []),
@@ -67,8 +62,7 @@ export async function planAffected(repo: string, changed: string[]) {
   }
 
   const suites = Map.groupBy(tests, (test) => {
-    const dir = HTTP_MODES.has(test)
-      ? "opencode" : pkgs.dirOf(test)
+    const dir = HTTP_MODES.has(test) ? "opencode" : pkgs.dirOf(test)
     if (!dir) throw new Error("测试没有所属工作区包：" + test)
     return dir
   })
@@ -80,14 +74,12 @@ export async function planAffected(repo: string, changed: string[]) {
 
     // 主线按文件选测，保留包的 bun test 参数。cli 已有 Bun 测试，但没有声明 test 脚本。
     const script = pkgs.byDir.get(dir)?.json.scripts?.test ?? (dir === "cli" ? "bun test" : "")
-    if (!/^bun test(?: --(?:only-failures|timeout(?:=| )\d+))*$/.test(script))
-      throw new Error("主线包需要可按文件执行的 bun test 入口：packages/" + dir)
     plan.push({
       pkg: "packages/" + dir,
       mode: whole ? "full" : "files",
       tests: whole ? all.sort() : picked.sort(),
       reason: full.get(dir) ?? (whole ? "包级输入或全量" : "import 图反向闭包"),
-      command: script.split(/\s+/),
+      command: testCommand("packages/" + dir, script),
     })
   }
 
@@ -101,18 +93,25 @@ export async function planAffected(repo: string, changed: string[]) {
       mode: "files",
       tests,
       reason: "Guard 规则自身测试",
-      command: ["bun", "test"],
+      command: testCommand(
+        "script/guard",
+        (await Bun.file(path.join(repo, "script/guard/package.json")).json()).scripts.test,
+      ),
     })
   }
 
   // 本次测试实际会加载的包：计划内的包与契约包，加上它们依赖的全部包（工作区有改动时据此判断能否在本地验证）
-  const inputs = [
-    ...closure(dependencies, [...plan.map((p) => p.pkg.replace(/^packages\//, "")), ...policy.contracts]),
-  ].filter((dir) => pkgs.byDir.has(dir))
+  const inputs = [...closure(dependencies, [...plan.map((p) => p.pkg.replace(/^packages\//, "")), ...policy.contracts])]
+    .filter((dir) => pkgs.byDir.has(dir))
     .map((dir) => "packages/" + dir)
-  if (plan.flatMap((p) => p.tests).some((t) => HTTP_MODES.has(t)))
-    inputs.push("script/guard")
+  if (plan.flatMap((p) => p.tests).some((t) => HTTP_MODES.has(t))) inputs.push("script/guard")
   return { changed: changed.length, plan, always, inputs: inputs.sort() }
+}
+
+function testCommand(pkg: string, script: string) {
+  if (!/^bun test(?: --(?:only-failures|timeout(?:=| )\d+))*(?: \.\/test)?$/.test(script))
+    throw new Error("需要可按文件执行的 bun test 入口：" + pkg)
+  return script.replace(/ \.\/test$/, "").split(/\s+/)
 }
 
 if (import.meta.main) {
