@@ -16,11 +16,12 @@ export function format(messages: readonly Entry[]) {
   ].join("\n")
 }
 
-export function collect<Id extends string>(messages: readonly { readonly id: Id; readonly text: string }[], maxTokens: number) {
+// 输入按最新到最旧交付，达到预算后不再读取更早的原话。
+export function collect<Id extends string>(messages: Iterable<{ readonly id: Id; readonly text: string }>, maxTokens: number) {
   const result: { id: Id; text: string; truncated?: boolean }[] = []
   // 独立增量通道允许归零，不能为信封最小长度反过来扩张预算。
   if (maxTokens <= 0) return result
-  for (const message of messages.toReversed()) {
+  for (const message of messages) {
     const text = message.text.trim()
     if (!text) continue
     // 先保最新原话，最终恢复原序；计费包含intro、消息ID和所有标签。

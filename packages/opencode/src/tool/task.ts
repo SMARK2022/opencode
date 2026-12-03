@@ -311,6 +311,20 @@ export const TaskTool = Tool.define(
           ? buildParentInspectedFilesSummary(ctx.messages, instance.worktree)
           : undefined
 
+        const resultText = Effect.fnUntraced(function* (result: SessionV1.WithParts) {
+          if (result.info.role === "assistant" && result.info.error) {
+            const message =
+              "message" in result.info.error.data && typeof result.info.error.data.message === "string"
+                ? result.info.error.data.message
+                : result.info.error.name
+            return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${message}`))
+          }
+          const failed = result.parts.findLast((item) => item.type === "tool" && item.state.status === "error")
+          if (failed?.type === "tool" && failed.state.status === "error") {
+            return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${failed.state.error}`))
+          }
+          return result.parts.findLast((item) => item.type === "text")?.text ?? ""
+        })
         const result = yield* ops.prompt({
           messageID: MessageID.ascending(),
           sessionID: nextSession.id,
@@ -324,18 +338,7 @@ export const TaskTool = Tool.define(
             ? [...parts, { type: "text" as const, text: `<parent_context>\n${parentContext}\n</parent_context>` }]
             : parts,
         })
-        if (result.info.role === "assistant" && result.info.error) {
-          const message =
-            "message" in result.info.error.data && typeof result.info.error.data.message === "string"
-              ? result.info.error.data.message
-              : result.info.error.name
-          return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${message}`))
-        }
-        const failed = result.parts.findLast((item) => item.type === "tool" && item.state.status === "error")
-        if (failed?.type === "tool" && failed.state.status === "error") {
-          return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${failed.state.error}`))
-        }
-        let text = result.parts.findLast((item) => item.type === "text")?.text ?? ""
+        let text = yield* resultText(result)
         // 子 agent 未产出文本时注入一轮温和提醒，让它至少回应任务需求。
         // 不限制工具/不覆盖指令/不强加格式——任务要求由主 agent 原始 prompt 已定义。
         // abort 已发生时跳过 nudge：已 aborted 的 signal 不会再触发 abort 事件，
@@ -352,20 +355,7 @@ export const TaskTool = Tool.define(
             agent: next.name,
             parts: [{ type: "text" as const, text: NO_OUTPUT_NUDGE, synthetic: true }],
           })
-          // 第二轮与首轮遵守同一错误契约，不能把部分文本或空结果当成成功。
-          if (retry.info.role === "assistant" && retry.info.error) {
-            const message =
-              "message" in retry.info.error.data && typeof retry.info.error.data.message === "string"
-                ? retry.info.error.data.message
-                : retry.info.error.name
-            return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${message}`))
-          }
-          const failed = retry.parts.findLast((item) => item.type === "tool" && item.state.status === "error")
-          if (failed?.type === "tool" && failed.state.status === "error") {
-            return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${failed.state.error}`))
-          }
-          // 重读 findLast：nudge 回合的最后一个 text 才是子 agent 的最终答复。
-          text = retry.parts.findLast((item) => item.type === "text")?.text ?? ""
+          text = yield* resultText(retry)
         }
         // nudge 仍空（或 abort 跳过了 nudge）时回退静态提示，
         // 引导主 agent 用 task_id 恢复

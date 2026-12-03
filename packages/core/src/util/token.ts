@@ -47,7 +47,7 @@ export function inputHistory(
       message.type === "assistant" && message.model.providerID === model.provider &&
       family(message.model.id) === family(model.id),
   ).filter(message => modelHistory([message], { ...model, id: message.model.id })
-    .some(sample => sample.inputBreakdown?.encrypted !== undefined))
+    .some(hasEncryptedInput))
   const peer = peers.findLast(message => message.model.id !== model.id)
   if (peer) return modelHistory(peers, { ...model, id: peer.model.id })
   return messages.some(message => ["assistant", "compaction"].includes(message.type))
@@ -70,16 +70,20 @@ function modelHistory(messages: ReadonlyArray<SessionMessage.Message>,
   return history
 }
 
+export function hasEncryptedInput(sample: InputSample) {
+  return sample.inputBreakdown?.encrypted !== undefined
+}
+
 /** 把一个确认点归一为可用于学习的文本字符、非媒体输入和可选reasoning字符。 */
 export function inputRatioSample(item: InputSample) {
   // 有限正用量和至少100字符提供稳定的密度观测，过短文本不承担模型校准。
   if (!Number.isFinite(item.input) || !Number.isFinite(item.bodyChars) || item.input <= 0 || item.bodyChars < 100) return undefined
   const media = item.inputBreakdown?.media
-  const input = item.input - (media?.tokens ?? 0)
+  const input = media ? item.input - media.tokens : item.input
   // 已知媒体预算从文本分母分离，正文只使用模型可见的占位字符。
   // 旧附件缺少media.tokens时无法完成这项分离，因此该点保留在历史中而不参与学习。
   if (input <= 0 || (!media && (item.inputBreakdown?.messages?.attachments ?? 0) > 0)) return undefined
-  return { chars: Math.max(0, item.bodyChars - (media?.rawChars ?? 0) + (media?.textChars ?? 0)), input,
+  return { chars: Math.max(0, media ? item.bodyChars - media.rawChars + media.textChars : item.bodyChars), input,
     reasoning: item.inputBreakdown?.encrypted }
 }
 
@@ -134,8 +138,12 @@ export function charsPerTokenFromHistory(history: Iterable<InputSample>) {
 }
 
 /** 在一次JSON遍历中测量实际请求，再按学习到的两类密度折算输入token。 */
-export function estimateRequest(body: unknown, history: Iterable<InputSample> & { first?: boolean }, sections?: ReadonlyArray<SystemSection>) {
-  const ratio = learnInputRatios(history) ?? { text: history.first ? 4.5 : CHARS_PER_TOKEN, reasoning: 16 }
+export function estimateRequest(
+  body: unknown,
+  history: Iterable<InputSample> & { first?: boolean },
+  sections?: ReadonlyArray<SystemSection>,
+  ratio = learnInputRatios(history) ?? { text: history.first ? 4.5 : CHARS_PER_TOKEN, reasoning: 16 },
+) {
   const counts = {
     encrypted: 0,
     system: 0, instructions: 0, skills: 0, tools: 0,

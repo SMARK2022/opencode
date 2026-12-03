@@ -157,7 +157,7 @@ test("recent user memento budgets the full envelope and preserves newest literal
     { id: "msg_old", text: "old prefix " + "x".repeat(100_000) + " old suffix" },
     { id: "msg_latest", text: '最新原话\n"exact"' },
   ]
-  const selected = SessionMemento.collect(messages, 400)
+  const selected = SessionMemento.collect(messages.toReversed(), 400)
   const replay = SessionMemento.format(selected)
   // 最新优先采集、最终原序；超长的较早指令只保留前缀并明确标记预算截断。
   expect(selected.map(message => message.id)).toEqual(["msg_old", "msg_latest"])

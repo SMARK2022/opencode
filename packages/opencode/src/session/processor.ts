@@ -1240,11 +1240,12 @@ const layer = Layer.effect(
               )
               // 样本来自同provider/model的已确认历史，body是本次实际准备发送的完整载荷。
               const samples = TokenEstimate.inputHistory(metadata.history, ctx.model)
+              const ratio = Token.learnInputRatios(samples)
               const estimate = Token.estimateRequest(body,
-                Token.learnInputRatios(samples) ? samples :
+                ratio ? samples :
                 streamInput.history ?
                   TokenEstimate.inputHistory(streamInput.history, ctx.model) : [],
-                streamInput.inputSections ?? [])
+                streamInput.inputSections ?? [], ratio)
               // Core已分别折算正文、reasoning和媒体；这里的扩展只补充请求身份与水位。
               ctx.assistantMessage.inputEstimate = {
                 ...estimate,

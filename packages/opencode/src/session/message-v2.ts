@@ -381,12 +381,16 @@ export const reviewerEvidence = Effect.fn("MessageV2.reviewerEvidence")(function
         const value = partFromRestored(row)
         if (value.type !== "tool" || value.state.status === "pending") return []
         const review: unknown = value.state.metadata?.autoReview
-        const status = review && typeof review === "object" && "status" in review && typeof review.status === "string" ? review.status : undefined
-        const result = review && typeof review === "object" && "result" in review ? review.result : undefined
+        let status: string | undefined
+        let result: unknown
+        if (review && typeof review === "object") {
+          status = "status" in review && typeof review.status === "string" ? review.status : undefined
+          result = "result" in review ? review.result : undefined
+        }
         const rationale = result && typeof result === "object" && "rationale" in result && typeof result.rationale === "string" ? result.rationale : undefined
         return [{ id: row.id, time: row.time_created, tool: value.tool, stateStatus: value.state.status,
           ...(status ? { autoReviewStatus: status } : {}), ...(rationale ? { autoReviewRationale: rationale } : {}),
-          ...(value.state.status === "error" ? { error: value.state.error } : {}), input: JSON.stringify(value.state.input),
+          ...(value.state.status === "error" && value.state.error ? { error: value.state.error } : {}), input: JSON.stringify(value.state.input),
           ...(value.state.status === "completed" && value.state.metadata.answers !== undefined ? { answers: JSON.stringify(value.state.metadata.answers) } : {}),
         }]
       })
@@ -464,7 +468,7 @@ export const reviewerEvidence = Effect.fn("MessageV2.reviewerEvidence")(function
         .all()
       const byMessage = new Map<MessageID, string[]>()
       for (const row of readTexts(texts)) {
-        if (!row.text?.trim()) continue
+        if (!row.text.trim()) continue
         const list = byMessage.get(row.messageID)
         if (list) list.push(row.text)
         else byMessage.set(row.messageID, [row.text])
@@ -515,24 +519,13 @@ export const reviewerEvidence = Effect.fn("MessageV2.reviewerEvidence")(function
           .orderBy(PartTable.id)
           .all()
         for (const row of readTexts(firstTexts)) {
-          if (row.text?.trim()) selected.push({ id: first.id, time: first.time_created, text: row.text })
+          if (row.text.trim()) selected.push({ id: first.id, time: first.time_created, text: row.text })
         }
       }
     }
     selected.reverse()
 
     const tools = [...qa, ...decisions]
-      .map((row) => ({
-        id: row.id,
-        time: row.time,
-        tool: row.tool,
-        stateStatus: row.stateStatus,
-        ...("autoReviewStatus" in row && row.autoReviewStatus ? { autoReviewStatus: row.autoReviewStatus } : {}),
-        ...("autoReviewRationale" in row && row.autoReviewRationale ? { autoReviewRationale: row.autoReviewRationale } : {}),
-        ...("error" in row && row.error ? { error: row.error } : {}),
-        ...(row.input ? { input: row.input } : {}),
-        ...("answers" in row && row.answers ? { answers: row.answers } : {}),
-      }))
       .sort((left, right) => left.time - right.time)
     // synthetic 不排除：GOAL continuation 块是 synthetic user 文本，恰是快照要保留
     // 的授权载体（去重规则在投影层折叠其重复）。空文本无证据价值，在组装时过滤。
@@ -1416,9 +1409,9 @@ export const inputEstimateHistory = Effect.fn("MessageV2.inputEstimateHistory")(
           parts: [],
         }
         // 有效热确认直接交付数字字段，parts保持为空，归档finish无需恢复。
-        const hot = TokenEstimate.inputHistory([message], input.model)
-        if (hot.length > 0) selected.push(message)
-        if (hot.length === 0 && chars < recoveryLimit) {
+        const hot = TokenEstimate.confirmedInputSample(message.info)
+        if (hot) selected.push(message)
+        if (!hot && chars < recoveryLimit) {
           const parts = ColdStorage.inspectPartRows(tx, tx.select().from(PartTable)
             .where(and(eq(PartTable.message_id, row.id), eq(PartTable.session_id, input.sessionID),
               sql`json_type(${PartTable.data}, '$.hidden') is null`,

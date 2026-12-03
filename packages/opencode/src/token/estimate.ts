@@ -57,7 +57,7 @@ export function inputHistory(
       Token.family(model.id),
   ).filter(message => modelHistory([message], {
     ...model, id: String(message.info.modelID),
-  }).some(sample => sample.inputBreakdown?.encrypted !== undefined))
+  }).some(Token.hasEncryptedInput))
     .toSorted((a, b) => a.info.time.created - b.info.time.created ||
       a.info.id.localeCompare(b.info.id))
   const peer = peers.findLast(
@@ -77,13 +77,10 @@ function modelHistory(messages: ReadonlyArray<HistoryMessage>, model: { provider
     const info = message.info
     // 当前会话、可见性和API身份共同决定样本能否校准这次请求。
     if (info.role !== "assistant" || info.hidden || info.providerID !== model.providerID || info.modelID !== model.id) continue
-    if (info.inputEstimate?.confirmed && info.tokens) {
-      const sample = { bodyChars: info.inputEstimate.bodyChars, inputBreakdown: info.inputEstimate.inputBreakdown,
-        input: info.tokens.input + info.tokens.cache.read + info.tokens.cache.write }
-      if (Token.inputRatioSample(sample)) {
-        history.push(sample)
-        continue
-      }
+    const confirmed = confirmedInputSample(info)
+    if (confirmed) {
+      history.push(confirmed)
+      continue
     }
     // 新prepared会更新carrier；finish仍保存旧请求自己的字符和usage，读取时保持这份配对。
     for (let part = message.parts.length - 1; part >= 0; part--) {
@@ -94,6 +91,13 @@ function modelHistory(messages: ReadonlyArray<HistoryMessage>, model: { provider
     }
   }
   return history
+}
+
+export function confirmedInputSample(info: HistoryMessage["info"]) {
+  if (!info.inputEstimate?.confirmed || !info.tokens) return
+  const sample = { bodyChars: info.inputEstimate.bodyChars, inputBreakdown: info.inputEstimate.inputBreakdown,
+    input: info.tokens.input + info.tokens.cache.read + info.tokens.cache.write }
+  return Token.inputRatioSample(sample) ? sample : undefined
 }
 
 /** 从step-finish提取完整原始测量值，媒体字符与输入的分离在Core统一完成。 */

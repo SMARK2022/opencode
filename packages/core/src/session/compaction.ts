@@ -256,7 +256,7 @@ export const make = (dependencies: Dependencies) => {
     const rawUsers = yield* SessionHistory.rawUserMessages(dependencies.db, input.sessionID, throughSeq)
     const evidence = yield* SessionHistory.evidence(dependencies.db, input.sessionID, throughSeq)
     const recentUserMessages = SessionMemento.collect(
-      rawUsers, Math.min(20_000, Math.max(0, Math.floor(usable * 0.2))))
+      rawUsers.toReversed(), Math.min(20_000, Math.max(0, Math.floor(usable * 0.2))))
     const summaryPrompt = buildPrompt({
       previousSummary: previousSummary?.type === "compaction" ? previousSummary.summary : undefined,
       context: [previousSummary?.type === "compaction" ? previousSummary.recent : ""].filter(Boolean),

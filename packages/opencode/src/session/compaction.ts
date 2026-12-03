@@ -22,6 +22,7 @@ import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { buildPrompt, retainedTailNote } from "@opencode-ai/core/session/compaction"
+import { SessionMemento } from "@opencode-ai/core/session/compaction-memento"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
 import { SessionRequestUsage } from "@opencode-ai/core/session/request-usage"
 import { Database } from "@opencode-ai/core/database/database"
@@ -44,9 +45,6 @@ const MAX_PRESERVE_RECENT_TOKENS = 16_000
 // #256：20K 对齐 Codex memento 的绝对上限；ratio 0.2 使预算始终随模型窗口伸缩。
 const DEFAULT_PRESERVE_RECENT_USER_TOKENS = 20_000
 const PRESERVE_RECENT_USER_RATIO = 0.2
-// #256：截断标记是模型可见交接的一部分——后续模型据此知道缺失文本是 memento 预算
-// 主动省略而非用户删除。保持短小，因为它会出现在本就紧张的上下文中。
-const RECENT_USER_MEMENTO_TRUNCATED = "...[truncated for compaction memento]"
 type Turn = {
   start: number
   end: number
@@ -115,65 +113,21 @@ function preserveRecentUserBudget(input: { cfg: ConfigV1.Info; model: Provider.M
 }
 
 function collectRecentUserMessages(input: { messages: SessionV1.WithParts[]; maxTokens: number }) {
-  // #256：预算归零直接返回空——memento 是增量通道，不允许倒逼上下文溢出
-  if (input.maxTokens <= 0) return []
-  const result: NonNullable<SessionV1.CompactionPart["recent_user_messages"]> = []
-  // #256：从最新到最旧反向收集——预算有限时先保住最新指令；压缩标记消息本身不是用户指令。
-  for (const msg of input.messages.toReversed()) {
-    if (msg.info.role !== "user") continue
-    // #257：撤销/隐藏产生的消息一律不进 memento——它们不是有效的用户意图
-    if (msg.info.hidden) continue
-    if (msg.parts.some((part) => part.type === "compaction")) continue
-    // #256：只保留用户手写文本——synthetic 编辑器/文件上下文与 ignored 修复文本
-    // 已由其他通道表示，再进 memento 会把记忆变成又一个无界上下文源。
-    const text = msg.parts
-      .flatMap((part) => {
-        if (part.type !== "text") return []
-        // #257：hidden part 同样排除——撤销粒度可到 part 级
-        if (part.hidden) return []
-        if (part.synthetic || part.ignored) return []
-        const text = part.text.trim()
-        return text ? [text] : []
-      })
-      .join("\n\n")
-    if (!text) continue
-
-    const next = [{ id: msg.info.id, text }, ...result]
-    if (TokenEstimate.estimateText(MessageV2.formatRecentUserMemento(next)) <= input.maxTokens) {
-      result.unshift({ id: msg.info.id, text })
-      continue
+  return SessionMemento.collect((function* () {
+    for (let index = input.messages.length - 1; index >= 0; index--) {
+      const msg = input.messages[index]
+      if (msg.info.role !== "user" || msg.info.hidden) continue
+      if (msg.parts.some((part) => part.type === "compaction")) continue
+      const text = msg.parts
+        .flatMap((part) => {
+          if (part.type !== "text" || part.hidden || part.synthetic || part.ignored) return []
+          const text = part.text.trim()
+          return text ? [text] : []
+        })
+        .join("\n\n")
+      if (text) yield { id: msg.info.id, text }
     }
-
-    const truncated = truncateRecentUserMessage({ id: msg.info.id, text, result, maxTokens: input.maxTokens })
-    if (truncated) result.unshift({ id: msg.info.id, text: truncated, truncated: true })
-    break
-  }
-  return result
-}
-
-function truncateRecentUserMessage(input: {
-  id: MessageID
-  text: string
-  result: NonNullable<SessionV1.CompactionPart["recent_user_messages"]>
-  maxTokens: number
-}) {
-  // #256：二分搜索对同一个将被重放的格式化信封做 token 估算——预算守卫绑定的是
-  // 模型可见上下文，而不是会漂移的字符数近似。
-  let low = 0
-  let high = input.text.length
-  let best = ""
-  while (low <= high) {
-    const mid = Math.floor((low + high) / 2)
-    const text = [input.text.slice(0, mid).trimEnd(), RECENT_USER_MEMENTO_TRUNCATED].filter(Boolean).join("\n")
-    const next = [{ id: input.id, text, truncated: true }, ...input.result]
-    if (TokenEstimate.estimateText(MessageV2.formatRecentUserMemento(next)) <= input.maxTokens) {
-      best = text
-      low = mid + 1
-      continue
-    }
-    high = mid - 1
-  }
-  return best
+  })(), input.maxTokens)
 }
 
 function turns(messages: SessionV1.WithParts[]) {
