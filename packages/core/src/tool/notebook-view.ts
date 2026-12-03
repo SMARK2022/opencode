@@ -1,6 +1,6 @@
 export * as NotebookView from "./notebook-view"
 
-import { createTwoFilesPatch } from "diff"
+import { formatPatch, structuredPatch } from "diff"
 
 // 展示差分有界，完整原生data及模型summary仍由各自执行链保留。
 const NOTEBOOK_DIFF_METADATA_MAX_CHARS = 16 * 1024
@@ -66,11 +66,10 @@ export function build(endpoint: string, args: Record<string, unknown>, value: un
 function notebookEditView(path: string | undefined, args: Record<string, unknown>, data: Record<string, unknown>) {
   const before = stringValue(data.beforeSource)
   const after = stringValue(data.afterSource)
-  // #224：createTwoFilesPatch 生成 unified diff——两路径用 cell index + language 标记
-  const fullDiff = before !== undefined && after !== undefined && before !== after
-    ? createTwoFilesPatch(notebookDiffPath(path, data, "old"), notebookDiffPath(path, data, "new"), before, after)
-    : undefined
-  const stats = diffStats(fullDiff ?? "")
+  const rendered = before !== undefined && after !== undefined && before !== after
+    ? renderDiff(structuredPatch(notebookDiffPath(path, data, "old"), notebookDiffPath(path, data, "new"), before, after))
+    : { fullDiff: undefined, added: 0, removed: 0 }
+  const fullDiff = rendered.fullDiff
   // #224：diff 超过 16KB 只保留统计，diff 设为 undefined，diffOmitted 标记 "too-large"
   const diff = fullDiff && fullDiff.length <= NOTEBOOK_DIFF_METADATA_MAX_CHARS ? fullDiff : undefined
   const cellIndex = numberValue(data.affectedCellIndex) ?? numberValue(data.anchorCellIndex) ?? numberValue(data.deletedCellIndex)
@@ -100,8 +99,8 @@ function notebookEditView(path: string | undefined, args: Record<string, unknown
       insertedSourcePreview: insertedSourcePreview.text,
       insertedSourcePreviewTruncated: insertedSourcePreview.truncated,
     }),
-    added: stats.added,
-    removed: stats.removed,
+    added: rendered.added,
+    removed: rendered.removed,
   }
 }
 
@@ -205,24 +204,16 @@ function compactArtifacts(value: unknown) {
   })
 }
 
-// #224：从 diff 文本统计 added/removed 行数
-function diffStats(diff: string) {
-  // #233：只统计 hunk 体内行——patch 文件头在首个 hunk 之前；进入 hunk 后
-  // #233：`+++`/`---` 可能是合法 notebook 源码行，不再按文件头排除。
-  // #233：added/removed 只在 hunk 体内累计——header 行不计入变更统计
+function renderDiff(patch: ReturnType<typeof structuredPatch>) {
   let added = 0
   let removed = 0
-  let hunk = false
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("@@ ")) {
-      hunk = true
-      continue
+  for (const hunk of patch.hunks) {
+    for (const line of hunk.lines) {
+      if (line.startsWith("+")) added++
+      if (line.startsWith("-")) removed++
     }
-    if (!hunk) continue
-    if (line.startsWith("+")) added++
-    if (line.startsWith("-")) removed++
   }
-  return { added, removed }
+  return { fullDiff: formatPatch(patch), added, removed }
 }
 
 function recordValue(value: unknown): Record<string, unknown> {

@@ -20,7 +20,7 @@ export function compactNotebookResult(notebook: vscode.NotebookDocument, ran: bo
   const cells = notebook.getCells().map((cell) => ({ ...compactCell(cell), range: ranges.get(cell.index), outputMimes: existingOuts(cell, true) }))
   return {
     ran,
-    summary: notebookSummaryText(notebook, cells),
+    summary: notebookSummaryText(notebook, cells, ranges),
     data: {
       // dirty 与 runtime 元数据随同一文档返回，不能采用别的活动编辑器状态。
       path: notebook.uri.fsPath || notebook.uri.toString(),
@@ -32,9 +32,11 @@ export function compactNotebookResult(notebook: vscode.NotebookDocument, ran: bo
   }
 }
 
-function notebookSummaryText(notebook: vscode.NotebookDocument, cells: ReturnType<typeof compactCell>[]) {
-  // 范围与格快照在同一同步读取中投影，不根据摘要文本反推可编辑行号。
-  const virtualRanges = computeVirtualRanges(notebook)
+function notebookSummaryText(
+  notebook: vscode.NotebookDocument,
+  cells: ReturnType<typeof compactCell>[],
+  virtualRanges: ReturnType<typeof computeVirtualRanges>,
+) {
   // 总计只统计 code 格，markdown 格不需要原生代码执行摘要。
   const code = cells.filter((cell) => cell.kind === "code")
   // 有输出但 success 未知的格不计入已执行数量，保存结果不冒充本次执行。

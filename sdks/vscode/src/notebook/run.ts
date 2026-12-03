@@ -55,7 +55,8 @@ export async function runNotebook(input: Record<string, unknown>, signal?: Abort
     )
   }
   // 冷启动由原生执行入口负责，metadata和已启动kernel都不是执行资格。
-  if (notebook.isClosed || cells.some((cell) => notebook.getCells()[cell.index] !== cell)) {
+  const current = notebook.isClosed ? undefined : notebook.getCells()
+  if (!current || cells.some((cell) => current[cell.index] !== cell)) {
     throw new Error("Notebook changed before execution; select the target cells again")
   }
   // 超时按单格等待计算，不能把首格的耗时扣成下一格已经超时。
@@ -80,7 +81,8 @@ export async function runNotebook(input: Record<string, unknown>, signal?: Abort
     }
 
     // 前一格的执行和导出都有 await，开始下一格前必须再次验证同一组保留对象。
-    if (notebook.isClosed || cells.some((target) => notebook.getCells()[target.index] !== target)) throw new Error("Notebook target cells changed during execution")
+    const current = notebook.isClosed ? undefined : notebook.getCells()
+    if (!current || cells.some((target) => current[target.index] !== target)) throw new Error("Notebook target cells changed during execution")
     editor.selection = new vscode.NotebookRange(cell.index, cell.index + 1)
     editor.revealRange(new vscode.NotebookRange(cell.index, cell.index + 1))
 
@@ -95,7 +97,8 @@ export async function runNotebook(input: Record<string, unknown>, signal?: Abort
       ])
       signal?.throwIfAborted()
       // 等待器因目标失效唤醒时仍由原身份守卫报错，不把它降级成超时结果。
-      if (notebook.isClosed || cells.some((target) => notebook.getCells()[target.index] !== target)) throw new Error("Notebook target cells changed during execution")
+      const current = notebook.isClosed ? undefined : notebook.getCells()
+      if (!current || cells.some((target) => current[target.index] !== target)) throw new Error("Notebook target cells changed during execution")
     } finally {
       // 命令拒绝也释放预注册资源，不能只在正常完成或超时事件中清理。
       wait.dispose()
@@ -134,7 +137,8 @@ async function compactRunResult(notebook: vscode.NotebookDocument, target: strin
     target,
   }
   // artifact 导出也有异步边界，目标在导出期间被删除或替换时明确拒绝返回完成结果。
-  if (notebook.isClosed || targets.some((cell) => notebook.getCells()[cell.index] !== cell)) throw new Error("Notebook target cells changed during execution")
+  const current = notebook.isClosed ? undefined : notebook.getCells()
+  if (!current || targets.some((cell) => current[cell.index] !== cell)) throw new Error("Notebook target cells changed during execution")
   // 身份判定不能重选目标或重采字节，results 已由每次实际执行后的快照固定。
   return {
     ran: true,

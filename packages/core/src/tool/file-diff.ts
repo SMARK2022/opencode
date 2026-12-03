@@ -1,5 +1,5 @@
 import { createHash } from "crypto"
-import { createTwoFilesPatch, diffLines } from "diff"
+import { createTwoFilesPatch } from "diff"
 
 // V1三工具与原生V2 Edit/ApplyPatch共用表示owner，避免另一执行路径重新生成全文diff。
 // source事故涉及二进制巨型metadata和大中段Myers耗时；三路表示保留变更事实与计数，不改变写盘。
@@ -132,10 +132,9 @@ export function renderFileDiff(filePath: string, oldText: string, newText: strin
     const { oldMid, newMid } = trimCommonLines(oldText, newText)
     return rewriteMarker(filePath, oldMid, newMid, oldText, newText)
   }
-  // 直接用jsdiff原生预算探测；跨度大但改动小的文本仍走真实行级diff。
-  const probe = diffLines(oldText, newText, { maxEditLength: MAX_DIFF_EDIT_LINES })
-  // 探测成功才使用原生成器以保留正常格式；编辑距离不能替代独立的产物长度检查。
-  const patch = probe === undefined ? undefined : createTwoFilesPatch(filePath, filePath, oldText, newText)
+  const patch = createTwoFilesPatch(filePath, filePath, oldText, newText, undefined, undefined, {
+    maxEditLength: MAX_DIFF_EDIT_LINES,
+  })
   if (patch === undefined || patch.length > MAX_DIFF_PATCH_CHARS) {
     const { oldMid, newMid } = trimCommonLines(oldText, newText)
     return rewriteMarker(filePath, oldMid, newMid, oldText, newText)

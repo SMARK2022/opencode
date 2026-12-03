@@ -107,7 +107,6 @@ export async function serializeNotebookOutputItem(
     // 8192 字节只限制内联 text，超过上限或零字节输出仍须完整导出真实 artifact。
     text: text && item.data.byteLength <= 8_192 ? text : undefined,
   }
-  // 同一格重跑可能替换 outputs；写入器在首次异步边界前复制当前 item 字节。
   const artifact = await writeArtifact(notebook, cell, item, outputIndex, itemIndex)
   return {
     ...data,
@@ -135,8 +134,8 @@ export async function writeArtifact(
   itemIndex: number,
 ) {
   const root = artifactRoot(notebook)
-  const data = Uint8Array.from(item.data)
-  // 原始字节在 filesystem await 前复制，后续输出变更不能改变已捕获快照。
+  // output/run 已捕获私有快照，source 传入新建 Buffer；写入期间复用这些字节。
+  const data = item.data
   const filename =
     [
       // basename 经 ASCII 化并限长，非 ASCII 文件名不会撑过文件系统预算。
