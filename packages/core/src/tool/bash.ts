@@ -379,8 +379,7 @@ const layer = Layer.effectDiscard(
                 timeoutMs: timeout, elapsedMs: durationMs,
               })
               const emptyTimeout = !result && !interrupted && !text ? "The process produced no output before timeout. This may indicate:\n- The command is block-buffering output (common for build tools like bun install, bundle install); consider adding --verbose or running with a larger timeout.\n- The process is waiting for interactive input; provide input or use a non-interactive flag.\n- The process is hung; check the command and environment." : undefined
-              const command = input.command.trim().toLowerCase()
-              const verification = /^(bun|npm|pnpm|yarn)\s+(run\s+)?(typecheck|test|build|lint|check|audit)(\s|$)/.test(command) || /^node\s+--check(\s|$)/.test(command) || /^python\s+-m\s+py_compile(\s|$)/.test(command) || /^tsc\s+--noemit(\s|$)/.test(command)
+              const verification = Shell.isVerificationCommand(input.command)
               const hasErrors = verification && ((result !== undefined && result.exitCode !== 0) || /error TS\d|SyntaxError|FAIL|Error:|✗/i.test(output))
               // 与V1复用无命令适配器的呈现入口，原始command只用于执行/授权。
               const compressed = compressVisibleOutput(normalized, { enabled })

@@ -151,7 +151,7 @@ function findUnexpandedFileInContext(
 // Schema output is identical (`type: "number"`), so the LLM view is
 // unchanged; purely CLI-facing uses must now send numbers rather than strings.
 
-import { type ReadRangeMeta, canonicalReadPath, escapeXmlText, escapeXmlAttr, formatModified, isReadRangeMeta, findReadStub, findOverlapNote, renderReadOutput, renderReadStub, computeUnreadRanges } from "@opencode-ai/core/tool/read-presentation"
+import { type ReadRangeMeta, canonicalReadPath, escapeXmlText, escapeXmlAttr, formatModified, isReadRangeMeta, analyzeRead, renderReadOutput, renderReadStub } from "@opencode-ai/core/tool/read-presentation"
 // 导出既有共享身份规则，失败反馈不能重新定义Windows路径规范化。
 export { canonicalReadPath } from "@opencode-ai/core/tool/read-presentation"
 
@@ -623,7 +623,8 @@ const visibleReads = blockedFirstLine ? [] : collectVisibleReads(
       )
       // #142：stub 判定
 // JS 的每次调用都需要真实页面；模型可见历史的 stub 仅服务直接读取。
-const stub = ctx.executeParent ? undefined : findReadStub(visibleReads, current, content.length)
+const analysis = analyzeRead(visibleReads, current, ctx.executeParent ? 0 : content.length)
+const stub = ctx.executeParent ? undefined : analysis.stub
       if (stub) {
         // #142：可见范围 stub，避免重复灌入相同内容
         // covering 的总行数与 EOF 证明必须一起发布，沿用目标已有 totalExact。
@@ -635,7 +636,7 @@ const stub = ctx.executeParent ? undefined : findReadStub(visibleReads, current,
           returned: 0,
           stub: true as const,
           stubStatus: stub.status,
-          coveredBy: "coveredBy" in stub ? stub.coveredBy : undefined,
+          coveredBy: stub.coveredBy ? `${stub.coveredBy.start}-${stub.coveredBy.end}` : undefined,
         }
         let output = renderReadStub({
           path: filepath,
@@ -646,8 +647,8 @@ const stub = ctx.executeParent ? undefined : findReadStub(visibleReads, current,
           total: owner.total,
           totalExact: owner.totalExact,
           status: stub.status,
-          coveredBy: "coveredBy" in stub ? stub.coveredBy : undefined,
-          unread: computeUnreadRanges(visibleReads, current),
+          coveredBy: stub.coveredBy,
+          unread: analysis.unread,
         })
         // #142：stub 只省略已见正文；新解析的目录规则必须实际交付后才能记入 loaded。
         if (loaded.length > 0) {
@@ -675,7 +676,7 @@ const outline = yield* Effect.promise((signal) =>
       )
       // #142：部分重叠仍返回内容，但附 note
       // #142：overlap 判定
-const overlap = findOverlapNote(visibleReads, current)
+const overlap = analysis.overlap
       // #142：渲染主输出
 let output = renderReadOutput({
         path: filepath,

@@ -240,32 +240,25 @@ export const toLLMMessages = (messages: readonly SessionMessage.Message[], model
       if (item.type !== "tool" || item.name !== "read" || item.provider?.executed === true ||
           item.state.status !== "completed" || item.time.pruned !== undefined) return item
       const output = item.state.structured
-      // 旧记录缺少版本/范围时保留正文；不能以请求路径或相同前缀臆造证明。
-      if (typeof output.content !== "string" || !ReadPresentation.isReadRangeMeta(output.read) ||
-          (output.encoding !== "utf8" && output.type !== "text-page") || output.read.stub ||
-          (output.read.returned === 0 && output.read.size > 0)) return item
-      if (item.state.outputPaths?.length || item.state.attachments?.length ||
-          item.state.content.some((part) => part.type !== "text")) return item
-      const page = { ...output, content: output.content, read: output.read }
-      const body = ReadPresentation.renderNativeRead(page)
-      // 与真实 leaf 共用呈现，generic 限幅后的短正文不能预热覆盖证明。
-      if (item.state.content.length > 0 && !item.state.content.some((part) =>
-          part.type === "text" && part.text === body)) return item
-      const stub = ReadPresentation.findReadStub(reads, page.read, page.content.length)
-      const overlap = ReadPresentation.findOverlapNote(reads, page.read)
+      if (typeof output.content !== "string" || !ReadPresentation.isReadRangeMeta(output.read)) return item
+      const visible = ReadPresentation.visibleNativeRead(item.state, { ...output, content: output.content, read: output.read })
+      if (!visible) return item
+      const page = visible.page
+      const analysis = ReadPresentation.analyzeRead(reads, page.read, page.content.length)
+      const stub = analysis.stub
       if (!stub) reads = [...reads, page.read]
-      if (!stub && !overlap) return item
+      if (!stub && !analysis.overlap) return item
       // 与 V1 共用覆盖源的导航；只改本次模型投影，不修改 durable Read。
       const owner = stub?.status === "stub_covered_range_visible" ? stub.covering : page.read
-      const text = stub ? ReadPresentation.renderReadStub({ ...page.read, ...stub, total: owner.total, totalExact: owner.totalExact, unread: ReadPresentation.computeUnreadRanges(reads, page.read) }) : ReadPresentation.renderNativeRead(page, overlap)
+      const text = stub ? ReadPresentation.renderReadStub({ ...page.read, ...stub, coveredBy: stub.coveredBy, total: owner.total, totalExact: owner.totalExact, unread: analysis.unread }) : ReadPresentation.renderNativeRead(page, analysis.overlap)
       // 只替换当前模型正文；新规则和安全提醒保留，持久消息完全不改。
       const replacement = { type: "text" as const, text }
       return { ...item, state: { ...item.state,
         structured: stub ? { ...output, read: { ...page.read, returned: 0, stub: true, stubStatus: stub.status,
           total: owner.total, totalExact: owner.totalExact,
-          coveredBy: "coveredBy" in stub ? stub.coveredBy : undefined } } : output,
+          coveredBy: stub.coveredBy ? `${stub.coveredBy.start}-${stub.coveredBy.end}` : undefined } } : output,
         content: item.state.content.length === 0 ? [replacement] : item.state.content.map(part =>
-          part.type === "text" && part.text === body ? replacement : part),
+          part.type === "text" && part.text === visible.body ? replacement : part),
       } }
     })
     return retain(toLLMMessage({ ...message, content }, model))

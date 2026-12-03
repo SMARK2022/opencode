@@ -83,11 +83,11 @@ describe("ReadToolFileSystem", () => {
       expect(next.read.fp).toBe(first.read.fp)
       const unchanged = yield* ReadToolFileSystem.read(data.fs, file, "fingerprint.txt", { limit: 1 })
       if (!("read" in unchanged) || !unchanged.read) throw new Error("Expected unchanged Read metadata")
-      expect(ReadPresentation.findReadStub([first.read], unchanged.read, 3)?.status).toBe("stub_same_range_visible")
+      expect(ReadPresentation.analyzeRead([first.read], unchanged.read, 3).stub?.status).toBe("stub_same_range_visible")
       // 缺失或空指纹的旧 part 只能交付正文；双侧都须有证明。
       for (const fp of [undefined, ""]) {
-        expect(ReadPresentation.findReadStub([{ ...first.read, fp }], unchanged.read, 3)).toBeUndefined()
-        expect(ReadPresentation.findReadStub([first.read], { ...unchanged.read, fp }, 3)).toBeUndefined()
+        expect(ReadPresentation.analyzeRead([{ ...first.read, fp }], unchanged.read, 3).stub).toBeUndefined()
+        expect(ReadPresentation.analyzeRead([first.read], { ...unchanged.read, fp }, 3).stub).toBeUndefined()
       }
       // 固定精确时间戳排除文件系统精度差异，验证内容指纹而非 mtime 漂移。
       yield* data.files.writeFileString(file, `XXX\n${"x".repeat(5000)}`)
@@ -98,7 +98,7 @@ describe("ReadToolFileSystem", () => {
       expect(changed.read.modifiedMs).toBe(first.read.modifiedMs)
       expect(changed.content).toBe("XXX")
       expect(changed.read.fp).not.toBe(first.read.fp)
-      expect(ReadPresentation.findReadStub([first.read], changed.read, 3)).toBeUndefined()
+      expect(ReadPresentation.analyzeRead([first.read], changed.read, 3).stub).toBeUndefined()
       yield* data.files.writeFileString(file, "")
       const empty = yield* ReadToolFileSystem.read(data.fs, file, "fingerprint.txt")
       expect("read" in empty ? empty.read?.fp : undefined).toHaveLength(40)

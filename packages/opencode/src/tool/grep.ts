@@ -183,21 +183,6 @@ export const GrepTool = Tool.define(
           // 保留 + 后缀表示截断（如 "65+ matches"），帮助模型评估搜索密度。
           // metadata.matches 是截断后长度（向后兼容），metadata.totalMatches 是截断前数量（新增）。
           const totalMatches = rows.length
-          // #244：超时语义优先于空结果语义：即使 rg 曾输出匹配但文件随后在 stat
-          // 阶段不可用，也不能把未完成搜索降级成确定性的 "No files found"
-          if (final.length === 0 && result.timedOut) return emptyTimedOut(result.partial)
-          // [local-smark] 同上：RESULT_LIMIT 过滤后为零匹配也须区分 partial 假阴性
-          if (final.length === 0 && result.partial)
-            return {
-              ...empty,
-              program: { value: { ...empty.program.value, partial: true } },
-              metadata: { matches: 0, truncated: false, partial: true },
-              output: [
-                "No files found, but the search could not access some paths (permission denied).",
-                "Results may be incomplete. Narrow the search path or adjust include/exclude patterns.",
-              ].join("\n"),
-            }
-          if (final.length === 0) return empty
 
           const output = [
             // #244：RESULT_LIMIT 截断与 timeout 截断独立计数，同一结果可能两者同时标注

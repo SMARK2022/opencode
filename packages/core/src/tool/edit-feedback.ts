@@ -26,14 +26,12 @@ export function scanFileTouchHistory(messages: readonly SessionMessage.Message[]
       if (part.type !== "tool" || part.state.status !== "completed" || part.provider?.executed || part.time.completed === undefined) continue
       const end = DateTime.toEpochMillis(part.time.completed)
       if (part.name === "read") {
+        if (part.time.pruned !== undefined) continue
         const output = part.state.structured
         const meta = output.read
-        // 与实际模型投影相同，pruned/stub、媒体或通用裁切结果不能冒充完整可见读取。
-        if (part.time.pruned !== undefined || !ReadPresentation.isReadRangeMeta(meta) || meta.stub || meta.returned === 0 && meta.size > 0) continue
-        if (typeof output.content !== "string" || output.encoding !== "utf8" && output.type !== "text-page") continue
-        if (part.state.outputPaths?.length || part.state.attachments?.length || part.state.content.some(item => item.type !== "text")) continue
-        const body = ReadPresentation.renderNativeRead({ ...output, content: output.content, read: meta })
-        if (part.state.content.length > 0 && !part.state.content.some(item => item.type === "text" && item.text === body)) continue
+        if (!ReadPresentation.isReadRangeMeta(meta) || typeof output.content !== "string") continue
+        const visible = ReadPresentation.visibleNativeRead(part.state, { ...output, content: output.content, read: meta })
+        if (!visible) continue
         if (meta.canonicalPath === target) {
           history.readRanges.push({ start: meta.start, end: meta.end })
           history.lastReadEnd = Math.max(history.lastReadEnd, end)

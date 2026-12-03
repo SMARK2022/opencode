@@ -3,6 +3,7 @@ export * as ReadPresentation from "./read-presentation"
 import { Schema } from "effect"
 import { FSUtil } from "../fs-util"
 import { mergeRanges } from "../util/range"
+import type { SessionMessage } from "../session/message"
 export const OutlineOutput = Schema.Struct({ items: Schema.Array(Schema.String), truncated: Schema.Boolean })
 
 const MAX_LINE_LENGTH = 2000
@@ -53,49 +54,43 @@ export function formatModified(ms: number) {
 // 两代的 stub、重叠和未读指引共用此门控；同 size/mtime 的改写不能仅凭弱键命中。
 function isSameFileVersion(a: ReadRangeMeta, b: ReadRangeMeta) {
   if (a.modifiedMs === undefined || a.size !== b.size || a.modifiedMs !== b.modifiedMs) return false
-  if (typeof a.fp !== "string" || a.fp.length === 0) return false
-  if (typeof b.fp !== "string" || b.fp.length === 0) return false
+  if (!a.fp) return false
   return a.fp === b.fp
 }
 
-export function findReadStub(visibleReads: readonly ReadRangeMeta[], current: ReadRangeMeta, contentLength: number) {
+export function analyzeRead(visibleReads: readonly ReadRangeMeta[], current: ReadRangeMeta, contentLength: number) {
   const sameVersion = visibleReads.filter((item) => item.canonicalPath === current.canonicalPath && !item.stub && isSameFileVersion(item, current))
   const sameRange = sameVersion.find((item) => item.start === current.start && item.end === current.end)
-  if (sameRange) return { status: "stub_same_range_visible" as const }
   const covering = sameVersion.find((item) => item.start <= current.start && item.end >= current.end)
+  const overlap = findOverlap(sameVersion, current)
   // 覆盖源同时拥有 total 和精确性，子页不能以较弱下界改写导航事实。
-  if (covering) return { status: "stub_covered_range_visible" as const, coveredBy: `${covering.start}-${covering.end}`, covering }
-  // 只有高重叠分支比较正文字符数；完全相同或被覆盖的读取保持原stub语义。
-  if (contentLength < 300) return undefined
-  // 只使用同版本最佳单交集；多个重复页不能叠加出虚假的80%覆盖。
-  const overlap = findOverlapNote(visibleReads, current)
-  if (!overlap) return undefined
-  const [start, end] = overlap.split("-").map(Number)
-  if ((end - start + 1) / Math.max(1, current.end - current.start + 1) >= 0.8)
-    return { status: "stub_high_overlap_visible" as const, coveredBy: overlap }
-  return undefined
+  const stub = sameRange ? { status: "stub_same_range_visible" as const }
+    : covering ? { status: "stub_covered_range_visible" as const, coveredBy: { start: covering.start, end: covering.end }, covering }
+    : contentLength >= 300 && overlap && (overlap.end - overlap.start + 1) / Math.max(1, current.end - current.start + 1) >= 0.8
+      ? { status: "stub_high_overlap_visible" as const, coveredBy: overlap }
+      : undefined
+  // 联合范围只供高重叠提示指出未读内容，不参与省略判定。
+  const unread = stub?.status === "stub_high_overlap_visible" ? computeUnreadRanges(sameVersion, current) : []
+  return { stub, overlap, unread }
 }
 
-export function findOverlapNote(visibleReads: readonly ReadRangeMeta[], current: ReadRangeMeta) {
-  const best = visibleReads
-    .filter((item) => item.canonicalPath === current.canonicalPath && !item.stub && isSameFileVersion(item, current))
-    .map((item) => ({ start: Math.max(item.start, current.start), end: Math.min(item.end, current.end) }))
-    .filter((item) => item.end >= item.start)
-    .sort((a, b) => (b.end - b.start) - (a.end - a.start))[0]
-  if (!best) return undefined
+function findOverlap(sameVersion: readonly ReadRangeMeta[], current: ReadRangeMeta) {
+  // 同长交集保留首条；多个历史页不能叠加成高重叠的单页证明。
+  const best = sameVersion.reduce<{ start: number; end: number } | undefined>((best, item) => {
+    const start = Math.max(item.start, current.start)
+    const end = Math.min(item.end, current.end)
+    return end >= start && (!best || end - start > best.end - best.start) ? { start, end } : best
+  }, undefined)
+  if (!best) return
   const lines = best.end - best.start + 1
-  // 源策略要求最佳单个交集同时达到两项门限，重复历史不能叠加成虚假的重叠。
-  if (lines < OVERLAP_MIN_LINES || lines / Math.max(1, current.end - current.start + 1) < OVERLAP_MIN_RATIO) return undefined
-  return `${best.start}-${best.end}`
+  if (lines < OVERLAP_MIN_LINES || lines / Math.max(1, current.end - current.start + 1) < OVERLAP_MIN_RATIO) return
+  return best
 }
 
-export function computeUnreadRanges(visibleReads: readonly ReadRangeMeta[], current: ReadRangeMeta) {
-  // 联合范围仅计算指引；路径、版本与实际交付正文仍先过滤，不能改变80%触发口径。
-  const covered = mergeRanges(visibleReads.filter(read => read.canonicalPath === current.canonicalPath && !read.stub && isSameFileVersion(read, current))
-    .map(read => ({ start: read.start, end: read.end })))
+function computeUnreadRanges(sameVersion: readonly ReadRangeMeta[], current: ReadRangeMeta) {
   const unread: { start: number; end: number }[] = []
   let pos = current.start
-  for (const range of covered) {
+  for (const range of mergeRanges(sameVersion.map(item => ({ start: item.start, end: item.end })))) {
     if (range.start > pos) unread.push({ start: pos, end: Math.min(range.start - 1, current.end) })
     pos = Math.max(pos, range.end + 1)
     if (pos > current.end) break
@@ -128,7 +123,7 @@ export function renderReadOutput(input: {
   more: boolean
   continuationOffset?: false
   outline?: typeof OutlineOutput.Type
-  overlap?: string
+  overlap?: { start: number; end: number }
 }) {
   const output = [
     `<path>${escapeXmlText(input.path)}</path>`,
@@ -144,7 +139,10 @@ export function renderReadOutput(input: {
     output.push("</outline>")
   }
   // 短正文仍原样交付，仅附既有范围与避免重复读取的原话。
-  if (input.overlap) output.push(`<note type="overlap" ranges="${escapeXmlAttr(input.overlap)}">Lines ${input.overlap} already in context (latest version, file unchanged); avoid re-reading this range unnecessarily.</note>`)
+  if (input.overlap) {
+    const overlap = `${input.overlap.start}-${input.overlap.end}`
+    output.push(`<note type="overlap" ranges="${escapeXmlAttr(overlap)}">Lines ${overlap} already in context (latest version, file unchanged); avoid re-reading this range unnecessarily.</note>`)
+  }
   output.push("<content>", renderContentLines(input.raw, input.start), "</content>")
   if (input.cut || input.more) {
     const offset = input.continuationOffset === false ? "" : ` offset="${input.end + 1}"`
@@ -153,7 +151,7 @@ export function renderReadOutput(input: {
   return output.join("\n")
 }
 
-export function renderNativeRead(output: { content: string; read: ReadRangeMeta; truncated?: unknown; outline?: unknown }, overlap?: string) {
+export function renderNativeRead(output: { content: string; read: ReadRangeMeta; truncated?: unknown; outline?: unknown }, overlap?: { start: number; end: number }) {
   return renderReadOutput({
     ...output.read,
     raw: output.read.returned === 0 ? [] : output.content.split("\n"),
@@ -162,6 +160,22 @@ export function renderNativeRead(output: { content: string; read: ReadRangeMeta;
     outline: Schema.is(OutlineOutput)(output.outline) ? output.outline : undefined,
     overlap,
   })
+}
+
+export function visibleNativeRead(state: SessionMessage.ToolStateCompleted, output: Parameters<typeof nativeReadPage>[0]) {
+  const page = nativeReadPage(output)
+  if (!page || state.outputPaths?.length || state.attachments?.length) return
+  if (state.content.some(part => part.type !== "text")) return
+  const body = renderNativeRead(page)
+  // structured 保留完整结果，只有实际交付正文匹配时才能证明内容可见。
+  if (state.content.length > 0 && !state.content.some(part => part.type === "text" && part.text === body)) return
+  return { page, body }
+}
+
+function nativeReadPage(output: Parameters<typeof renderNativeRead>[0] & SessionMessage.ToolStateCompleted["structured"]) {
+  if ((output.encoding !== "utf8" && output.type !== "text-page") || output.read.stub ||
+      (output.read.returned === 0 && output.read.size > 0)) return
+  return output
 }
 
 export function renderReadStub(input: {
@@ -173,20 +187,20 @@ export function renderReadStub(input: {
   total: number
   totalExact: boolean
   status: "stub_same_range_visible" | "stub_covered_range_visible" | "stub_high_overlap_visible"
-  coveredBy?: string
-  unread?: readonly { start: number; end: number }[]
+  coveredBy?: { start: number; end: number }
+  unread: readonly { start: number; end: number }[]
 }) {
   // 两代共用可见覆盖末行，续读从已交付区间之后开始，不重复灌入正文。
-  const visibleEnd = input.coveredBy ? Number(input.coveredBy.split("-")[1]) : input.end
+  const visibleEnd = input.coveredBy ? input.coveredBy.end : input.end
   const nextOffset = visibleEnd + 1
   // 有界扫描的 total 可能只是下界，只有确切末尾才能关闭 offset 出口。
   const reachedEof = input.totalExact && visibleEnd >= input.total
   const offsetExit = reachedEof
     ? "No unread lines remain (end of file reached); use grep to locate symbols."
     : `Use offset=${nextOffset} for unread lines, or grep to locate symbols.`
-  const coverage = input.coveredBy ?? `${input.start}-${input.end}`
-  // 版本与覆盖证明已由 findReadStub 核验，保留原话以消除模型的重读动机。
-  const unread = input.unread ?? []
+  const coverage = input.coveredBy ? `${input.coveredBy.start}-${input.coveredBy.end}` : `${input.start}-${input.end}`
+  // 版本与覆盖证明已由分析入口核验，保留原话以消除模型的重读动机。
+  const unread = input.unread
   const message =
     input.status === "stub_same_range_visible"
       ? `Lines ${input.start}-${input.end} are the latest version and already in context; do NOT re-read.\n${offsetExit}`
@@ -205,7 +219,7 @@ export function renderReadStub(input: {
     `<type>file</type>`,
     `<file size="${input.size}" modified="${escapeXmlAttr(input.modified)}" />`,
     `<range start="${input.start}" end="${input.end}" total="${input.total}"${input.totalExact ? "" : ' total_exact="false"'} returned="0" />`,
-    `<stub status="${input.status}"${input.coveredBy ? ` covered_by="${escapeXmlAttr(input.coveredBy)}"` : ""}>`,
+    `<stub status="${input.status}"${input.coveredBy ? ` covered_by="${escapeXmlAttr(coverage)}"` : ""}>`,
     message,
     "</stub>",
   ].join("\n")

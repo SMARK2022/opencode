@@ -26,7 +26,6 @@ const META: Record<string, { deny?: boolean; login?: boolean; posix?: boolean; p
   zsh: { login: true, posix: true },
 }
 
-// 只返回子进程覆盖项，不修改 process.env，也不改变非 Windows 环境。
 export const utf8Environment = (platform: string = process.platform) => {
   if (platform !== "win32") return {}
   return {
@@ -523,6 +522,16 @@ export function* commandHeads(command: string, shellName: string) {
     head = false
     invoked = false
   }
+}
+
+export function isVerificationCommand(command: string) {
+  const cmd = command.trim().toLowerCase()
+  return (
+    /^(bun|npm|pnpm|yarn)\s+(run\s+)?(typecheck|test|build|lint|check|audit)(\s|$)/.test(cmd) ||
+    /^node\s+--check(\s|$)/.test(cmd) ||
+    /^python\s+-m\s+py_compile(\s|$)/.test(cmd) ||
+    /^tsc\s+--noemit(\s|$)/.test(cmd)
+  )
 }
 
 // 两条执行路径共用分类；调用方传 AST 或词法命令头，不传任意参数文字。

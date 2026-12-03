@@ -3,6 +3,7 @@ export * as SessionGoalProgress from "./goal-progress"
 import path from "path"
 import { FSUtil } from "../fs-util"
 import { SessionMessage } from "./message"
+import { Shell } from "../shell"
 
 // 两代历史只在入口归一化证据，去重和策略切换仍由这一处拥有。
 export type Evidence =
@@ -36,18 +37,6 @@ export function createGoalProgressLedger(): GoalProgressLedger {
     commands: new Set(),
     verifications: new Map(),
   }
-}
-
-// #517：验证命令 allowlist——只识别仓库已有的验证入口，避免把任意带 check 字样的命令误判为测试。
-function isVerificationShellCommand(command: string) {
-  const cmd = command.trim().toLowerCase()
-  // 不在此处扩展语义 evaluator；未知 command 保持 exploration-only。
-  return (
-    /^(bun|npm|pnpm|yarn)\s+(run\s+)?(typecheck|test|build|lint|check|audit)(\s|$)/.test(cmd) ||
-    /^node\s+--check(\s|$)/.test(cmd) ||
-    /^python\s+-m\s+py_compile(\s|$)/.test(cmd) ||
-    /^tsc\s+--noemit(\s|$)/.test(cmd)
-  )
 }
 
 // #517：Shell tool 会在 metadata.output 尾部追加含 elapsed_ms/path 的运行时 notice，
@@ -219,7 +208,7 @@ export function absorbGoalTurnEvidence(
         const hasErrors = metadata.hasErrors === true
         // shell metadata.output 是稳定的 stdout 摘要；fallback 到 state.output 兼容旧持久化 Part。
         const output = String(metadata.output ?? part.state.output ?? "")
-        if (isVerificationShellCommand(command)) {
+        if (Shell.isVerificationCommand(command)) {
           const vkey = command.trim().toLowerCase()
           // 验证签名刻意忽略 duration/path，避免计时或截断路径噪声制造假变化；
           // 只有同一命令的结果真正改变才从 re-plan 回到 ordinary。
