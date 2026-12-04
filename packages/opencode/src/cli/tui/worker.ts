@@ -1,39 +1,17 @@
-import { Server } from "@/server/server"
-import { Flag } from "@opencode-ai/core/flag/flag"
-import { NetworkProxy } from "@opencode-ai/core/network-proxy"
-import { InstanceRuntime } from "@/project/instance-runtime"
-import { upgrade } from "@/cli/upgrade"
-import { Config } from "@/config/config"
 import { Heap } from "@/cli/heap"
-import { AppRuntime } from "@/effect/app-runtime"
 import { Effect, Layer, Logger, ManagedRuntime, Scope } from "effect"
-import { NodeFileSystem } from "@effect/platform-node"
-import { Logging } from "@opencode-ai/core/observability/logging"
-import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
 import { Database } from "@opencode-ai/core/database/database"
-import { SessionStaleTurn } from "@/session/stale-turn"
+import type { SessionStaleTurn } from "@/session/stale-turn"
 import { ServerLock } from "@/cli/tui/server-lock"
 // #493：daemon maintenance 全部 SQL 位于 core ColdStorage；worker 只装配生命周期。
 import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
 import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
-import { EventClients } from "@opencode-ai/server/event-clients"
-import { SessionActivity } from "@/session/activity"
-import { HttpApiApp } from "@/server/routes/instance/httpapi/server"
-import { GlobalBus } from "@/bus/global"
-import { DisposedReason, Event } from "@/server/event"
-import { win32DetachConsole } from "@opencode-ai/tui/terminal-win32"
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads"
 import { MaintenanceExecutor } from "@/cli/maintenance"
-import { DatabaseGate } from "@opencode-ai/core/database/gate"
-
-Heap.start()
 
 let onUnhandledRejection: (error: unknown) => void = (_error: unknown) => {}
 
 let onUncaughtException: (error: Error) => void = (_error: Error) => {}
-
-process.on("unhandledRejection", onUnhandledRejection)
-process.on("uncaughtException", onUncaughtException)
 
 // #493：daemon 内唯一 maintenance 运行态；task promise 只在 terminal/interrupted checkpoint 后释放。
 let activeMaintenance:
@@ -121,13 +99,37 @@ async function runMaintenanceThread(data: MaintenanceWorkerData, port: NonNullab
   }
 }
 
-const isMaintenance = !isMainThread && workerData?.role === "maintenance" // 独立角色判断让维护线程与 Daemon 启动互斥。
-if (isMaintenance && parentPort) void runMaintenanceThread(workerData as MaintenanceWorkerData, parentPort)
+function initializeProcess() {
+  Heap.start()
+  process.on("unhandledRejection", onUnhandledRejection)
+  process.on("uncaughtException", onUncaughtException)
+}
 
+const isMaintenance = !isMainThread && workerData?.role === "maintenance" // 独立角色判断让维护线程与 Daemon 启动互斥。
 const isDaemon = !isMaintenance && process.env.OPENCODE_PROCESS_ROLE === "worker" // 即使继承 worker 环境，维护线程也不会再开启第二组监听。
 // 共享 daemon 是唯一生产入口；线程 RPC 不再持有数据库或转发事件。
 
 if (isDaemon) {
+  const { Server } = await import("@/server/server")
+  const { Flag } = await import("@opencode-ai/core/flag/flag")
+  const { NetworkProxy } = await import("@opencode-ai/core/network-proxy")
+  const { InstanceRuntime } = await import("@/project/instance-runtime")
+  const { upgrade } = await import("@/cli/upgrade")
+  const { Config } = await import("@/config/config")
+  const { AppRuntime } = await import("@/effect/app-runtime")
+  const { NodeFileSystem } = await import("@effect/platform-node")
+  const { Logging } = await import("@opencode-ai/core/observability/logging")
+  const { disposeAllInstancesAndEmitGlobalDisposed } = await import("@/server/global-lifecycle")
+  const { SessionStaleTurn } = await import("@/session/stale-turn")
+  const { EventClients } = await import("@opencode-ai/server/event-clients")
+  const { SessionActivity } = await import("@/session/activity")
+  const { HttpApiApp } = await import("@/server/routes/instance/httpapi/server")
+  const { GlobalBus } = await import("@/bus/global")
+  const { DisposedReason, Event } = await import("@/server/event")
+  const { win32DetachConsole } = await import("@opencode-ai/tui/terminal-win32")
+  const { DatabaseGate } = await import("@opencode-ai/core/database/gate")
+  // 依赖初始化失败须保持非零退出，不能先由空异常监听器吞掉拒绝。
+  initializeProcess()
   // daemon 插件可能直接调用 fetch，入口安装一次使其共享实时代理策略。
   NetworkProxy.installGlobalFetch()
   // 日志资源仅依赖FS，错误处理不能为写日志提前初始化AppRuntime或数据库。
@@ -773,4 +775,9 @@ if (isDaemon) {
   }, 1_000)
   // unref 避免 upgrade timer 独自续命。
   upgradeTimer.unref?.()
+} else {
+  initializeProcess()
+  if (isMaintenance && parentPort) {
+    void runMaintenanceThread(workerData as MaintenanceWorkerData, parentPort)
+  }
 }

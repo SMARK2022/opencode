@@ -9,7 +9,8 @@ import { eq, sql } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { GlobalBus } from "@/bus/global"
 import { expect, setSystemTime, spyOn, test } from "bun:test"
-import { Cause, DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { Cause, Clock, DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import { NodeFileSystem } from "@effect/platform-node"
 // #517：progress gate 等价目录探测用 symlink 构造 canonical 等价搜索路径
 import { symlink } from "fs/promises"
@@ -70,6 +71,7 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { disposeAllInstancesEffect, provideTmpdirInstance, testInstanceStoreLayer, TestInstance, tmpdirScoped } from "../fixture/fixture"
+import { retryClock } from "../fixture/retry-clock"
 // 跨目录caller必须共享原Session的运行结果与取消入口。
 import { InstanceRef } from "@/effect/instance-ref"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
@@ -771,7 +773,7 @@ mutatedImage.instance(
       expect(assistant.info.inputEstimate?.inputBreakdown?.messages.userText).toBeLessThan(1_000)
       expect(messages.some((message) => message.info.summary)).toBe(false)
     }),
-  { git: true },
+  { git: false },
 )
 
 // Config that registers a custom "test" provider with a "test-model" model
@@ -2236,7 +2238,7 @@ it.instance("loop continues when finish is unknown", () =>
       expect(result.parts.some((part) => part.type === "text" && part.text === "second")).toBe(true)
       expect(result.info.finish).toBe("stop")
     }
-  }),
+  }).pipe(retryClock),
 )
 
 it.instance("glob tool keeps instance context during prompt runs", () =>
@@ -2535,7 +2537,7 @@ it.instance(
       expect(interrupted.time.completed).toBeDefined()
       expect(interrupted.error).toBeDefined()
     }),
-  { git: true },
+  { git: false },
   30_000,
 )
 
@@ -3030,14 +3032,31 @@ it.instance(
           .item(),
       )
 
-      yield* permissions.ask({
+      const clock = yield* TestClock.make()
+      const waiting = yield* Deferred.make<number>()
+      const controlled = {
+        ...clock,
+        sleep: (duration: Duration.Duration) => Effect.gen(function* () {
+          const ms = Duration.toMillis(duration)
+          if (ms <= 2500) yield* Deferred.succeed(waiting, ms)
+          yield* clock.sleep(duration)
+        }),
+      }
+      const pending = yield* permissions.ask({
         sessionID: chat.id,
         permission: "bash",
         patterns: [command],
         metadata: { command, agent: "auto" },
         always: ["*"],
         ruleset: [{ permission: "bash", pattern: "*", action: "auto" }],
-      })
+      }).pipe(Effect.provideService(Clock.Clock, controlled), Effect.forkScoped)
+      const delay = yield* awaitWithTimeout(
+        Deferred.await(waiting), "reviewer retry never scheduled", "10 seconds",
+      )
+      expect(delay).toBeGreaterThanOrEqual(2000)
+      expect(delay).toBeLessThanOrEqual(2500)
+      yield* clock.adjust(delay)
+      yield* Fiber.join(pending)
 
       const reviewer = (yield* sessions.children(chat.id)).find((item) => item.agent === "permission-reviewer")
       expect(reviewer).toBeDefined()
@@ -3058,7 +3077,7 @@ it.instance(
         ),
       ).toBe(true)
     }),
-  { git: true },
+  { git: false },
   10_000,
 )
 
@@ -3183,7 +3202,7 @@ it.instance(
       // auto 上下文把该 ask 提升为 auto；general fast path 直接完成且不再产生人工 pending。
       expect((yield* MessageV2.filterCompactedEffect(chat.id)).flatMap((message) => message.parts).some((part) => part.type === "tool" && part.tool === "todowrite" && part.state.status === "completed")).toBe(true)
     }),
-  { git: true },
+  { git: false },
   30_000,
 )
 
@@ -3861,7 +3880,7 @@ it.instance("concurrent loop callers all receive same error result", () =>
     })
     expect(a.info.id).toBe(b.info.id)
     expect(a.info.role).toBe("assistant")
-  }),
+  }).pipe(retryClock),
 )
 
 it.instance("prompt submitted during an active run is included in the next LLM input", () =>
@@ -5041,7 +5060,7 @@ it.instance(
       expect(result.info.inputEstimate?.inputBreakdown?.media?.tokens).toBe(1_600)
       expect(yield* llm.calls).toBe(1)
     }),
-  { git: true },
+  { git: false },
 )
 
 // handleSubtask 路径必须把父会话当前 agent 名传给 TaskTool.execute，
@@ -5105,7 +5124,7 @@ it.instance(
       expect(hasExtAuto).toBe(true)
       expect(hasBashAuto).toBe(true)
     }),
-  { git: true },
+  { git: false },
   15_000,
 )
 it.instance(
@@ -5257,7 +5276,7 @@ it.instance(
         goal_continuation_max_turns: 1,
       })
     }),
-  { git: true },
+  { git: false },
   30_000,
 )
 
@@ -5302,7 +5321,7 @@ it.instance(
       if (goal._tag === "Some") expect(goal.value.status).toBe("active")
       yield* Fiber.interrupt(fiber)
     }),
-  { git: true },
+  { git: false },
   30_000,
 )
 // #482：手动压缩标题行为的端到端验证——summary 持有 Run state 期间提交的 queued user
@@ -5383,7 +5402,7 @@ it.instance(
       // Idle 是 Run state 完整释放的外部可观测事实：悬挂 finalizer 会让状态停在 busy
       expect((yield* sessionStatus.get(chat.id)).type).toBe("idle")
     }),
-  { git: true },
+  { git: false },
   shortSessionTimeout,
 )
 
@@ -5514,7 +5533,7 @@ it.instance(
       expect(yield* llm.calls).toBe(2)
       expect((yield* sessionStatus.get(chat.id)).type).toBe("idle")
     }),
-  { git: true },
+  { git: false },
   shortSessionTimeout,
 )
 
@@ -5798,7 +5817,7 @@ it.instance(
       expect(result._tag).toBe("Some")
       if (result._tag === "Some") expect(result.value.status).toBe("active")
     }),
-  { git: true },
+  { git: false },
   60_000,
 )
 }
@@ -5846,7 +5865,7 @@ it.instance(
       expect(result._tag).toBe("Some")
       if (result._tag === "Some") expect(result.value.status).toBe("blocked")
     }),
-  { git: true },
+  { git: false },
   60_000,
 )
 
@@ -5911,7 +5930,7 @@ it.instance(
       expect(result._tag).toBe("Some")
       if (result._tag === "Some") expect(result.value.status).toBe("active")
     }),
-  { git: true },
+  { git: false },
   60_000,
 )
 
@@ -6097,7 +6116,7 @@ it.instance(
       expect(parts[0]?.metadata).toMatchObject({ goal_continuation: true, goal_continuation_mode: "continue", goal_continuation_turn: 1, goal_continuation_max_turns: 1 })
       expect(JSON.stringify((yield* llm.inputs)[1]?.messages)).toContain("<objective>finish the interrupted objective</objective>")
     }),
-  { git: true },
+  { git: false },
   30_000,
 )
 
@@ -6289,7 +6308,7 @@ it.instance(
       // 两次新的无证据完成才重新触发 replan；一次委派不能永久免除停滞检查。
       expect(parts.map((part) => part.metadata?.goal_continuation_mode)).toEqual(["continue", "continue", "continue", "replan"])
     }),
-  { git: true },
+  { git: false },
   30_000,
 )
 
@@ -6316,7 +6335,7 @@ it.instance(
       expect(parts[8]?.text).toContain("<long-run-notice>")
       expect(parts[8]?.text).toContain('<strategy-switch mode="breadth-first-replan">')
     }),
-  { git: true },
+  { git: false },
   30_000,
 )
 
@@ -6372,7 +6391,7 @@ it.instance(
       if (goal._tag === "Some") expect(goal.value.status).toBe("active")
       yield* Fiber.interrupt(fiber)
     }),
-  { git: true },
+  { git: false },
   60_000,
 )
 
@@ -6787,7 +6806,7 @@ measuredPreflight.instance(
       expect(fullHit).toBeLessThan(rebuild * 0.65 + 120)
       expect(yield* llm.calls).toBe(2)
     }),
-  { git: true },
+  { git: false },
   120_000,
 )
 

@@ -3,7 +3,6 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { NamedError } from "@opencode-ai/core/util/error"
 import { APICallError } from "ai"
-import { setTimeout as sleep } from "node:timers/promises"
 import { Effect, Schedule, Schema } from "effect"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { SessionRetry } from "../../src/session/retry"
@@ -589,15 +588,11 @@ describe("session.message-v2.fromError", () => {
     async () => {
       using server = Bun.serve({
         port: 0,
-        idleTimeout: 8,
-        async fetch(_req) {
+        fetch() {
           return new Response(
             new ReadableStream({
-              async pull(controller) {
-                controller.enqueue("Hello,")
-                await sleep(10000)
-                controller.enqueue(" World!")
-                controller.close()
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("Hello,"))
               },
             }),
             { headers: { "Content-Type": "text/plain" } },
@@ -605,9 +600,13 @@ describe("session.message-v2.fromError", () => {
         },
       })
 
-      const error = await fetch(new URL("/", server.url.origin))
-        .then((res) => res.text())
-        .catch((e) => e)
+      const response = await fetch(new URL("/", server.url.origin))
+      if (!response.body) throw new Error("Expected streaming response")
+      const reader = response.body.getReader()
+      await reader.read()
+      const pending = reader.read().catch((error) => error)
+      await server.stop(true)
+      const error = await pending
 
       const result = MessageV2.fromError(error, { providerID })
 

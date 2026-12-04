@@ -4,7 +4,7 @@ import { RunCommand } from "../../src/cli/cmd/run"
 import { mkdir, readdir, rename } from "fs/promises"
 import { existsSync } from "fs"
 import path from "path"
-import { fileURLToPath, pathToFileURL } from "url"
+import { pathToFileURL } from "url"
 import stripAnsi from "strip-ansi"
 import { spawn, type Proc } from "@opencode-ai/core/pty/pty.bun" // Bun 宿主沿 source 的 #pty 使用原生后端。
 import { Database as SQLite } from "bun:sqlite"
@@ -16,8 +16,11 @@ import { Hash } from "@opencode-ai/core/util/hash"
 import { ServerLock } from "../../src/cli/tui/server-lock"
 import { ColdMaintain, type MaintenanceTask } from "@opencode-ai/core/storage/cold-maintain"
 import { tmpdir } from "../fixture/fixture"
+import { testCLI } from "../lib/cli-build"
 // 维护断言只走公开 CLI/PTY；播种复用公开迁移，不导入 renderer 或调用维护私有函数。
-const INDEX_TS = fileURLToPath(new URL("../../src/index.ts", import.meta.url))
+const cli = await testCLI()
+const CLI = cli.executable
+const INDEX_TS = cli.entry("src/index.ts")
 const PTY_OPTIONS = { name: "xterm-256color", cols: 100 } as const
 const PIPE_OPTIONS = { stdin: "ignore", stdout: "pipe", stderr: "pipe" } as const
 // 所有路径都落在一次性目录，daemon lock、数据库和 XDG 状态不会接触开发者现场。
@@ -51,9 +54,9 @@ async function prepareDatabase(root: string) {
   )
 }
 // PTY helper 保留真实 stdin/stderr 关系，prompt、ANSI 和光标行为都由产品入口产生。
-function runPty(args: string[], env: Record<string, string | undefined>, entry = [INDEX_TS]) {
+function runPty(args: string[], env: Record<string, string | undefined>, entry = [CLI]) {
   // env 过滤 undefined：PTY 构造器要求值类型完整，不依赖平台对 undefined 的容错。
-  const proc = spawn(process.execPath, [...entry, ...args], {
+  const proc = spawn(entry[0], [...entry.slice(1), ...args], {
     ...PTY_OPTIONS,
     cwd: path.dirname(INDEX_TS),
     env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
@@ -71,7 +74,7 @@ function lowSpacePty(root: string, args: string[]) {
     spyOn(fs, "statfs").mockImplementation(async p => ({ bsize: 4096, bavail: p === process.env.OPENCODE_DB ? 2 : 1e9 }));
     process.argv = [process.execPath, "opencode", ...${JSON.stringify(args)}];
     await import(${JSON.stringify(pathToFileURL(INDEX_TS).href)})`
-  return runPty([], isolatedEnv(root), ["-e", entry])
+  return runPty([], isolatedEnv(root), [process.execPath, "-e", entry])
 }
 
 // 大文本 reasoning 只用于制造真实可压缩页；压缩 eligibility 和 payload 仍由 ColdStorage 判定。
@@ -151,7 +154,7 @@ async function seedMalformedToolInput(root: string) {
 // 非 PTY helper 分开读取 stdout/stderr，确保 machine JSON 不被人类提示污染。
 async function runCli(root: string, args: string[]) {
   // 后台 CLI 子进程在 Windows 上隐藏 console，避免维护命令验证时弹出 conhost。
-  const proc = Bun.spawn([process.execPath, INDEX_TS, ...args], {
+  const proc = Bun.spawn([CLI, ...args], {
     env: isolatedEnv(root),
     ...PIPE_OPTIONS,
     windowsHide: process.platform === "win32",
@@ -522,8 +525,7 @@ describe("database maintenance CLI", () => {
       { name: "long-frame", initial: 0, updates: [60], pause: true },
       { name: "pulse", initial: undefined, updates: [2, 5, 8], pause: false },
     ] as const) {
-      await using tmp = await tmpdir({ init: (root) => seedColdParts(root, 8) })
-      // seedColdParts 已通过真实 CLI 完成 migration，无需再次冷启动相同的 status 命令。
+      await using tmp = await tmpdir({ init: prepareDatabase })
       const { realpath } = await import("fs/promises")
       // realpath 与 CLI Database.getPath 对齐，避免 task.dbPath mismatch 拒读。
       const dbPath = await realpath(path.join(tmp.path, "opencode.db"))
@@ -695,8 +697,7 @@ describe("database maintenance CLI", () => {
   // #549：dead-owner 经 status --task 公开 seam 触发 reconcile，不得永久 running。
   // reconcile 契约：running + 死 owner 必须变成 interrupted 并给出 resume 提示。
   test("status --task demotes a running task with a dead lease owner to interrupted", async () => {
-    await using tmp = await tmpdir({ init: markMigrated })
-    await runCli(tmp.path, ["db", "status", "--json"])
+    await using tmp = await tmpdir({ init: prepareDatabase })
     const dbPath = await Bun.file(path.join(tmp.path, "opencode.db")).exists().then(async () => {
       const { realpath } = await import("fs/promises")
       return realpath(path.join(tmp.path, "opencode.db"))

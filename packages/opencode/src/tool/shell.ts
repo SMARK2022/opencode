@@ -1,4 +1,4 @@
-import { Effect, Schema, Stream } from "effect"
+import { Clock, Effect, Schema, Stream } from "effect"
 import os from "os"
 import { createWriteStream } from "node:fs"
 import * as Tool from "./tool"
@@ -570,7 +570,8 @@ export const ShellTool = Tool.define(
       // 隐藏诊断只采样被窗口驱逐的原始块与 tail 前缀，避免重复可见错误。
       // V1 采样与最终附录复用同一个开关，保留源逐字 opt-out。
       const hiddenDiag = new BashDiagnosticCollector({ enabled: input.compressOutput })
-      const started = Date.now()
+      const clock = yield* Clock.Clock
+      const started = clock.currentTimeMillisUnsafe()
 
       // version 0 是新 producer initial 与旧持久化 running Part 的共同基线。
       yield* ctx.metadata({
@@ -662,7 +663,9 @@ export const ShellTool = Tool.define(
             return Effect.sync(() => ctx.abort.removeEventListener("abort", handler))
           })
 
-          const timeout = Effect.sleep(`${Math.max(0, input.timeout + 100 - (Date.now() - started))} millis`)
+          const timeout = Effect.sleep(
+            `${Math.max(0, input.timeout + 100 - (clock.currentTimeMillisUnsafe() - started))} millis`,
+          )
 
           // 同一竞争覆盖spawn握手到完整输出；取消分支等待执行scope清理，避免遗留宿主。
           // deadline从批准后的started计时，不能在取得handle后重新给完整预算。
@@ -684,7 +687,8 @@ export const ShellTool = Tool.define(
       ).pipe(Effect.orDie)
 
       // [local-smark] 统一调用 pure outcome policy，保证一个 Bash 结果只生成一种系统 Notice
-      const shellElapsedMs = Date.now() - started
+      const shellElapsedMs =
+        clock.currentTimeMillisUnsafe() - started
       const raw = list.map((item) => item.text).join("")
       // 仅模型可见窗口正常化 CLIXML，完整归档仍保留原始输出。
       const normalized = process.platform === "win32" && Shell.ps(input.shell) ? normalizePowerShellOutput(raw) : raw
@@ -753,7 +757,11 @@ export const ShellTool = Tool.define(
       }
 
       // 附录只读取隐藏诊断；采样遗漏的恢复路径仍指向不可变原始归档。
-      const appendix = renderDiagnosticAppendix(diagnostic, { durationMs: Date.now() - started, exitCode: code, config: { enabled: input.compressOutput } })
+      const appendix = renderDiagnosticAppendix(diagnostic, {
+        durationMs: clock.currentTimeMillisUnsafe() - started,
+        exitCode: code,
+        config: { enabled: input.compressOutput },
+      })
       if (appendix) output += "\n\n" + appendix
       // 退出 notice 独立描述进程结束，隐藏诊断不能抑制失败退出码。
       // 这里刻意不回放命令文本、环境变量或原始 metadata，保持模型可见信息的最小安全边界。
@@ -792,7 +800,7 @@ export const ShellTool = Tool.define(
           ...(outputPath ? { outputPath } : {}),
           // truncated 只表示窗口损失，compressed 的收益针对本次可见捕获计算。
           ...bashCompressionMetadata(compressed.stats),
-          durationMs: Date.now() - started,
+          durationMs: clock.currentTimeMillisUnsafe() - started,
           // 错误频率与采样遗漏独立持久化，未观察的长行中段不能被计为无错误。
           diagnosticErrorLikeLines: diagnostic.errorLikeLines,
           diagnosticWarningLikeLines: diagnostic.warningLikeLines,

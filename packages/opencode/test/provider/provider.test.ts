@@ -2586,7 +2586,8 @@ Array.of("dev", "timestamp", "stderr").forEach((mode) => it.instance(`SSE wrap: 
       : Logging.fileLogger(path.join(dir, mode === "dev" ? "dev.log" : "2026-10-21T000000.log")),
   ]).pipe(Layer.provide(NodeFileSystem.layer), Layer.orDie)
   // 先发布前序日志再运行现有真实SDK路径，保留目标不可变作用域而非复活全局Log.init。
-  yield* Effect.logInfo("previous SSE logger state", { mode }).pipe(Effect.andThen(Effect.gen(function* () {
+  const baseline = yield* Effect.logInfo("previous SSE logger state", { mode }).pipe(
+    Effect.andThen(Effect.gen(function* () {
       const provider = yield* Provider.Service
       const baseline = yield* Effect.promise(() => Bun.file(logfile).text())
       const g = globalThis as unknown as Record<PropertyKey, ReadableStreamDefaultController<Uint8Array>[] | undefined>
@@ -2628,19 +2629,7 @@ Array.of("dev", "timestamp", "stderr").forEach((mode) => it.instance(`SSE wrap: 
       // 控制组的 sse.end 落盘即确定性关闭负断言窗口，不需要任何固定 sleep。
       yield* race("race-a", true)
       yield* race("race-b", false)
-      const deadline = Date.now() + 10_000
-      let delta = ""
-      const ended = (id: string) =>
-        delta.split("\n").filter((line) => line.includes("sse.end") && line.includes(`providerID=${id}`))
-      while (Date.now() < deadline) {
-        delta = (yield* Effect.promise(() => Bun.file(logfile).text())).slice(baseline.length)
-        // 就绪必须来自同一条控制组EOF，不能拼接取消组EOF与控制组的其他事件。
-        if (ended("race-b").length > 0) break
-        yield* Effect.sleep("25 millis")
-      }
-      // 控制组必须可见，证明遥测可观测、下面的空断言不是恒真。
-      expect(ended("race-b")).not.toEqual([])
-      expect(ended("race-a")).toEqual([])
+      return baseline
   }).pipe(
     // 在getSDK捕获EffectBridge之前安装真实文件logger，不改Global.Path.log或重建全局Log。
     Effect.provide(Logger.layer([Logging.fileLogger(logfile)]).pipe(Layer.provide(NodeFileSystem.layer), Layer.orDie)),
@@ -2649,6 +2638,16 @@ Array.of("dev", "timestamp", "stderr").forEach((mode) => it.instance(`SSE wrap: 
     Effect.provide(prior),
     Effect.scoped,
   )
+  // 真实 logger scope 已 flush，控制组 EOF 与取消组负断言使用同一完整日志。
+  const delta = (
+    yield* Effect.promise(() => Bun.file(logfile).text())
+  ).slice(baseline.length)
+  const ended = (id: string) =>
+    delta
+      .split("\n")
+      .filter((line) => line.includes("sse.end") && line.includes(`providerID=${id}`))
+  expect(ended("race-b")).not.toEqual([])
+  expect(ended("race-a")).toEqual([])
 })))
 
 it.effect("opencode loader keeps paid models when auth exists", () =>
@@ -2711,24 +2710,22 @@ it.instance("provider request byte accounting preserves UTF8 content and stream 
       if ((yield* Effect.promise(() => reader.read())).done) break
     }
     expect(JSON.parse(sent).messages[0].content).toBe(prompt)
-    let log = ""
-    const deadline = Date.now() + 10_000
-    while (Date.now() < deadline) {
-      log = yield* Effect.promise(() => Bun.file(logfile).text())
-      if (log.includes("sse.end")) break
-      yield* Effect.sleep("25 millis")
-    }
-    expect(log).toContain("sse.end")
-    const line = log.split("\n").find((line) => line.includes("fetch.start") && line.includes("bodyBytes="))
-    // 先证明实际日志存在，防止空值转换成数字后让长度断言失去判别力。
-    expect(line).toBeDefined()
-    const observed = Number(line?.match(/bodyBytes=(\d+)/)?.[1])
-    // 独立编码oracle核对真实wire字节数，避免复用生产的无分配长度算法。
-    expect(observed).toBe(new TextEncoder().encode(sent).byteLength)
   }).pipe(
     // 必须在getLanguage捕获bridge前安装logger，验证本次请求的日志环境。
     Effect.provide(Logger.layer([Logging.fileLogger(logfile)]).pipe(Layer.provide(NodeFileSystem.layer), Layer.orDie)),
     Effect.scoped,
+  )
+  const log = yield* Effect.promise(() => Bun.file(logfile).text())
+  expect(log).toContain("sse.end")
+  const line = log
+    .split("\n")
+    .find((line) => line.includes("fetch.start") && line.includes("bodyBytes="))
+  // 先证明实际日志存在，防止空值转换成数字后让长度断言失去判别力。
+  expect(line).toBeDefined()
+  const observed = Number(line?.match(/bodyBytes=(\d+)/)?.[1])
+  // 独立编码oracle核对真实wire字节数，避免复用生产的无分配长度算法。
+  expect(observed).toBe(
+    new TextEncoder().encode(sent).byteLength,
   )
 }), {
   config: {

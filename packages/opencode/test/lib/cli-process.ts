@@ -30,9 +30,9 @@ import { TestLLMServer } from "./llm-server"
 import { testProviderConfig } from "./test-provider"
 import { it } from "./effect"
 import { markPluginDependenciesReady } from "../fixture/plugin"
+import { testCLI } from "./cli-build"
 
-const opencodeRoot = path.resolve(import.meta.dir, "../../")
-const cliEntry = path.join(opencodeRoot, "src/index.ts")
+const cli = (await testCLI()).executable
 
 export const testModelID = "test/test-model"
 
@@ -76,6 +76,7 @@ function isolatedEnv(home: string, configJson: string): Record<string, string> {
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_DISABLE_AUTOCOMPACT: "1",
     OPENCODE_DISABLE_MODELS_FETCH: "1",
+    OPENCODE_MODELS_PATH: path.join(home, "models.json"),
     OPENCODE_AUTH_CONTENT: "{}",
   }
 }
@@ -205,6 +206,7 @@ export function withCliFixture<A, E>(
     )
     // PURE 不跳过 Config 的依赖准备；复用既有标记，避免行为测试安装外部包。
     yield* Effect.promise(() => markPluginDependenciesReady(path.join(home, ".config", "opencode")))
+    yield* fs.writeFileString(path.join(home, "models.json"), "{}")
 
     const configJson = JSON.stringify(testProviderConfig(llm.url))
     const env = isolatedEnv(home, configJson)
@@ -216,7 +218,7 @@ export function withCliFixture<A, E>(
       // on `Bun.stdin.text()` (see src/cli/cmd/run.ts — non-TTY stdin is
       // consumed as the prompt). The old Process.run wrapper defaulted to
       // ignore; ChildProcess.make defaults to pipe, so we set it explicitly.
-      const command = ChildProcess.make("bun", ["run", cliEntry, ...args], {
+      const command = ChildProcess.make(cli, args, {
         cwd: home,
         env: { ...env, ...opts?.env },
         extendEnv: true,
@@ -288,7 +290,7 @@ export function withCliFixture<A, E>(
       const options = runOpts(opts)
       const proc = yield* Effect.acquireRelease(
         Effect.sync(() =>
-          Bun.spawn(["bun", "run", cliEntry, ...runArgs(message, opts)], {
+          Bun.spawn([cli, ...runArgs(message, opts)], {
             cwd: home,
             env: { ...process.env, ...env, ...options?.env },
             stdin: "ignore",
@@ -329,7 +331,7 @@ export function withCliFixture<A, E>(
       // as a finalizer error during test teardown.
       const proc = yield* Effect.acquireRelease(
         Effect.sync(() =>
-          Bun.spawn(["bun", "run", cliEntry, ...argv], {
+          Bun.spawn([cli, ...argv], {
             cwd: home,
             env: { ...process.env, ...env, ...opts?.env },
             stdout: "pipe",
@@ -400,7 +402,7 @@ export function withCliFixture<A, E>(
       // Either way we await proc.exited so the test scope doesn't leak.
       const proc = yield* Effect.acquireRelease(
         Effect.sync(() =>
-          Bun.spawn(["bun", "run", cliEntry, ...argv], {
+          Bun.spawn([cli, ...argv], {
             cwd: opts?.cwd ?? home,
             // ACP 可指定自己的 cwd，PWD 必须跟随它；保留调用者的显式环境覆盖。
             env: { ...process.env, ...env, PWD: opts?.cwd ?? home, ...opts?.env },

@@ -1,5 +1,5 @@
 import { $ } from "bun"
-import { describe, expect, test } from "bun:test"
+import { describe, expect, jest, test } from "bun:test"
 import fs from "fs/promises"
 import { withTimeout } from "../../src/util/timeout"
 import { DISPOSAL_TIMEOUT, disposeAllInstances, tmpdir, withDisposalTimeout, withTestInstance } from "./fixture"
@@ -44,17 +44,22 @@ describe("withDisposalTimeout", () => {
     // 避免 hang 场景 poison testInstanceRuntime 的 cachedDisposeAll fiber
     // （Effect.cachedWithTTL(Duration.zero) 缓存 in-flight fiber，永不 settle
     // 则永久缓存，后续所有 disposeAll 调用 join 同一个 stuck fiber）。
-    const start = Date.now()
-    // 先让出异步测试再断言结果，避免 resolves 匹配器同步重入事件循环。
-    const result = await withTimeout(
-      withDisposalTimeout(new Promise(() => {}), "test-hang"),
-      DISPOSAL_TIMEOUT + 2_000,
-    )
-    expect(result).toBeUndefined()
-    const elapsed = Date.now() - start
-
-    // 同一事件循环内比较五秒完成与原七秒保护，宿主暂停不应变成 disposal 的额外耗时。
-    expect(elapsed).toBeGreaterThanOrEqual(DISPOSAL_TIMEOUT)
+    jest.useFakeTimers()
+    try {
+      const start = Date.now()
+      const pending = withTimeout(
+        withDisposalTimeout(new Promise(() => {}), "test-hang"),
+        DISPOSAL_TIMEOUT + 2_000,
+      )
+      // 读取实际完成点，提前触发的 timer 仍会违反原来的五秒下界。
+      jest.advanceTimersToNextTimer()
+      const result = await pending
+      expect(result).toBeUndefined()
+      const elapsed = Date.now() - start
+      expect(elapsed).toBeGreaterThanOrEqual(DISPOSAL_TIMEOUT)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   test("does not emit a timeout warning when the promise settles first", async () => {
@@ -63,11 +68,12 @@ describe("withDisposalTimeout", () => {
     const warnings: string[] = []
     const originalWarn = console.warn
     console.warn = (msg: string) => warnings.push(msg)
+    jest.useFakeTimers()
     try {
       await withDisposalTimeout(Promise.resolve("ok"), "test-no-leak")
-      // 等待超过 DISPOSAL_TIMEOUT 确保 setTimeout 不会延迟触发
-      await Bun.sleep(DISPOSAL_TIMEOUT + 200)
+      jest.advanceTimersByTime(DISPOSAL_TIMEOUT + 200)
     } finally {
+      jest.useRealTimers()
       console.warn = originalWarn
     }
     expect(warnings).toEqual([])

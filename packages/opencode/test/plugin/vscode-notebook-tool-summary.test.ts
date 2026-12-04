@@ -1,4 +1,4 @@
-import { beforeEach, expect, mock, test } from "bun:test"
+import { beforeEach, expect, jest, mock, spyOn, test } from "bun:test"
 import { tmpdir } from "../fixture/fixture"
 
 const NotebookCellKind = { Markup: 1, Code: 2 } as const
@@ -570,12 +570,28 @@ test("configure returns selection-requested when selectKernel does not resolve i
     exports: { kernels: { getKernel: async () => undefined } },
     async activate() { this.isActive = true; return this.exports },
   })
-  // 验证真实15秒期限，不修改全局计时器而污染其它处理器测试。
-  const result = await notebookEnv({ filePath: notebookPath, operation: "configure" })
-  // 超时后应返回 selection-requested，而非阻塞或失败
-  const data = result.data as Record<string, unknown>
-  expect(data.status).toBe("selection-requested")
-  expect(result.summary).toContain("selection-requested")
+  jest.useFakeTimers()
+  const native = globalThis.setTimeout
+  const ready = Promise.withResolvers<void>()
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(new Proxy(native, {
+    apply(target, receiver, args) {
+      const handle = Reflect.apply(target, receiver, args)
+      if (args[1] === 15000) ready.resolve()
+      return handle
+    },
+  }))
+  try {
+    const pending = notebookEnv({ filePath: notebookPath, operation: "configure" })
+    await ready.promise
+    jest.advanceTimersByTime(15000)
+    const result = await pending
+    const data = result.data as Record<string, unknown>
+    expect(data.status).toBe("selection-requested")
+    expect(result.summary).toContain("selection-requested")
+  } finally {
+    timer.mockRestore()
+    jest.useRealTimers()
+  }
 }, 20_000)
 
 test("configure returns configured when selectKernel immediately accepts and kernel is active", async () => {
