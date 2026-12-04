@@ -1,7 +1,8 @@
 // 真实配置解码与宿主 Session 共用依赖层，模式矩阵不能用手写结果代替解析。
 import { expect, spyOn } from "bun:test"
 import { CodeMode } from "@opencode-ai/codemode"
-import { ConfigProvider, Deferred, Effect, Exit, Fiber, Layer, Option, Schema, Stream } from "effect"
+import { Clock, ConfigProvider, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schema, Scope, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import path from "node:path"
 import { mkdir } from "node:fs/promises"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -29,7 +30,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { isRecord } from "@/util/record"
 import { ProviderTest } from "../fake/provider"
 import { TestConfig } from "../fixture/config"
-import { TestInstance, disposeAllInstancesEffect } from "../fixture/fixture"
+import { TestInstance, disposeAllInstancesEffect, withTmpdirInstance } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"
@@ -1924,7 +1925,7 @@ for (const ending of ["await", "return", "abort"])
 
 it.instance("execute timeout settles real children and preserves completed mutation evidence", () =>
   Effect.gen(function* () {
-    // 真实计时覆盖 SessionTools 的子调用与父错误投影；虚拟时钟用例另行验证精确十分钟默认值。
+    // 真实进程组回收包含轮询与升级窗口，和执行预算共用实时钟。
     const instance = yield* TestInstance
     const fixture = yield* resolveTools()
     const command = process.platform === "win32" ? "Write-Output TIMEOUT_READY; Start-Sleep -Seconds 30" : "echo TIMEOUT_READY; sleep 30"
@@ -1940,7 +1941,7 @@ it.instance("execute timeout settles real children and preserves completed mutat
           `await tools.$opencode.apply_patch({patchText:${JSON.stringify(first)}});
       await tools.$opencode.bash({command:${JSON.stringify(command)}});
       await tools.$opencode.apply_patch({patchText:${JSON.stringify(later)}});`,
-          // 宿主冷启动可能超过1秒；5秒仍远短于子进程30秒睡眠，覆盖同一超时清理路径。
+          // 五秒预算保持原值，子进程的三十秒等待只能由取消路径结束。
           "5000",
         ],
         messages: [],
@@ -1980,6 +1981,7 @@ it.instance("execute timeout settles real children and preserves completed mutat
     expect(projected).toContain("before-timeout.txt")
     expect(projected).toContain("completed")
   }),
+  30_000,
 )
 
 it.instance("dismissed question terminates execute rather than entering its catch mutation", () =>
@@ -2458,17 +2460,35 @@ it.instance("final Execute failure bounds original diagnostics and provider erro
   expect(full).toContain("CAPTURED_LOG")
 }))
 
-it.instance("final Execute long success includes real elapsed notice in one saved receipt", () => Effect.gen(function* () {
+it.effect("final Execute long success includes real elapsed notice in one saved receipt", () => Effect.gen(function* () {
   const observed = yield* observeFinalReceipt()
   const fixture = yield* resolveTools()
-  const command = process.platform === "win32" ? "Start-Sleep -Seconds 121" : "sleep 121"
-  const started = Date.now()
-  // 真实子进程运行 121 秒；不替换时钟或伪造已耗时字段。
-  yield* fixture.processor.process({ user: fixture.user, sessionID: fixture.session.id, model: provider.model,
+  const instance = yield* TestInstance
+  const release = Effect.promise(() =>
+    Bun.write(path.join(instance.directory, ".long-done"), "done"),
+  )
+  yield* Effect.addFinalizer(() => release)
+  const command = process.platform === "win32"
+    ? "Write-Output LONG_CHILD; while (-not (Test-Path .long-done)) { Start-Sleep -Milliseconds 10 }"
+    : "echo LONG_CHILD; while [ ! -f .long-done ]; do sleep 0.01; done"
+  const started = yield* Clock.currentTimeMillis
+  const pending = yield* fixture.processor.process({ user: fixture.user, sessionID: fixture.session.id, model: provider.model,
     agent: fixture.agent,
     system: [`await tools.$opencode.bash({command:${JSON.stringify(command)},timeout:150000}); return "LONG_HEAD" + "x".repeat(36_000) + "LONG_TAIL";`, "150000"],
-    messages: [], tools: fixture.tools })
-  expect(Date.now() - started).toBeGreaterThanOrEqual(120_000)
+    messages: [], tools: fixture.tools }).pipe(Effect.forkScoped)
+  // 先观察真实 child 的运行中输出，再推进期限并放行，避免把启动耗时算作长执行。
+  yield* pollWithTimeout(
+    fixture.sessions.messages({ sessionID: fixture.session.id }).pipe(Effect.map((messages) =>
+      messages.flatMap((message) => message.parts).find((part) => part.type === "tool" && part.tool === "bash" &&
+        part.state.status === "running" && String(part.state.metadata?.output).includes("LONG_CHILD")),
+    )),
+    "long child never reached its readiness marker",
+    "170 seconds",
+  ).pipe(TestClock.withLive)
+  yield* TestClock.adjust(121_000)
+  yield* release
+  yield* Fiber.join(pending)
+  expect((yield* Clock.currentTimeMillis) - started).toBeGreaterThanOrEqual(120_000)
   const messages = yield* fixture.sessions.messages({ sessionID: fixture.session.id })
   const parts = messages.flatMap((message) => message.parts)
   const parent = parts.find((part) => part.type === "tool" && part.tool === "execute")
@@ -2479,7 +2499,7 @@ it.instance("final Execute long success includes real elapsed notice in one save
   expect(full.match(/reason="completed"/g)).toHaveLength(1)
   expect((yield* finalModelReceipt(messages)).value).toBe(parent.state.output)
   expect(parts.find((part) => part.type === "tool" && part.tool === "bash")).toMatchObject({ state: { status: "completed" } })
-}), 170_000)
+}).pipe(withTmpdirInstance()), 170_000)
 
 it.instance("final Execute interruption includes its abort notice in the same budget", () => Effect.gen(function* () {
   const instance = yield* TestInstance
@@ -2522,7 +2542,7 @@ it.instance("final Execute interruption includes its abort notice in the same bu
 for (const cleanupMs of [200, 3000]) {
   // 200ms 与 3000ms 分别落在旧两秒宽限两侧，同一断言必须区分快清理与越界慢清理。
   for (const ending of ["cancel", "error", "timeout"]) {
-    it.instance(
+    it.effect(
       `Execute settlement owns ${cleanupMs}ms cleanup on ${ending}`,
       () =>
         Effect.gen(function* () {
@@ -2538,6 +2558,7 @@ for (const cleanupMs of [200, 3000]) {
           const plugin = yield* Plugin.Service
           const entered = yield* Deferred.make<void>()
           const cleaned = yield* Deferred.make<void>()
+          const cleaning = yield* Deferred.make<void>()
           // 只阻塞真实 glob 的 before hook，Read、权限检查和 child 登记仍走产品路径，不能由测试伪造完成结果。
           const fixture = yield* resolveTools().pipe(
             Effect.provideService(Plugin.Service, {
@@ -2547,7 +2568,10 @@ for (const cleanupMs of [200, 3000]) {
                   ? Deferred.succeed(entered, undefined).pipe(
                       Effect.andThen(Effect.never),
                       Effect.ensuring(
-                        Effect.sleep(cleanupMs).pipe(Effect.andThen(Deferred.succeed(cleaned, undefined))),
+                        Deferred.succeed(cleaning, undefined).pipe(
+                          Effect.andThen(Effect.sleep(cleanupMs)),
+                          Effect.andThen(Deferred.succeed(cleaned, undefined)),
+                        ),
                       ),
                     )
                   : plugin.trigger(name, input, output),
@@ -2572,11 +2596,17 @@ for (const cleanupMs of [200, 3000]) {
             })
             .pipe(Effect.forkScoped)
           // 等叶调用确实进入后再退出，排除取消发生在登记前而误测成空任务成功清理。
-          yield* awaitWithTimeout(Deferred.await(entered), "leaf never entered")
-          if (ending === "cancel") yield* Fiber.interrupt(pending)
-          else yield* Fiber.join(pending)
-          // 返回即证明清理已完成；不额外等待 cleaned 或 sleep，避免把抢先终态化藏起来。
-          expect(yield* Deferred.isDone(cleaned)).toBe(true)
+          yield* awaitWithTimeout(Deferred.await(entered), "leaf never entered").pipe(TestClock.withLive)
+          const settled = yield* (ending === "cancel" ? Fiber.interrupt(pending) : Fiber.join(pending)).pipe(
+            Effect.andThen(Deferred.isDone(cleaned)),
+            Effect.forkScoped,
+          )
+          if (ending === "timeout") yield* TestClock.adjust(300)
+          if (ending === "error") yield* TestClock.adjust(50)
+          yield* awaitWithTimeout(Deferred.await(cleaning), "cleanup never started").pipe(TestClock.withLive)
+          yield* TestClock.adjust(cleanupMs)
+          // 读取父调用实际返回时的状态，后续推进不能掩盖提前结算。
+          expect(yield* Fiber.join(settled)).toBe(true)
           const messages = yield* fixture.sessions.messages({ sessionID: fixture.session.id })
           const parts = messages.flatMap((message) => message.parts)
           const parent = parts.find((part) => part.type === "tool" && part.tool === "execute")
@@ -2603,14 +2633,14 @@ for (const cleanupMs of [200, 3000]) {
             "R30_SETTLEMENT",
             JSON.stringify({ cleanupMs, ending, cleaned: true, length: receipt.value.length, full: full.length }),
           )
-        }),
+        }).pipe(withTmpdirInstance()),
       15_000,
     )
   }
 }
 
 // 只有实际登记的 Execute 才能延长清理；模型声明而未调用的 Part 仍走原通用收尾。
-it.instance("Execute declaration without invocation does not become a cleanup owner", () =>
+it.effect("Execute declaration without invocation does not become a cleanup owner", () =>
   Effect.gen(function* () {
     const fixture = yield* resolveTools()
     const pending = yield* fixture.processor
@@ -2636,20 +2666,23 @@ it.instance("Execute declaration without invocation does not become a cleanup ow
           ),
         ),
       "declared Part never became running",
-    )
+    ).pipe(TestClock.withLive)
     // 这里允许既有孤儿宽限，但必须在四秒内返回，证明没有把未调用的 Part 加入无限清理屏障。
-    yield* awaitWithTimeout(Fiber.interrupt(pending), "declared-only tool blocked cancellation", "4 seconds")
+    yield* awaitWithTimeout(
+      Fiber.interrupt(pending), "declared-only tool blocked cancellation", "4 seconds",
+    ).pipe(TestClock.withLive)
     const parts = (yield* fixture.sessions.messages({ sessionID: fixture.session.id })).flatMap(
       (message) => message.parts,
     )
     expect(parts.filter((part) => part.type === "tool")).toMatchObject([
       { tool: "execute", state: { status: "error" } },
     ])
-  }),
+  }).pipe(fastCleanup, withTmpdirInstance()),
+  30_000,
 )
 
 // 真实普通 Bash 的 before hook 可不响应 signal；保留 2 秒孤儿宽限，不能等待所有登记 job。
-it.instance("ordinary Bash keeps bounded cleanup when its real before hook ignores cancellation", () =>
+it.effect("ordinary Bash keeps bounded cleanup when its real before hook ignores cancellation", () =>
   Effect.gen(function* () {
     const plugin = yield* Plugin.Service
     const entered = yield* Deferred.make<void>()
@@ -2681,10 +2714,13 @@ it.instance("ordinary Bash keeps bounded cleanup when its real before hook ignor
         tools: fixture.tools,
       })
       .pipe(Effect.forkScoped)
-    yield* awaitWithTimeout(Deferred.await(entered), "Bash hook never entered")
-    yield* awaitWithTimeout(Fiber.interrupt(pending), "ordinary tool lost bounded cleanup", "4 seconds")
+    yield* awaitWithTimeout(Deferred.await(entered), "Bash hook never entered").pipe(TestClock.withLive)
+    const cleanedAtReturn = yield* awaitWithTimeout(
+      Fiber.interrupt(pending).pipe(Effect.andThen(Deferred.isDone(cleaned))),
+      "ordinary tool lost bounded cleanup", "4 seconds",
+    ).pipe(TestClock.withLive)
     // 取消返回时 hook 必须尚未完成，才能排除普通工具偶然先退出而让无限等待实现也通过。
-    expect(yield* Deferred.isDone(cleaned)).toBe(false)
+    expect(cleanedAtReturn).toBe(false)
     const parts = (yield* fixture.sessions.messages({ sessionID: fixture.session.id })).flatMap(
       (message) => message.parts,
     )
@@ -2693,8 +2729,9 @@ it.instance("ordinary Bash keeps bounded cleanup when its real before hook ignor
     })
     // 检查有界返回后才释放普通 hook；释放在前会失去对错误无限等待实现的区分能力。
     yield* Deferred.succeed(release, undefined)
-    yield* awaitWithTimeout(Deferred.await(cleaned), "ordinary fixture cleanup never released")
-  }),
+    yield* awaitWithTimeout(Deferred.await(cleaned), "ordinary fixture cleanup never released").pipe(TestClock.withLive)
+  }).pipe(fastCleanup, withTmpdirInstance()),
+  30_000,
 )
 
 const approval = testEffect(layer({}, undefined, undefined, {}, { "*": "allow", doom_loop: "ask" }))
@@ -2818,7 +2855,7 @@ approval.instance("Execute cancellation after final receipt skips a not-yet-star
 )
 
 // 同轮 Execute 与普通 Bash 的生命周期必须分开：等真实慢清理，不等未响应取消的普通 hook。
-it.instance(
+it.effect(
   "mixed cancellation waits Execute cleanup but bounds ordinary Bash and preserves its receipt",
   () =>
     Effect.gen(function* () {
@@ -2892,18 +2929,26 @@ it.instance(
           tools: fixture.tools,
         })
         .pipe(Effect.forkScoped)
-      yield* awaitWithTimeout(Deferred.await(entered), "mixed Execute never reached slow hook")
-      yield* awaitWithTimeout(Deferred.await(ordinaryEntered), "mixed ordinary Bash never reached hook")
-      const started = Date.now()
-      yield* awaitWithTimeout(
-        Fiber.interrupt(pending),
+      yield* awaitWithTimeout(Deferred.await(entered), "mixed Execute never reached slow hook").pipe(TestClock.withLive)
+      yield* awaitWithTimeout(Deferred.await(ordinaryEntered), "mixed ordinary Bash never reached hook").pipe(TestClock.withLive)
+      const clock = yield* Clock.Clock
+      const started = clock.currentTimeMillisUnsafe()
+      const atReturn = yield* awaitWithTimeout(
+        Fiber.interrupt(pending).pipe(Effect.andThen(Effect.gen(function* () {
+          return {
+            cleaned: yield* Deferred.isDone(cleaned),
+            ordinary: yield* Deferred.isDone(ordinaryCleaned),
+            settled: ordinary.settled,
+            elapsed: clock.currentTimeMillisUnsafe() - started,
+          }
+        }))),
         "mixed cancellation waited indefinitely for ordinary Bash",
         "8 seconds",
-      )
-      const elapsed = Date.now() - started
-      expect(yield* Deferred.isDone(cleaned)).toBe(true)
-      expect(yield* Deferred.isDone(ordinaryCleaned)).toBe(false)
-      expect(ordinary.settled).toBe(false)
+      ).pipe(TestClock.withLive)
+      const elapsed = atReturn.elapsed
+      expect(atReturn.cleaned).toBe(true)
+      expect(atReturn.ordinary).toBe(false)
+      expect(atReturn.settled).toBe(false)
       // 最短耗时与 cleaned 共同证明真的等待三秒叶清理；八秒超时则排除等待普通 hook 无界退出。
       expect(elapsed).toBeGreaterThanOrEqual(3000)
       const messages = yield* fixture.sessions.messages({ sessionID: fixture.session.id })
@@ -2941,7 +2986,7 @@ it.instance(
       yield* pollWithTimeout(
         Effect.sync(() => (ordinary.settled ? true : undefined)),
         "ordinary invocation did not settle after release",
-      )
+      ).pipe(TestClock.withLive)
       // 跨过真实普通 Promise 的返回，再观察持久化内容及恢复文件；不靠睡眠掩盖所有权缺口。
       const later = yield* fixture.sessions.messages({ sessionID: fixture.session.id })
       expect(JSON.stringify(later.flatMap((message) => message.parts).find((part) => part.id === parent.id))).toBe(
@@ -2961,6 +3006,23 @@ it.instance(
           unchanged: true,
         }),
       )
-    }),
+    }).pipe(fastCleanup, withTmpdirInstance()),
   15_000,
 )
+
+function fastCleanup<A, E, R>(self: Effect.Effect<A, E, R>) {
+  return Effect.gen(function* () {
+    const clock = yield* Clock.Clock
+    const scope = yield* Scope.Scope
+    return yield* self.pipe(Effect.provideService(Clock.Clock, {
+      ...clock,
+      sleep: (duration) => Effect.gen(function* () {
+        const ms = Duration.toMillis(duration)
+        if (ms === 2000 || ms === 3000) {
+          yield* TestClock.adjust(duration).pipe(Effect.forkIn(scope))
+        }
+        return yield* clock.sleep(duration)
+      }),
+    }))
+  })
+}

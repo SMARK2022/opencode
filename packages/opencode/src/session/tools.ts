@@ -17,7 +17,7 @@ import { Plugin } from "@/plugin"
 import type { TaskPromptOps } from "@/tool/task"
 import type { GoalTurnContext } from "@/tool/goal"
 import { type Tool as AITool, tool, jsonSchema, type ToolExecutionOptions } from "ai"
-import { Cause, Effect, Exit, Schema } from "effect"
+import { Cause, Clock, Effect, Exit, Schema } from "effect"
 import { Question } from "@/question"
 import { MessageV2 } from "./message-v2"
 import { Session } from "./session"
@@ -295,7 +295,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                 }),
               }
             }
-            const adapterStartedAt = Date.now()
+            const adapterStartedAt = yield* Clock.currentTimeMillis
             const timing = {
               source: mcpTools[item.id] ? "mcp" as const : "local" as const,
               tool: item.id,
@@ -336,7 +336,8 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               output,
             )
             // 包含plugin前后hook的实际adapter耗时；Bash自行装饰，不能重复追加。
-            const adapterElapsedMs = Date.now() - adapterStartedAt
+            const adapterElapsedMs =
+              (yield* Clock.currentTimeMillis) - adapterStartedAt
             if (options.abortSignal?.aborted) {
               if (item.id !== ShellID.ToolID) output.output += "\n\n" + formatExecutionNotice({ source: "tool", severity: "warning", reason: "user_abort", elapsed_ms: adapterElapsedMs })
               yield* input.processor.completeToolCall(options.toolCallId, output)

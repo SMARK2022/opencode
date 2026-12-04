@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import path from "node:path"
 import { tmpdir } from "../fixture/fixture"
-const FIXTURES_DIR = path.join(import.meta.dir, "../tool/fixtures")
-const MIGRATION_SCRIPT = path.join(import.meta.dir, "../../script/migrate-image-attachment.ts")
+import { testCLI } from "../lib/cli-build"
+import sharp from "sharp"
+
+const cli = await testCLI()
+const MIGRATION_SCRIPT = cli.entry("script/migrate-image-attachment.ts")
 async function migrateImageAttachment(args: string[]) {
   // 迁移 CLI 子进程在 Windows 上隐藏 console，覆盖真实入口时不弹 conhost。
   const child = Bun.spawn([process.execPath, MIGRATION_SCRIPT, ...args], { cwd: path.join(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe", windowsHide: process.platform === "win32" })
@@ -39,7 +42,9 @@ describe("image attachment migration", () => {
     // 小WebP作为正常图片基线，能够证明全库扫描不会自动触发重编码。
     const small = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"
     // 同一大图分别落在顶层和Tool中，用于锁定“来源不改变规范化结果”的不变量。
-    const large = Buffer.from(await Bun.file(path.join(FIXTURES_DIR, "large-image.png")).arrayBuffer()).toString("base64")
+    const large = (await sharp({
+      create: { width: 2560, height: 1422, channels: 4, background: "#c08040ff" },
+    }).png().toBuffer()).toString("base64")
     // 保留合法PNG data URL外形，确保迁移面对的是Sharp DecodeError而非参数错误。
     const broken = Buffer.from("truncated image bytes").toString("base64")
     const rows = [

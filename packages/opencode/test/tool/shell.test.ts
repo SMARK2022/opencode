@@ -1,6 +1,6 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { formatShellExecutionNotice, formatLongExecutionNotice } from "../../src/util/output-notice"
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Logger, PlatformError, Sink, Stream } from "effect"
 import { TestClock } from "effect/testing"
@@ -13,7 +13,7 @@ import { ChildProcessSpawner, ExitCode, ProcessId, makeHandle } from "effect/uns
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellTool } from "../../src/tool/shell"
 import { Filesystem } from "@/util/filesystem"
-import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
+import { provideInstance, testInstanceStoreLayer, tmpdir, tmpdirScoped } from "../fixture/fixture"
 import { Permission } from "../../src/permission"
 import { PermissionReviewer } from "../../src/permission/reviewer/service"
 import { PermissionSessionCache } from "../../src/permission/cache/session-cache"
@@ -140,7 +140,9 @@ const ctx = {
 Shell.acceptable.reset()
 const quote = (text: string) => `"${text}"`
 const squote = (text: string) => `'${text}'`
-const projectRoot = path.join(__dirname, "../..")
+const scratch = await tmpdir({ config: { formatter: false, lsp: false } })
+afterAll(() => scratch[Symbol.asyncDispose]())
+const projectRoot = scratch.path
 const bin = quote(process.execPath.replaceAll("\\", "/"))
 const bash = (() => {
   const shell = Shell.acceptable()
@@ -366,7 +368,7 @@ describe("tool.shell", () => {
     60_000,
   )
 
-  it.live(
+  it.effect(
     "does not repeat a durable version when close overlaps publication",
     () =>
       Effect.gen(function* () {
@@ -388,17 +390,18 @@ describe("tool.shell", () => {
         })
         yield* progress.update({ output: "a" })
         yield* Deferred.await(first).pipe(Effect.timeout("2 seconds"))
-        yield* Effect.sleep("1100 millis")
+        yield* TestClock.adjust("1100 millis")
         yield* progress.update({ output: "ab" })
         yield* Deferred.await(second).pipe(Effect.timeout("2 seconds"))
         // close 必须与第二次 publication 重叠；短暂窗口只放大已证实的生命周期竞态。
         const closing = yield* progress.close().pipe(Effect.forkScoped)
-        yield* Effect.sleep("20 millis")
+        yield* TestClock.adjust("20 millis")
         yield* Deferred.succeed(release, undefined)
         yield* Fiber.join(closing)
         // 每个 version 对应一次 durable Part transaction，重复值就是额外磁盘写入。
         expect(versions).toEqual([1, 2])
       }),
+    30_000,
   )
 
   it.live(
@@ -2423,7 +2426,7 @@ describe("tool.shell post-root lifetime", () => {
     ),
   )
 
-  it.live("starts its execution budget after the existing permission wait", () =>
+  it.effect("starts its execution budget after the existing permission wait", () =>
     runIn(
       projectRoot,
       Effect.gen(function* () {
@@ -2433,13 +2436,14 @@ describe("tool.shell post-root lifetime", () => {
           { command: "echo approved", timeout: 3000, description: "Run after approval" },
           {
             ...ctx,
-            ask: () => Effect.sleep(3200),
+            ask: () => TestClock.adjust(3200),
           },
         )
         expect(result.metadata.exit).toBe(0)
         expect(result.output.trim()).toBe("approved")
       }),
     ),
+    30_000,
   )
 })
 
@@ -2704,23 +2708,28 @@ describe("tool.shell abort", () => {
     ),
   )
 
-  it.live("adds hidden diagnostics without suppressing non-empty failure exit notice", () =>
+  it.effect("adds hidden diagnostics without suppressing non-empty failure exit notice", () =>
     runIn(
       projectRoot,
       Effect.gen(function* () {
         const script = [
           "console.error(String.fromCharCode(102,97,116,97,108,58,32,104,105,100,100,101,110,32,114,111,111,116,32,99,97,117,115,101))",
-          "await new Promise((resolve) => setTimeout(resolve, 2100))",
           `for (let i = 0; i < ${Truncate.MAX_LINES + 500}; i++) console.log(String.fromCharCode(116,97,105,108,32,108,105,110,101,32) + i + String.fromCharCode(32) + String.fromCharCode(120).repeat(80))`,
           "process.exit(9)",
         ].join(";")
         const command = `${bin} -e ${evalarg(script)}`
-        // #289：诊断场景脚本较慢（2.1s 等待根因行）且触发截断，15s 超时留足余量
+        // 初始 metadata 之后推进诊断时长，输出与退出仍由真实子进程产生。
         const result = yield* run({
           command: PS.has(sh()) ? `& ${command}` : command,
           // 这个用例只验证 tail 截断隐藏区会生成诊断附录；关闭压缩，并让尾部
           // 文本同时超过默认行数/字节阈值，避免平台输出差异让 root cause 仍可见。
           compress_output: false,
+        }, {
+          ...ctx,
+          metadata: (input) =>
+            input.metadata?.progressVersion === 0
+              ? TestClock.adjust(2100)
+              : Effect.void,
         })
 
         expect(result.metadata.exit).toBe(9)
@@ -2734,18 +2743,23 @@ describe("tool.shell abort", () => {
     15_000,
   )
 
-  it.live("keeps visible diagnostics out of appendix without suppressing exit notice", () =>
+  it.effect("keeps visible diagnostics out of appendix without suppressing exit notice", () =>
     runIn(
       projectRoot,
       Effect.gen(function* () {
         const script = [
-          "await new Promise((resolve) => setTimeout(resolve, 2100))",
           "console.log(String.fromCharCode(102,97,116,97,108,58,32,118,105,115,105,98,108,101,32,114,111,111,116,32,99,97,117,115,101))",
           "process.exit(9)",
         ].join(";")
         const command = `${bin} -e ${evalarg(script)}`
         const result = yield* run({
           command: PS.has(sh()) ? `& ${command}` : command,
+        }, {
+          ...ctx,
+          metadata: (input) =>
+            input.metadata?.progressVersion === 0
+              ? TestClock.adjust(2100)
+              : Effect.void,
         })
 
         expect(result.metadata.exit).toBe(9)

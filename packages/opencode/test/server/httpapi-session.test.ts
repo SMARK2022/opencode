@@ -620,7 +620,7 @@ describe("session HttpApi", () => {
     { git: true, config: { formatter: false, lsp: false } },
   )
 
-  it.instance(
+  testEffect(appLayer).instance(
     "streams no-limit messages oldest-first across page boundaries",
     () => Effect.gen(function* () {
       const test = yield* TestInstance
@@ -692,7 +692,7 @@ describe("session HttpApi", () => {
     { git: true, config: { formatter: false, lsp: false } },
   )
 
-  it.instance(
+  testEffect(appLayer).instance(
     "keeps a fixed forward boundary when messages arrive during streaming",
     () => Effect.gen(function* () {
       const test = yield* TestInstance

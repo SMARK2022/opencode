@@ -9,7 +9,7 @@
  *
  * 隔离：OPENCODE_LOCK_PATH 设置为临时目录，测试不会触碰真实 XDG state 目录。
  */
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, jest, test } from "bun:test"
 import { mkdir, rename } from "fs/promises"
 // #495：win32 spawn adapter 测试沿目标唯一 DaemonProcess seam。
 import { DaemonProcess, connectionInfo, discoverOrSpawnDaemon, type DiscoverDaemonDeps } from "../../../src/cli/cmd/tui"
@@ -27,8 +27,12 @@ import { win32DetachConsole } from "@opencode-ai/tui/terminal-win32"
 import stripAnsi from "strip-ansi"
 import { spawn } from "@opencode-ai/core/pty/pty.bun"
 import { Flock } from "@opencode-ai/core/util/flock"
+import { testCLI } from "../../lib/cli-build"
 
-const WORKER_TS = fileURLToPath(new URL("../../../src/cli/tui/worker.ts", import.meta.url))
+const cli = await testCLI()
+const CLI = cli.executable
+const WORKER_TS = cli.entry("src/cli/tui/worker.ts")
+const CHILD_CLOCK = fileURLToPath(new URL("../../fixture/child-clock.ts", import.meta.url))
 
 // #495：maintenance retry 注入 worker——mock fs/promises.rename 注入一次 EACCES 并发布 marker。
 const MAINTENANCE_RETRY_WORKER = fileURLToPath(new URL("./maintenance-retry-worker.ts", import.meta.url))
@@ -38,7 +42,7 @@ const TASK_WRITE_RETRY_WORKER = fileURLToPath(new URL("./task-write-retry-worker
 
 // #495：marker 读取以 published readiness 为准——不依赖调度延迟或 elapsed-time 断言。
 // stop 的命令注册和参数解析必须通过真实 CLI 入口保留回归覆盖。
-const INDEX_TS = fileURLToPath(new URL("../../../src/index.ts", import.meta.url))
+const INDEX_TS = cli.entry("src/index.ts")
 const credentials = { username: "daemon-test", password: "daemon-test-password" }
 
 // 启动窗只是慢宿主的兜底；行为由已发布信号、PID和独立的关闭期限验证。
@@ -112,16 +116,37 @@ function controlRequest(
   })
 }
 
-async function runDaemonStop(lockPath: string, env: Record<string, string> = {}) {
+async function runDaemonStop(
+  lockPath: string,
+  env: Record<string, string> = {},
+  advance?: Promise<unknown>,
+) {
   await prepareCliData(lockPath)
   // 用 argv 数组保留路径和密码中的空格，并从真实入口验证命令注册。
-  const proc = spawnBackground([process.execPath, INDEX_TS, "daemon", "stop"], {
+  const args = advance
+    ? [process.execPath, "--preload", CHILD_CLOCK, INDEX_TS, "daemon", "stop"]
+    : [CLI, "daemon", "stop"]
+  const proc = spawnBackground(args, {
+    ipc() {},
     env: isolatedDaemonEnv(lockPath, env),
     stdin: "ignore",
     stdout: "ignore",
     stderr: "pipe",
   })
-  const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()])
+  const output = async () => {
+    let value = ""
+    let sent = false
+    for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
+      value += chunk
+      if (!sent && advance && value.includes("Stopping opencode daemon pid=")) {
+        sent = true
+        await advance
+        proc.send("advance")
+      }
+    }
+    return value
+  }
+  const [exitCode, stderr] = await Promise.all([proc.exited, output()])
   return { exitCode, stderr }
 }
 
@@ -133,7 +158,7 @@ async function runInteractiveDb(
   beforeAnswer: () => Promise<unknown> = async () => {},
   observe: (chunk: string) => void = () => {},
 ) {
-  const proc = spawn(process.execPath, [INDEX_TS, "db", ...args], {
+  const proc = spawn(CLI, ["db", ...args], {
     name: "xterm-256color",
     cols: 100,
     rows: 30,
@@ -179,7 +204,7 @@ async function runDaemonMachine(
   env: Record<string, string> = {},
 ) {
   await prepareCliData(lockPath)
-  const args = [process.execPath, INDEX_TS, "daemon", command, "--json"]
+  const args = [CLI, "daemon", command, "--json"]
   if (command === "start") args.push("--launcher-pid", String(process.pid))
   const proc = spawnBackground(args, {
     env: isolatedDaemonEnv(lockPath, env),
@@ -212,7 +237,7 @@ async function waitForDaemonLog(lockPath: string, pid: number, marker: string) {
 
 // 进程创建与活体就绪分开：预期立即退出的生命周期不应要求父进程抢到短暂健康窗口。
 function startDaemon(lockPath: string, env: Record<string, string> = {}) {
-  return spawnBackground([process.execPath, WORKER_TS], {
+  return spawnBackground([CLI], {
     env: {
       ...isolatedDaemonEnv(lockPath, env),
       OPENCODE_PROCESS_ROLE: "worker",
@@ -256,16 +281,21 @@ async function spawnDaemon(lockPath: string, env: Record<string, string> = {}) {
 // disposer 永不完成，用来稳定制造原始 teardown 卡点而不是依赖时间竞争。
 // 目标 worker 以模块 import 在 -e 子进程内启动，与 spawnDaemon 同一入口语义。
 async function spawnHangingDisposerDaemon(lockPath: string) {
-  const registry = pathToFileURL(fileURLToPath(new URL("../../../src/effect/instance-registry.ts", import.meta.url))).href
+  const registry = pathToFileURL(cli.entry("src/effect/instance-registry.ts")).href
   const worker = pathToFileURL(WORKER_TS).href
   const wrapper = [
     `const { registerDisposer } = await import(${JSON.stringify(registry)})`,
     `await import(${JSON.stringify(worker)})`,
-    `registerDisposer(async () => new Promise(() => {}))`,
+    `registerDisposer(async () => { process.send("disposer-entered"); return new Promise(() => {}) })`,
     `process.stdout.write("disposer-ready\\n")`,
   ].join("\n")
   // #523：wrapper 内的 \\n 必须保持双反斜杠——模板字面量消费一次，-e 解析再消费一次。
-  const proc = spawnBackground([process.execPath, "-e", wrapper], {
+  const clockReady = Promise.withResolvers<void>()
+  const proc = spawnBackground([process.execPath, "--preload", CHILD_CLOCK, "-e", wrapper], {
+    ipc(message, child) {
+      if (message === "clock-ready") clockReady.resolve()
+      if (message === "disposer-entered") child.send("advance-deadline")
+    },
     env: {
       ...isolatedDaemonEnv(lockPath),
       OPENCODE_PROCESS_ROLE: "worker",
@@ -296,7 +326,7 @@ async function spawnHangingDisposerDaemon(lockPath: string) {
     await proc.exited.catch(() => undefined)
     throw error
   })
-  return { proc, lock }
+  return { proc, lock, clockReady: clockReady.promise }
 }
 
 async function spawnProbeDaemon(lockPath: string, probe: string) {
@@ -384,7 +414,7 @@ async function readLineMatching(stream: ReadableStream<Uint8Array> | null, predi
 async function spawnEnsureLauncher(lockPath: string) {
   // 与其他CLI夹具共用迁移marker，首次数据迁移不占启动期中断的观测窗口。
   await prepareCliData(lockPath)
-  const tuiURL = pathToFileURL(fileURLToPath(new URL("../../../src/cli/cmd/tui.ts", import.meta.url))).href
+  const tuiURL = pathToFileURL(cli.entry("src/cli/cmd/tui.ts")).href
   const launcherCode = `
     const { discoverOrSpawnDaemon } = await import(${JSON.stringify(tuiURL)})
     await discoverOrSpawnDaemon({ port: 0, hostname: "127.0.0.1", mdns: false, "mdns-domain": "opencode.local", cors: [] })
@@ -739,11 +769,19 @@ describe("daemon lifecycle", () => {
         const gated = await readUntil(reader, "rename-blocked-2", 30_000)
         expect(gated).toContain("stage:stale-rename")
         // 3s 故意失败窗：dump 须同时含 stage:stale-rename 与 rename-blocked-2（outcome A）。
-        await expect(readUntil(reader, "force-a-missing-marker", 3_000)).rejects.toThrow(
-          /timed out waiting for "force-a-missing-marker"[\s\S]*stage:stale-rename[\s\S]*rename-blocked-2/,
-        )
+        jest.useFakeTimers()
+        try {
+          const pending = readUntil(reader, "force-a-missing-marker", 3_000)
+          jest.advanceTimersByTime(3_000)
+          await expect(pending).rejects.toThrow(
+            /timed out waiting for "force-a-missing-marker"[\s\S]*stage:stale-rename[\s\S]*rename-blocked-2/,
+          )
+        } finally {
+          jest.useRealTimers()
+        }
       } finally {
         reader.releaseLock()
+        proc.stdin.end()
         if (ServerLock.alive(proc.pid)) proc.kill("SIGTERM")
         await proc.exited.catch(() => undefined)
       }
@@ -904,7 +942,7 @@ describe("daemon lifecycle", () => {
     async () => {
       await using tmp = await tmpdir({ git: true })
       const lockPath = path.join(tmp.path, "tui-server.json")
-      const { proc, lock } = await spawnHangingDisposerDaemon(lockPath)
+      const { proc, lock, clockReady } = await spawnHangingDisposerDaemon(lockPath)
 
       try {
         const configURL = new URL(`http://127.0.0.1:${lock.port}/config`)
@@ -914,6 +952,8 @@ describe("daemon lifecycle", () => {
         expect((await fetch(configURL, { headers: ServerLock.headers(credentials) })).ok).toBe(true)
         // #523：直接给 worker SIGTERM，刻意绕开 CLI force path，才能单独验证 worker deadline。
         // 若 deadline 无效，进程会活到 20s 测试上限而不是 5s timer。
+        proc.send("start-deadline")
+        await clockReady
         process.kill(proc.pid, "SIGTERM")
         const exit = await Promise.race([proc.exited, Bun.sleep(7_000).then(() => "timeout" as const)])
         expect(exit).not.toBe("timeout")
@@ -978,7 +1018,7 @@ describe("daemon lifecycle", () => {
           if (lock?.pid === proc.pid) break
           await Bun.sleep(25)
         }
-        const result = await runDaemonStop(lockPath)
+        const result = await runDaemonStop(lockPath, {}, Promise.resolve())
         expect(result.exitCode).toBe(0)
         // #523：Force-stopped 文案只在同 owner 复核+SIGKILL 成功路径出现。
         expect(result.stderr).toContain("Force-stopped opencode daemon.")
@@ -1226,7 +1266,8 @@ describe("daemon lifecycle", () => {
           await Bun.sleep(POLL_INTERVAL_MS)
         }
 
-        const resultPromise = runDaemonStop(lockPath)
+        const replacementReady = Promise.withResolvers<void>()
+        const resultPromise = runDaemonStop(lockPath, {}, replacementReady.promise)
         let replacementPid: number | undefined
         // #523：10s graceful 窗口内 replacement 必须完成接管，否则测试退化为同 owner force。
         const replacementDeadline = Date.now() + 12_000
@@ -1237,6 +1278,7 @@ describe("daemon lifecycle", () => {
             .catch(() => undefined)
           if (lock?.token === replacementToken) {
             replacementPid = lock.pid
+            replacementReady.resolve()
             break
           }
           await Bun.sleep(POLL_INTERVAL_MS)

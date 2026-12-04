@@ -381,14 +381,13 @@ describe("workspace schemas and exports", () => {
 })
 
 describe("workspace CRUD", () => {
-  it.instance(
+  testEffect(workspaceLayer(true)).live(
     "get returns undefined for a missing workspace",
     () =>
       Effect.gen(function* () {
         const workspace = yield* Workspace.Service
         expect(yield* workspace.get(WorkspaceV2.ID.ascending("wrk_missing_get"))).toBeUndefined()
       }),
-    { git: true },
   )
 
   it.instance(

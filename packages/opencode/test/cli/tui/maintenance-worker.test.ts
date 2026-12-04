@@ -5,10 +5,13 @@ import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
 import { DatabaseGate } from "@opencode-ai/core/database/gate"
 import { tmpdir } from "../../fixture/fixture"
 import { ServerLock } from "../../../src/cli/tui/server-lock"
+import { testCLI } from "../../lib/cli-build"
+
+const cli = await testCLI()
 
 function spawnMaintenanceWorker(dbPath: string, prepared: ColdMaintain.PreparedMaintenance, env: Record<string, string> = {}) {
   const root = path.dirname(dbPath) // 每个临时数据库目录同时隔离 XDG，避免 Worker 接触开发机状态。
-  return new Worker(new URL("../../../src/cli/tui/worker.ts", import.meta.url), {
+  return new Worker(cli.entry("src/cli/tui/worker.ts"), {
     workerData: { role: "maintenance", dbPath, prepared },
     env: { ...process.env, OPENCODE_PROCESS_ROLE: "worker", OPENCODE_DB: dbPath,
       XDG_DATA_HOME: path.join(root, "data"), XDG_CONFIG_HOME: path.join(root, "config"),

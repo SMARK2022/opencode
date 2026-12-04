@@ -1,5 +1,7 @@
-import { mkdir, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { buildTestCLI } from "../test/lib/cli-build"
 
 const PACKAGE_ROOT = join(import.meta.dir, "..")
 const REPORT_DIR = join(PACKAGE_ROOT, ".artifacts", "unit")
@@ -23,7 +25,11 @@ export function partitionTestFiles(files: readonly string[]) {
   }
 }
 
-async function runShard(name: "core" | keyof ReturnType<typeof partitionTestFiles>, files: readonly string[]) {
+async function runShard(
+  name: "core" | keyof ReturnType<typeof partitionTestFiles>,
+  files: readonly string[],
+  buildDir: string,
+) {
   const started = Date.now()
   console.log(`Running ${name} test shard (${files.length} files)`)
   // 每个 child 独占 JUnit 路径；复用同一文件会覆盖先完成 shard 的失败证据。
@@ -37,6 +43,7 @@ async function runShard(name: "core" | keyof ReturnType<typeof partitionTestFile
     ],
     {
       cwd: PACKAGE_ROOT,
+      env: { ...process.env, OPENCODE_TEST_BUILD_DIR: buildDir },
       stdin: "inherit",
       stdout: "inherit",
       stderr: "inherit",
@@ -77,14 +84,20 @@ async function main() {
   // 清理旧报告，避免 CI 或本地复用目录时发布未参与本次运行的结果。
   await Promise.all(reports.map((file) => rm(join(REPORT_DIR, file), { force: true })))
 
-  // 单片独占 runner 与 JUnit 文件；不在同一 Windows 主机并发启动重型测试进程。
-  if (shard) process.exit(await runShard(shard, shards[shard]))
+  const buildDir = await mkdtemp(join(tmpdir(), "opencode-test-cli-"))
+  try {
+    await buildTestCLI(buildDir)
+    // 单片独占 runner 与 JUnit 文件；不在同一 Windows 主机并发启动重型测试进程。
+    if (shard) return await runShard(shard, shards[shard], buildDir)
 
-  // 默认调用合并并恢复原排序，Linux/macOS 与本地全量执行的 core 顺序保持不变。
-  const coreStatus = await runShard("core", [...shards.integration, ...shards.runtime].sort())
-  const tuiStatus = await runShard("tui", shards.tui)
-  // 首个非零 exit code 保留真实失败；core 失败不能阻止 TUI 产生完整报告。
-  process.exit(coreStatus || tuiStatus)
+    // 默认调用合并并恢复原排序，Linux/macOS 与本地全量执行的 core 顺序保持不变。
+    const coreStatus = await runShard("core", [...shards.integration, ...shards.runtime].sort(), buildDir)
+    const tuiStatus = await runShard("tui", shards.tui, buildDir)
+    // 首个非零 exit code 保留真实失败；core 失败不能阻止 TUI 产生完整报告。
+    return coreStatus || tuiStatus
+  } finally {
+    await rm(buildDir, { recursive: true, force: true })
+  }
 }
 
-if (import.meta.main) await main()
+if (import.meta.main) process.exit(await main())

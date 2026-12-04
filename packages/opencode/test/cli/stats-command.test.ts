@@ -4,9 +4,10 @@ import yargs from "yargs/yargs"
 import { StatsCommand } from "../../src/cli/cmd/stats"
 import { tmpdir } from "../fixture/fixture"
 import baseline from "../fixture/stats-baseline.json"
+import { testCLI } from "../lib/cli-build"
 
-const packageRoot = new URL("../../", import.meta.url)
-const moduleURL = (path: string) => JSON.stringify(new URL(path, packageRoot).href)
+const cli = await testCLI()
+const moduleURL = (path: string) => JSON.stringify(pathToFileURL(cli.entry(path)).href)
 // file URL 同时覆盖 Windows 盘符和路径空格，子进程不需要复制或改写生产源码。
 // 子进程只加载公开命令源码和测试 seed，不执行产品 index、serve 或 daemon，也不 mock 数据/绘图。
 const setup = `

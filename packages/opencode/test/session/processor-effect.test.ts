@@ -24,6 +24,8 @@ import { SessionStatus } from "../../src/session/status"
 import { SessionSummary } from "../../src/session/summary"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { provideTmpdirInstance, provideTmpdirServer } from "../fixture/fixture"
+import { retryClock } from "../fixture/retry-clock"
+import { TestClock } from "effect/testing"
 import { awaitWithTimeout, testEffect } from "../lib/effect"
 import { httpError, raw, reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -975,7 +977,7 @@ it.live("session.processor effect tests reset reasoning state across retries", (
         expect(value).toBe("continue")
         expect(yield* llm.calls).toBe(2)
         expect(parts.filter(part => part.type === "reasoning").map(part => part.text)).toEqual(["two"])
-      }),
+      }).pipe(retryClock),
     { config: (url) => providerCfg(url) },
   ),
 )
@@ -1065,7 +1067,7 @@ it.live("session.processor effect tests retry recognized structured json errors"
         expect(yield* llm.calls).toBe(2)
         expect(parts.some((part) => part.type === "text" && part.text === "after")).toBe(true)
         expect(handle.message.error).toBeUndefined()
-      }),
+      }).pipe(retryClock),
     { config: (url) => providerCfg(url) },
   ),
 )
@@ -1112,7 +1114,7 @@ it.live("session.processor effect tests retry OpenAI-compatible midstream server
         expect(yield* llm.calls).toBe(2)
         expect(parts.some((part) => part.type === "text" && part.text === "after")).toBe(true)
         expect(handle.message.error).toBeUndefined()
-      }),
+      }).pipe(retryClock),
     { config: (url) => providerCfg(url) },
   ),
 )
@@ -1169,7 +1171,7 @@ it.live("session.processor effect tests retry network_error finish reasons", () 
         expect(yield* llm.calls).toBe(2)
         expect(parts.some((part) => part.type === "text" && part.text === "after retry")).toBe(true)
         expect(handle.message.error).toBeUndefined()
-      }),
+      }).pipe(retryClock),
     { config: (url) => providerCfg(url) },
   ),
 )
@@ -1223,7 +1225,7 @@ it.live("session.processor effect tests publish retry status updates", () =>
         expect(value).toBe("continue")
         expect(yield* llm.calls).toBe(2)
         expect(states).toStrictEqual([1])
-      }),
+      }).pipe(retryClock),
     { config: (url) => providerCfg(url) },
   ),
 )
@@ -1287,6 +1289,7 @@ it.live("session.processor retries a real first-progress timeout", () =>
         const { observed, result } = yield* awaitWithTimeout(
           Effect.gen(function* () {
             yield* llm.wait(1)
+            yield* TestClock.adjust(500)
             const observed = yield* Effect.promise(() => retry.promise)
             gate.resolve(undefined)
             return { observed, result: yield* Fiber.join(fiber) }
@@ -1302,9 +1305,9 @@ it.live("session.processor retries a real first-progress timeout", () =>
         // 最终文本而非固定请求次数证明恢复，生产 retry 的上限与退避策略不变。
         expect(result).toBe("continue")
         expect(parts.some((part) => part.type === "text" && part.text === "after")).toBe(true)
-      }),
+      }).pipe(retryClock),
     // source 的 500ms 保留 loopback 后续响应调度余量；首次响应仍被 gate 阻塞至真实 deadline 触发。
-    { git: true, config: (url) => providerCfg(url, { chunkTimeout: 500 }) },
+    { git: false, config: (url) => providerCfg(url, { chunkTimeout: 500 }) },
   ),
 )
 
@@ -1906,8 +1909,8 @@ it.live("session.processor empty completion with finish_reason=other throws retr
         expect(handle.message.error).toBeUndefined()
         // 正常文本被持久化
         expect(parts.some((part) => part.type === "text" && part.text === "recovered")).toBe(true)
-      }),
-    { git: true, config: (url) => providerCfg(url) },
+      }).pipe(retryClock),
+    { git: false, config: (url) => providerCfg(url) },
   ),
 )
 
@@ -1970,8 +1973,8 @@ it.live("session.processor partial output with finish_reason=other retries and r
         // V1 无原生 Step.Ended；持久确认点只能留下恢复后的 stop，不能只看最终消息字段。
         expect(parts.filter((part) => part.type === "step-finish").map((part) => part.reason)).toEqual(["stop"])
         expect(handle.message.finish).toBe("stop")
-      }),
-    { git: true, config: (url) => providerCfg(url) },
+      }).pipe(retryClock),
+    { git: false, config: (url) => providerCfg(url) },
   ),
 )
 
@@ -2021,8 +2024,8 @@ it.live("session.processor over-limit output retries once and recovers", () =>
         // 超限正文不得以任何前缀形式残留（crossing delta 必须在发布前被拒）。
         expect(parts.some((part) => part.type === "text" && part.text.length > 64 * 1024)).toBe(false)
         expect(parts.some((part) => part.type === "text" && part.text === "recovered")).toBe(true)
-      }),
-    { git: true, config: (url) => providerCfg(url) },
+      }).pipe(retryClock),
+    { git: false, config: (url) => providerCfg(url) },
   ),
 )
 
@@ -2069,8 +2072,8 @@ it.live("session.processor repeated over-limit output terminates with MessageOut
         expect(yield* llm.calls).toBe(2)
         expect(handle.message.error?.name).toBe("MessageOutputLengthError")
         expect(parts.filter((part) => part.type === "text").length).toBe(0)
-      }),
-    { git: true, config: (url) => providerCfg(url) },
+      }).pipe(retryClock),
+    { git: false, config: (url) => providerCfg(url) },
   ),
 )
 
@@ -2111,8 +2114,8 @@ cumulativeScript.it.live("session.processor cumulative multi-part text budget br
         expect(cumulativeScript.calls() - callsBefore).toBe(2)
         expect(handle.message.error?.name).toBe("MessageOutputLengthError")
         expect(parts.filter((part) => part.type === "text").length).toBe(0)
-      }),
-    { git: true, config: (url) => providerCfg(url) },
+      }).pipe(retryClock),
+    { git: false, config: (url) => providerCfg(url) },
   ),
 )
 
@@ -2203,8 +2206,8 @@ pluginIt.live("session.processor plugin-expanded text.complete final value is re
         expect(handle.message.error).toBeUndefined()
         expect(parts.some((part) => part.type === "text" && part.text.length > 64 * 1024)).toBe(false)
         expect(parts.some((part) => part.type === "text" && part.text === "small")).toBe(true)
-      }),
-    { git: true, config: (url) => providerCfg(url) },
+      }).pipe(retryClock),
+    { git: false, config: (url) => providerCfg(url) },
   ),
 )
 
@@ -2269,8 +2272,8 @@ it.live("session.processor reasoning-only finish_reason=other retries and recove
         // 旧 reasoning Part 若未撤回会与 recovered text 共存，因此该断言能捕获 attempt cleanup 缺失。
         expect(parts.some((part) => part.type === "reasoning" && part.text === "partial thinking")).toBe(false)
         expect(parts.some((part) => part.type === "text" && part.text === "recovered")).toBe(true)
-      }),
-    { git: true, config: (url) => providerCfg(url) },
+      }).pipe(retryClock),
+    { git: false, config: (url) => providerCfg(url) },
   ),
 )
 
