@@ -31,6 +31,8 @@ describe("formatUsageStats", () => {
     expect(formatUsageStats({ input: 0, output: 0, cost: 0 })).toBe("")
     expect(formatUsageStats({ input: 100, output: 0, cost: 0.25 })).toBe("↑ 100 · $0.25")
     expect(formatUsageStats({ input: 0, output: 100, cost: 0.25 })).toBe("↓ 100 · $0.25")
+    expect(formatUsageStats({ input: 12_940, output: 10_354, cost: 0 }, 570_252)).toBe("↑ 12.9K (570.3K) ↓ 10.4K")
+    expect(formatUsageStats({ input: 0, output: 100, cost: 0 }, 570_252)).toBe("↑ 0 (570.3K) ↓ 100")
   })
 
   // #506：epilogue 集成——usage 经 sessionEpilogue 输出 Stats 行（源 session-exit stdout 路径的

@@ -2299,8 +2299,9 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
       output: usage.tokens.output + usage.tokens.reasoning,
       cost: usage.cost,
     }).request
-    // 压缩要展示本次实际处理的全部输入；普通回复底部仍只展示新增输入。
-    return formatUsageStats({ input: props.message.summary ? value.totalInput : value.totalInputPure, output: value.totalOutput, cost: value.cost })
+    // 上传统一显示非命中输入；压缩额外在括号内展示本次总输入。
+    return formatUsageStats({ input: value.totalInputPure, output: value.totalOutput, cost: value.cost },
+      props.message.summary ? value.totalInput : undefined)
   })
 
   const childShortcut = useCommandShortcut("session.child.first")
