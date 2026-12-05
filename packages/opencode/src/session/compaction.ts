@@ -8,6 +8,7 @@ import { Provider } from "@/provider/provider"
 import { MessageV2 } from "./message-v2"
 // #194：改用 TokenEstimate 统一上传估算
 import { TokenEstimate } from "@/token/estimate"
+import { Token } from "@opencode-ai/core/util/token"
 import { SessionProcessor } from "./processor"
 import type { LLM } from "./llm"
 import { Agent } from "@/agent/agent"
@@ -256,8 +257,11 @@ const layer = Layer.effect(
       model: Provider.Model
     }) {
       const msgs = yield* MessageV2.toModelMessagesEffect(input.messages, input.model)
-      // #194：tail-retention 保持原始大小启发式
-      return TokenEstimate.estimateText(JSON.stringify(msgs))
+      return Token.estimateRequest(
+        { messages: msgs },
+        TokenEstimate.inputHistory([], input.model),
+        undefined, { text: 4, reasoning: 4 },
+      ).input
     })
 
     const select = Effect.fn("SessionCompaction.select")(function* (input: {

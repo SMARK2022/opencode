@@ -7,6 +7,7 @@ import { Global } from "../global"
 import { createHash, randomUUID } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
+import type { Sharp } from "sharp"
 
 declare const OPENCODE_COMPILED: boolean | undefined
 declare const OPENCODE_SHARP_MANIFEST: string
@@ -38,20 +39,28 @@ export const make = Effect.gen(function* () {
       catch: () => new Image.DecodeError({ resource }),
     })
     if (!metadata.width || !metadata.height) return yield* new Image.DecodeError({ resource })
-    const swapped = metadata.orientation !== undefined && metadata.orientation >= 5 && metadata.orientation <= 8
+    const swapped = [5, 6, 7, 8].includes(metadata.orientation ?? 0)
     const width = swapped ? metadata.height : metadata.width
     const height = swapped ? metadata.width : metadata.height
     const bytes = Buffer.byteLength(content.content, "utf-8")
-    const withinLimits = width <= limits.maxWidth && height <= limits.maxHeight && bytes <= limits.maxBase64Bytes
+    const scale = Math.min(1, limits.maxWidth / width, limits.maxHeight / height)
+    const withinLimits = scale === 1 && bytes <= limits.maxBase64Bytes
+    const pages = metadata.pages ?? 1
     // metadata不消费像素；透传、禁缩放和多页编码前必须验证所有待发送pages。
-    // 单页后续编码本身完整解码，不额外生成一份raw副本。
-    if (withinLimits || !limits.autoResize || (metadata.pages ?? 1) > 1)
+    if (withinLimits || !limits.autoResize || pages > 1)
       yield* Effect.tryPromise({
-        try: async () => void (await sharp(buffer, (metadata.pages ?? 1) > 1 ? { pages: -1 } : undefined).raw().toBuffer()),
+        try: async () => void (await sharp(buffer,
+          pages > 1 ? { pages: -1 } : undefined)
+          .pipelineColourspace("srgb")
+          .resize(1, 1, { fit: "fill", kernel: "linear",
+            fastShrinkOnLoad: false }).raw().toBuffer()),
         catch: () => new Image.DecodeError({ resource }),
       })
 
-    if (withinLimits && ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(content.mime)) return content
+    const formats = preserveFormats(limits.autoResize, pages, Math.max(width, height))
+      ? ["image/png", "image/jpeg", "image/gif", "image/webp"]
+      : ["image/webp"]
+    if (withinLimits && formats.includes(content.mime)) return content
     const sizeError = new Image.SizeError({
       resource,
       width,
@@ -62,7 +71,6 @@ export const make = Effect.gen(function* () {
       maxBytes: limits.maxBase64Bytes,
     })
     if (!limits.autoResize && !withinLimits) return yield* sizeError
-    const scale = Math.min(1, limits.maxWidth / width, limits.maxHeight / height)
     for (const step of Array.from({ length: limits.autoResize ? 32 : 1 }, (_, index) => index)) {
       const size = {
         width: Math.max(1, Math.floor(width * scale * 0.75 ** step)),
@@ -75,6 +83,9 @@ export const make = Effect.gen(function* () {
             size.width < width || size.height < height
               ? rotated.resize(size.width, size.height, { fit: "inside", withoutEnlargement: true })
               : rotated
+          if (Math.max(size.width, size.height) <= 16383)
+            return encodeWebp(resized, limits.maxBase64Bytes,
+              withinLimits ? content : undefined)
           if (metadata.hasAlpha) {
             const data = (await resized.clone().png({ compressionLevel: 9, adaptiveFiltering: true }).toBuffer()).toString(
               "base64",
@@ -97,6 +108,24 @@ export const make = Effect.gen(function* () {
     return yield* sizeError
   })
 })
+
+const preserveFormats = (autoResize: boolean, pages: number, edge: number) =>
+  !autoResize || pages > 1 || edge > 16383
+
+async function encodeWebp(
+  image: Sharp, max: number, original?: FileSystem.Content,
+) {
+  const lossy = await image.clone().webp({
+    quality: 95, alphaQuality: 100, effort: 4,
+  }).toBuffer()
+  const lossless = await image.webp({ lossless: true, effort: 4 }).toBuffer()
+  const data = (Math.ceil(lossless.length / 3) <= Math.ceil(lossy.length / 3)
+    ? lossless : lossy).toString("base64")
+  if (original && ["image/png", "image/jpeg", "image/gif", "image/webp"]
+    .includes(original.mime) && original.content.length <= data.length)
+    return { data: original.content, mime: original.mime }
+  if (data.length <= max) return { data, mime: "image/webp" }
+}
 
 async function prepareCompiledSharp() {
   // 虚拟模块与构建入口成对；不猜测开发机node_modules路径或临时切换第二后端。

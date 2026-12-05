@@ -635,7 +635,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       return {
         id: item.id,
         path: [server, local],
-        description: item.description,
+        description: item.id === "read"
+          ? "Read files; keep image results block-local: `{ const image = await tools.$opencode.read({filePath}); }`.\n\n" + item.description
+          : item.description,
         // 只转交真实包装器保留的原 schema；MCP/自定义工具不会从展示字段获得新输入权限。
         runtimeParameters: item.runtimeParameters,
         inputSchema: ToolJsonSchema.fromTool(item),
@@ -651,7 +653,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     tools[item.id] = tool({
       description: item.description,
       inputSchema: jsonSchema(schema),
-      execute: (args, options) => invoke(item, args, options),
+      execute: async (args, options) => {
+        const { program, ...result } = await invoke(item, args, options)
+        return result
+      },
     })
   }
 

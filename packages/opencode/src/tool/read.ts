@@ -507,7 +507,8 @@ export const ReadTool = Tool.define<
 
       if (isImage || isPdfAttachment(mime)) {
         const bytes = yield* fs.readFile(filepath)
-        const content = Buffer.from(bytes).toString("base64")
+        const content =
+          bytes.toBase64()
         // #277：仅图片走统一规整与预算；PDF 保持原始字节及既有成功文案。
         const input = {
           type: "file" as const,

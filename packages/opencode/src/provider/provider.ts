@@ -116,7 +116,10 @@ function bodyBytes(body: unknown) {
   return undefined
 }
 
-function progressDeadline(ms: number, ctl: AbortController, timingInput: FetchTiming) {
+function progressDeadline(
+  ms: number, ctl: AbortController,
+  timingInput: FetchTiming, signal: AbortSignal | null,
+) {
   // 该对象覆盖同一个 Provider attempt 的 headers 前等待和 SSE body 读取，避免两个 deadline 之间出现空窗。
   // `timeout` 负责整请求绝对上限；这里的 timer 只负责“没有 raw progress”的连续窗口。
   // raw chunk 而不是 AI SDK semantic event 是重置依据，心跳/注释字节也属于真实 transport progress。
@@ -134,6 +137,7 @@ function progressDeadline(ms: number, ctl: AbortController, timingInput: FetchTi
   let lastChunkAt = Date.now()
   // 这些计数只用于 timing diagnostics，不参与 deadline 计算，也不改变模型输出。
   const stop = () => {
+    signal?.removeEventListener("abort", stop)
     // 所有终态都经过这里清理 timer；不在每次 read() 创建独立 timer，避免累积或双重窗口。
     // stop() 设计为幂等操作，fetch failure、EOF、consumer cancel 可以按各自路径重复调用。
     if (timer) clearTimeout(timer)
@@ -265,6 +269,7 @@ function progressDeadline(ms: number, ctl: AbortController, timingInput: FetchTi
       statusText: res.statusText,
     })
   }
+  signal?.addEventListener("abort", stop, { once: true })
   return { start: arm, stop, wrap }
 }
 
@@ -342,8 +347,9 @@ function timeoutFetch(options: Record<string, any>, model: { providerID: string;
           })
           // [local-smark] deadline 仅在 chunk 超时配置时存在——与 chunkAbortCtl 条件同源；
           // progressDeadline 提供连续进度窗口（首块+块间），arm 内部对 ms<=0 自守护
-          const deadline = chunkAbortCtl ? progressDeadline(chunkTimeout, chunkAbortCtl, timingInput) : undefined
-          combined?.addEventListener("abort", () => deadline?.stop(), { once: true })
+          const deadline = chunkAbortCtl
+            ? progressDeadline(chunkTimeout, chunkAbortCtl, timingInput, combined)
+            : undefined
           deadline?.start()
           // direct/custom 必须共享同一份 transport policy，否则 adapter 分支会丢失
           // Bun idle timeout 的显式关闭意图，导致同一个 Provider 在不同 route 上出现不同等待上限。

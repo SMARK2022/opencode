@@ -67,7 +67,8 @@ function modelHistory(messages: ReadonlyArray<SessionMessage.Message>,
       input: message.tokens.input + message.tokens.cache.read + message.tokens.cache.write }
     if (inputRatioSample(sample)) history.push(sample)
   }
-  return history
+  return Object.assign(history,
+    { family: family(model.id) })
 }
 
 export function hasEncryptedInput(sample: InputSample) {
@@ -140,7 +141,7 @@ export function charsPerTokenFromHistory(history: Iterable<InputSample>) {
 /** 在一次JSON遍历中测量实际请求，再按学习到的两类密度折算输入token。 */
 export function estimateRequest(
   body: unknown,
-  history: Iterable<InputSample> & { first?: boolean },
+  history: Iterable<InputSample> & { first?: boolean; family?: string },
   sections?: ReadonlyArray<SystemSection>,
   ratio = learnInputRatios(history) ?? { text: history.first ? 4.5 : CHARS_PER_TOKEN, reasoning: 16 },
 ) {
@@ -220,11 +221,11 @@ export function estimateRequest(
     const binary = bucket === "attachments" && bytes !== undefined && ["data", "image", "bytes"].includes(key)
     const attachment = binary
       ? AttachmentToken.estimateAttachment({ type: "media", data: Buffer.from(bytes).toString("base64"),
-          mediaType: mime ?? "image/png" })
+          mediaType: mime ?? "image/png" }, history.family)
       : bucket === "attachments" && typeof scalar === "string" && ["data", "image", "url", "image_url", "file_data", "bytes"].includes(key)
         ? AttachmentToken.estimateAttachment({ type: scalar.includes(":") || scalar.startsWith("//") ? "file" : "media", url: scalar, data: scalar,
             // Anthropic 的已校验 source 使用 media_type，不能把图片预算退成 base64 文本预算。
-            mediaType: mime }) : undefined
+            mediaType: mime }, history.family) : undefined
     if (attachment?.count) {
       for (const field of ["tokens", "textChars", "count", "imageTokens", "pdfTokens", "otherTokens"] as const)
         media[field] += attachment[field]

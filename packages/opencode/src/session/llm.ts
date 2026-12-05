@@ -6,7 +6,10 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { Context, Effect, Layer } from "effect"
 import * as Stream from "effect/Stream"
-import { APICallError, streamText, wrapLanguageModel, type ModelMessage, type Tool } from "ai"
+import {
+  APICallError, createDownload, streamText,
+  wrapLanguageModel, type ModelMessage, type Tool,
+} from "ai"
 import type { LLMEvent } from "@opencode-ai/llm"
 import { LLMClient } from "@opencode-ai/llm/route"
 import type { LLMClientService } from "@opencode-ai/llm/route"
@@ -363,6 +366,15 @@ const live: Layer.Layer<
           headers: prepared.headers,
           maxRetries: input.retries ?? 0,
           messages: prepared.messages,
+          experimental_download: (items) => Promise.all(items.map((item) => {
+            if (item.isUrlSupportedByModel) return null
+            const url = item.url.href
+            if (
+              /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/i.test(url) &&
+              (url.length - url.indexOf(",") - 1) % 4 === 0
+            ) return null
+            return createDownload()(item)
+          })),
           model: wrapLanguageModel({
             model: language,
             middleware: [

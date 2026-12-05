@@ -48,7 +48,7 @@ export function estimateText(input: string, charsPerToken = DEFAULT_CHARS_PER_TO
 export function inputHistory(
   messages: ReadonlyArray<HistoryMessage>,
   model: { providerID: string; id: string },
-) {
+): Token.InputSample[] {
   const history = modelHistory(messages, model)
   if (Token.learnInputRatios(history)) return history
   const peers = messages.filter(message =>
@@ -90,7 +90,8 @@ function modelHistory(messages: ReadonlyArray<HistoryMessage>, model: { provider
       break
     }
   }
-  return history
+  return Object.assign(history,
+    { family: Token.family(model.id) })
 }
 
 export function confirmedInputSample(info: HistoryMessage["info"]) {

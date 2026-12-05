@@ -2,6 +2,8 @@ import { describe, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Effect, Exit } from "effect"
 import { Image } from "@/image/image"
+import { Token } from "@opencode-ai/core/util/token"
+import { TokenEstimate } from "@/token/estimate"
 import { Config } from "@/config/config"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import path from "node:path"
@@ -32,6 +34,61 @@ function part(mime: string, data: string) {
 }
 
 describe("Image", () => {
+  it.live("compresses under-limit screenshots without resizing", () =>
+    Effect.gen(function* () {
+      const { default: sharp } = yield* Effect.promise(() => import("sharp"))
+      const bytes = yield* Effect.promise(() => Bun.file(
+        `${import.meta.dir}/../../../docs/images/checks-passed.png`).bytes())
+      const input = part("image/png", bytes.toBase64())
+      const image = yield* Image.Service
+      const result = yield* image.normalize(input)
+      for (const [id, tokens] of [
+        ["gpt-6-astra", 462], ["kimi-k3", 520],
+        ["deepseek-v4.1-flash", 254], ["unknown", 520],
+      ] as const) {
+        const histories = [
+          Token.inputHistory([], { id, provider: "test" }),
+          TokenEstimate.inputHistory([], { id, providerID: "test" })]
+        const media = [input, result].flatMap(file => histories.map(history =>
+          Token.estimateRequest({ messages: [{ role: "user",
+            content: Array(100).fill(file),
+          }] }, history, []).inputBreakdown?.media))
+        expect(media).toEqual(Array(4).fill(
+          expect.objectContaining({ tokens: tokens * 100, count: 100 })))
+      }
+      expect(result.mime).toBe("image/webp")
+      expect(result.url.length).toBeLessThan(input.url.length)
+      expect(yield* Effect.promise(() => sharp(Buffer.from(
+        result.url.split(",")[1], "base64")).metadata()))
+        .toMatchObject({ format: "webp", width: 1100, height: 346 })
+      expect(yield* image.normalize(result)).toEqual(result)
+    }),
+  )
+
+  it.effect("preserves transparent pixels with lossless WebP", () =>
+    Effect.gen(function* () {
+      const { default: sharp } = yield* Effect.promise(() => import("sharp"))
+      const pixels = Buffer.from(Array.from({ length: 1024 }, () => [
+        0, 0, 0, 0, 12, 34, 56, 64,
+        78, 90, 12, 128, 255, 128, 64, 255,
+      ]).flat())
+      const png = yield* Effect.promise(() => sharp(pixels, {
+        raw: { width: 64, height: 64, channels: 4 },
+      }).png().toBuffer())
+      const image = yield* Image.Service
+      const result = yield* image.normalize(
+        part("image/png", png.toString("base64")))
+      expect(TokenEstimate.estimateAttachment(result, "gpt").tokens)
+        .toBe(5)
+      expect(result.mime).toBe("image/webp")
+      const bytes = Buffer.from(result.url.split(",")[1], "base64")
+      expect(bytes.length).toBeLessThan(png.length)
+      const decoded = yield* Effect.promise(() =>
+        sharp(bytes).ensureAlpha().raw().toBuffer())
+      expect(decoded.equals(pixels)).toBe(true)
+    }),
+  )
+
   it.effect("normalizes generated PNG, JPEG, BMP, TIFF and AVIF attachments", () =>
     Effect.gen(function* () {
       const photon = yield* Effect.promise(() => import("@silvia-odwyer/photon-node"))
@@ -56,7 +113,7 @@ describe("Image", () => {
       bmp.writeUInt32LE(4, 34)
       bmp.set([0, 0, 255, 0], 54)
       const image = yield* Image.Service
-      // 模型不支持的格式即使未超预算，也必须先转成 PNG。
+      // 模型不支持的格式即使未超预算，也须转成可交付格式。
       const results = yield* Effect.all([
         image.normalize(part("image/png", png.toString("base64"))),
         image.normalize(part("image/jpeg", Buffer.from(source.get_bytes_jpeg(90)).toString("base64"))),
@@ -68,21 +125,15 @@ describe("Image", () => {
 
       source.free()
       expect(results.map((result) => result.url.startsWith(`data:${result.mime};base64,`))).toEqual([true, true, true, true, true])
-      expect(results.every((result) => result.mime === "image/png" || result.mime === "image/jpeg")).toBe(true)
+      expect(results.every((result) => ["image/png", "image/jpeg", "image/webp"].includes(result.mime))).toBe(true)
       for (const [index, result] of results.entries()) {
         const base64 = result.url.slice(result.url.indexOf(";base64,") + 8)
         expect(Buffer.byteLength(base64, "utf-8")).toBeLessThanOrEqual(1600 * 750)
-        if (index === 1) {
-          expect(result.mime).toBe("image/jpeg")
-          continue
-        }
-        expect(result.mime).toBe("image/png")
-        const bytes = Buffer.from(base64, "base64")
-        expect(Array.from(bytes.subarray(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-        const decoded = photon.PhotonImage.new_from_byteslice(bytes)
-        expect(decoded.get_width()).toBe(index === 2 ? 1 : 64)
-        expect(decoded.get_height()).toBe(index === 2 ? 1 : 64)
-        decoded.free()
+        const decoded = yield* Effect.promise(() => sharp(Buffer.from(base64, "base64")).metadata())
+        expect(`image/${decoded.format}`).toBe(result.mime)
+        expect(decoded.width).toBe(index === 2 ? 1 : 64)
+        expect(decoded.height).toBe(index === 2 ? 1 : 64)
+        if (index === 2) expect(result.mime).toBe("image/png")
       }
     }),
   )
@@ -137,11 +188,11 @@ describe("Image", () => {
       source.free()
       expect(resized.get_width()).toBeLessThanOrEqual(2_000)
       expect(resized.get_height()).toBeLessThanOrEqual(2_000)
-      // Photon 必须真正缩放并保持单像素高度，输出声明也须匹配实际 PNG 编码。
+      // 实际解码尺寸必须缩小并保持单像素高度。
       expect(resized.get_width()).toBe(2_000)
       expect(resized.get_height()).toBe(1)
-      expect(result.mime).toBe("image/png")
-      expect(result.url.startsWith("data:image/png;base64,")).toBe(true)
+      expect(result.mime).toBe("image/webp")
+      expect(result.url.startsWith("data:image/webp;base64,")).toBe(true)
       resized.free()
     }),
   )

@@ -1,5 +1,6 @@
 import { afterEach, expect } from "bun:test"
 import { createServer, type Server } from "node:http"
+import { getEventListeners } from "node:events"
 import { streamText } from "ai"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -22,6 +23,37 @@ afterEach(async () => {
 
 const it = testEffect(
   LayerNode.compile(LayerNode.group([Provider.node, Env.node, Plugin.node, CrossSpawnSpawner.node])),
+)
+
+it.live("releases deadline listeners at EOF", () =>
+  provideTmpdirInstance(() => Effect.gen(function* () {
+    const provider = yield* Provider.Service
+    const configured = yield* provider.getProvider(ProviderV2.ID.make("test"))
+    const signals: AbortSignal[] = []
+    configured.options.fetch = async (
+      _input: RequestInfo | URL, init?: RequestInit,
+    ) => {
+      if (init?.signal) signals.push(init.signal)
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n' +
+        'data: [DONE]\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      )
+    }
+    const model = yield* provider.getModel(
+      ProviderV2.ID.make("test"), ModelV2.ID.make("test-model"),
+    )
+    const language = yield* provider.getLanguage(model)
+    const result = streamText({ model: language,
+      messages: [{ role: "user", content: "hello" }],
+    })
+    expect(yield* Effect.promise(() => result.text)).toBe("ok")
+    expect(signals).toHaveLength(1)
+    expect(signals[0].aborted).toBe(false)
+    expect(getEventListeners(signals[0], "abort")).toHaveLength(0)
+  }), { config: providerConfig("http://127.0.0.1:1", {
+    headerTimeout: false, chunkTimeout: 60000, timeout: 120000,
+  }) }),
 )
 
 it.live("headerTimeout does not abort delayed SSE body after headers arrive", () =>

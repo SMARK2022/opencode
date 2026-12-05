@@ -576,6 +576,13 @@ it.instance("execute catalog reaches final system and OAuth instructions with up
         )
         expect(system).toContain("The catalog is complete.")
         expect(system).toContain("tools.$opencode.read(input: { filePath: string;")
+        expect(system).toContain(
+          "Read files; keep image results block-local: " +
+          "`{ const image = await tools.$opencode.read({filePath}); }`.")
+        expect(prepared.tools.read.description)
+          .not.toContain("keep image results block-local")
+        expect(prepared.tools.execute.description)
+          .not.toContain("keep image results block-local")
         expect(prepared.tools.execute.description).toContain('search({ query: "..." })')
         expect(prepared.tools.execute.description).toContain("Globals: tools, search, console, sleep(ms)")
         expect(prepared.tools.execute.description).toContain("catalog's exact paths and argument shapes")

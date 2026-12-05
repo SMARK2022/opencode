@@ -44,6 +44,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import sharp from "sharp"
 
 const summary = Layer.succeed(
   SessionSummary.Service,
@@ -2011,6 +2012,45 @@ describe("session.compaction.process", () => {
   )
 
   itCompaction.instance(
+    "retains PNG and WebP image tails",
+    () => {
+      const stub = llm()
+      for (const _ of [0, 1]) stub.push(reply("summary"))
+      return Effect.gen(function* () {
+        const image = sharp({ create: { width: 640, height: 480,
+          channels: 3, background: "red" } })
+        const ssn = yield* SessionNs.Service
+        for (const format of ["png", "webp"] as const) {
+          const bytes = yield* Effect.promise(() => image.clone()
+            .toFormat(format, { compressionLevel: 0, lossless: true })
+            .toBuffer())
+          const sessionID = (yield* ssn.create({})).id
+          yield* createUserMessage(sessionID, "older")
+          const recent = yield* createUserMessage(sessionID, "inspect")
+          const mime = `image/${format}`
+          const url = `data:${mime};base64,${bytes.toBase64()}`
+          yield* ssn.updatePart({
+            id: PartID.ascending(), messageID: recent.id,
+            sessionID, type: "file", mime, url,
+          })
+          const marker = yield* createSummaryCompaction(sessionID)
+          yield* SessionCompaction.use.process({ prepare, sessionID,
+            messages: yield* ssn.messages({ sessionID }),
+            parentID: marker.id, auto: false,
+          })
+          expect((yield* readCompactionPart(sessionID))?.tail_start_id)
+            .toBe(recent.id)
+          expect(JSON.stringify(MessageV2.filterCompacted(
+            yield* MessageV2.stream(sessionID)))).toContain(url)
+        }
+      }).pipe(withCompaction({ llm: stub.llmLayer,
+        config: cfg({ tail_turns: 1, preserve_recent_tokens: 5000 }),
+      }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
     "falls back to full summary when retained tail media exceeds preserve token budget",
     () => {
       const stub = llm()
@@ -2028,7 +2068,7 @@ describe("session.compaction.process", () => {
           type: "file",
           mime: "image/png",
           filename: "big.png",
-          url: `data:image/png;base64,${"a".repeat(4_000)}`,
+          url: `data:image/png;base64,${"a".repeat(120_000)}`,
         })
         yield* createSummaryCompaction(session.id)
 
@@ -2048,7 +2088,8 @@ describe("session.compaction.process", () => {
         expect(part?.tail_start_id).toBeUndefined()
         expect(captured).toContain("recent image turn")
         expect(captured).toContain('"filename":"big.png"')
-        expect(captured).toContain(`data:image/png;base64,${"a".repeat(4_000)}`)
+        expect(captured).toContain(
+          `data:image/png;base64,${"a".repeat(120_000)}`)
       }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 100 }) }))
     },
     { git: true },

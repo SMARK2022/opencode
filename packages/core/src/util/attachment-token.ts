@@ -103,16 +103,17 @@ function placeholder(input: { mime: string; filename?: string }) {
 }
 
 // #175：单附件入口，按 mime 选密度
-export function estimateAttachment(input: AttachmentInput): AttachmentTokenEstimate {
+export function estimateAttachment(
+  input: AttachmentInput, family = "",
+): AttachmentTokenEstimate {
   const payload = payloadInfo(input)
   if (!payload?.payload) return emptyEstimate()
 
   // #175：mime 优先显式字段，其次 payload 解析
   const mime = input.mime ?? input.mediaType ?? payload.mime ?? "application/octet-stream"
   const text = placeholder({ mime, filename: input.filename })
-// #175：image 除数 750，结果夹紧到 1..1600
   const tokens = mime.startsWith("image/")
-    ? Math.max(1, Math.min(1600, Math.round(payload.payload.length / 750)))
+    ? imageTokens(payload.payload, family)
 // #175：pdf 除数 1100
     : mime === "application/pdf"
       ? Math.max(1, Math.round(payload.payload.length / 1100))
@@ -124,7 +125,6 @@ export function estimateAttachment(input: AttachmentInput): AttachmentTokenEstim
     rawChars: payload.rawChars,
     textChars: text.length,
     count: 1,
-// #175：image 除数 750，结果夹紧到 1..1600
     imageTokens: mime.startsWith("image/") ? tokens : 0,
 // #175：pdf 除数 1100
     pdfTokens: mime === "application/pdf" ? tokens : 0,
@@ -228,6 +228,57 @@ export function sanitizeModelMessagesForTokenEstimate(messages: unknown): Saniti
     // 二进制与 data URL 的 JSON 长度不同，raw→text 的差额必须对齐真实准备体。
     attachments: { ...result.attachments,
       rawChars: rawChars - text.length + result.attachments.textChars },
+  }
+}
+
+const blocks = [["gpt", 32], ["kimi", 28], ["deepseek", 42]] as const
+function imageTokens(data: string, family: string) {
+  const step = blocks.find(([id]) => id === family)?.[1]
+  const gpt = step === 32
+  const size = imageSize(data)
+  if (!size?.every(Boolean)) return Math.max(1, Math.min(1600, Math.round(data.length / 750)))
+  const deep = step === 42
+  const scale = deep
+    ? Math.max(1, Math.sqrt(295936 / (size[0] * size[1])))
+    : Math.min(1, (gpt ? 65535 : 7168) / Math.max(...size),
+        gpt ? 1 : Math.sqrt(12845056 / (size[0] * size[1])))
+  const cells = size.map(value =>
+    Math.max(1, Math.ceil(Math.floor(value * scale) / (step ?? 28))))
+  const tokens = cells[1] * (cells[0] + Number(deep)) + 2 * Number(deep)
+  return gpt ? Math.ceil(tokens * 1.2)
+    : Math.min(tokens, deep ? 1024 : step ? Infinity : 1600)
+}
+
+function imageSize(data: string) {
+  const head = Buffer.from(data.slice(0, 40), "base64")
+  if (head.length < 30) return
+  if (head.readBigUInt64BE(0) === 0x89504e470d0a1a0an)
+    return [head.readUInt32BE(16), head.readUInt32BE(20)]
+  if (head.toString("ascii", 8, 12) === "WEBP") return webpSize(head)
+  if (head.readUInt16BE(0) !== 0xffd8) return
+  for (let offset = 2; offset * 4 / 3 < data.length;) {
+    const start = Math.floor(offset / 3) * 4
+    const block = Buffer.from(data.slice(start, start + 16), "base64")
+      .subarray(offset % 3)
+    if (block.length < 9 || block[0] !== 255) return
+    if ([192, 193, 194, 195, 197, 198, 199,
+      201, 202, 203, 205, 206, 207].includes(block[1]))
+      return [block.readUInt16BE(7), block.readUInt16BE(5)]
+    offset += block.readUInt16BE(2) + 2
+  }
+}
+
+function webpSize(head: Buffer) {
+  switch (head.toString("ascii", 12, 16)) {
+    case "VP8X":
+      if (head[20] & 2) return
+      return [head.readUIntLE(24, 3) + 1, head.readUIntLE(27, 3) + 1]
+    case "VP8L": {
+      const bits = head.readUInt32LE(21)
+      return [(bits & 16383) + 1, ((bits >>> 14) & 16383) + 1]
+    }
+    case "VP8 ":
+      return [head.readUInt16LE(26) & 16383, head.readUInt16LE(28) & 16383]
   }
 }
 

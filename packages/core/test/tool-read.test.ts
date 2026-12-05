@@ -406,12 +406,14 @@ describe("ReadTool", () => {
         if (attachment.type !== "file" || !attachment.uri) throw new Error("expected image attachment")
         expect(attachment.name).toBe(file)
         expect(["image/jpeg", "image/png", "image/gif", "image/webp"]).toContain(attachment.mime)
-        expect(attachment.mime).toBe("image/png")
+        expect(attachment.mime).toBe(
+          name === "pixel.bmp" ? "image/png" : "image/webp",
+        )
         expect(attachment.uri.startsWith(`data:${attachment.mime};base64,`)).toBe(true)
         expect(Buffer.byteLength(attachment.uri.slice(attachment.uri.indexOf(";base64,") + 8), "utf-8")).toBeLessThanOrEqual(1600 * 750)
         const bytes = Buffer.from(attachment.uri.slice(attachment.uri.indexOf(";base64,") + 8), "base64")
-        expect(Array.from(bytes.subarray(0, 8)))
-          .toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+        expect(yield* Effect.promise(() => sharp(bytes).metadata()))
+          .toMatchObject({ format: attachment.mime.slice(6) })
         const decoded = photon.PhotonImage.new_from_byteslice(bytes)
         expect(decoded.get_width()).toBe(1)
         expect(decoded.get_height()).toBe(1)
@@ -426,8 +428,8 @@ describe("ReadTool", () => {
           { type: "file", mime: attachment.mime, uri: attachment.uri },
         ])
         if (name === "pixel.png") {
-          expect(attachment.mime).toBe("image/png")
-          expect(attachment.uri).toBe(`data:image/png;base64,${png.toString("base64")}`)
+          expect(attachment.mime).toBe("image/webp")
+          expect(bytes.length).toBeLessThan(png.length)
         }
       }
       expect(readCalls).toEqual([])
@@ -461,14 +463,18 @@ describe("ReadTool", () => {
       expect(settled.output?.structured).toMatchObject({
         uri: "file:///large.png",
         name: "large.png",
-        mime: "image/png",
+        mime: "image/webp",
         encoding: "base64",
       })
       expect(settled.result).toEqual({
         type: "content",
         value: [
           { type: "text", text: "Image read successfully" },
-          { type: "file", uri: `data:image/png;base64,${png}`, mime: "image/png", name: "large.png" },
+          {
+            type: "file", mime: "image/webp", name: "large.png",
+            uri: expect.stringMatching(
+              /^data:image\/webp;base64,/),
+          },
         ],
       })
 
@@ -671,7 +677,7 @@ describe("ReadTool", () => {
         }),
       ).toMatchObject({
         type: "content",
-        value: [{ type: "text" }, { type: "file", mime: "image/png", name: "pixel.bin" }],
+        value: [{ type: "text" }, { type: "file", mime: "image/webp", name: "pixel.bin" }],
       })
     }),
   )

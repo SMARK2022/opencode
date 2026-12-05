@@ -89,7 +89,10 @@ const layer = Layer.mergeAll(
               Effect.gen(function* () {
                 yield* ctx.metadata({ metadata: { output: "first" } })
                 yield* ctx.metadata({ metadata: { output: "second" } })
-                return { title: "timing", metadata: {}, output: "done" }
+                return {
+                  title: "timing", output: "done",
+                  metadata: {}, program: { value: "raw" },
+                }
               }),
           } satisfies Tool.Def,
         ]),
@@ -164,7 +167,7 @@ it.effect("preserves running tool start time across metadata updates", () =>
     const execute = tools.tools.timing.execute
     if (!execute) throw new Error("timing tool is missing execute")
 
-    yield* Effect.promise(() =>
+    const result = yield* Effect.promise(() =>
       execute(
         {},
         {
@@ -174,6 +177,8 @@ it.effect("preserves running tool start time across metadata updates", () =>
         },
       ),
     )
+    expect(result)
+      .not.toHaveProperty("program")
 
     // durable执行屏障和两次metadata更新都必须保留最初开始时间。
     expect(updates).toEqual([100, 100, 100])

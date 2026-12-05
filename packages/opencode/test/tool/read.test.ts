@@ -855,20 +855,19 @@ describe("tool.read truncation", () => {
 
         const result = yield* exec(dir, { filePath: path.join(dir, name) })
         expect(result.output).toBe("Image read successfully")
-        // 程序合同交付原文件字节，宿主附件仍遵守各格式的既有PNG规整。
+        // 程序合同交付原文件字节，模型附件独立压缩。
         expect(result.program?.value).toEqual({type:"file",path:path.join(dir,name),content:data.toString("base64"),mime,encoding:"base64"})
         expect(result.metadata.truncated).toBe(false)
         expect(result.attachments).toBeDefined()
         expect(result.attachments?.length).toBe(1)
         const attachment = result.attachments?.[0]
         if (!attachment) throw new Error("expected image attachment")
-        // Read已完成归一化，不支持的源格式在工具边界即转为模型可用的PNG。
-        expect(attachment.mime).toBe("image/png")
+        expect(attachment.mime).toBe(
+          name === "image.bmp" ? "image/png" : "image/webp",
+        )
         expect(attachment).not.toHaveProperty("id")
         expect(attachment).not.toHaveProperty("sessionID")
         expect(attachment).not.toHaveProperty("messageID")
-      // 原PNG保持逐字bytes；BMP/TIFF/AVIF继续遵守目标转码合同。
-      if (name === "image.png") expect(attachment.url).toBe(`data:image/png;base64,${png.toString("base64")}`)
         const normalized = yield* provideInstance(dir)(
           image.normalize(
             { ...attachment, id: PartID.ascending(), sessionID: ctx.sessionID, messageID: ctx.messageID },
@@ -876,12 +875,12 @@ describe("tool.read truncation", () => {
           ),
         )
         expect(["image/jpeg", "image/png", "image/gif", "image/webp"]).toContain(normalized.mime)
-        expect(normalized.mime).toBe("image/png")
+        expect(normalized.mime).toBe("image/webp")
         expect(normalized.url.startsWith(`data:${normalized.mime};base64,`)).toBe(true)
         expect(Buffer.byteLength(normalized.url.slice(normalized.url.indexOf(";base64,") + 8), "utf-8")).toBeLessThanOrEqual(1600 * 750)
         const bytes = Buffer.from(normalized.url.slice(normalized.url.indexOf(";base64,") + 8), "base64")
-        expect(Array.from(bytes.subarray(0, 8)))
-          .toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+        expect(yield* Effect.promise(() => sharp(bytes).metadata()))
+          .toMatchObject({ format: "webp" })
         const decoded = photon.PhotonImage.new_from_byteslice(bytes)
         expect(decoded.get_width()).toBe(1)
         expect(decoded.get_height()).toBe(1)
@@ -912,10 +911,14 @@ describe("tool.read truncation", () => {
       const result = yield* exec(dir, { filePath: path.join(dir, "image.bin") })
       // 图片文案允许附加说明；原生附件 MIME 与 data URL 断言继续保留。
       expect(result.output).toStartWith("Image read successfully")
-      expect(result.attachments?.[0].mime).toBe("image/jpeg")
-      // #534：content-sniff 只改变 MIME 识别，不得让完整 decode 的成功 JPEG 被重编码；
-      // #534：精确 data URL 同时锁定 MIME 与 base64，单纯 startsWith 无法发现隐式质量损失。
-      expect(result.attachments?.[0].url).toBe(`data:image/jpeg;base64,${jpeg.toString("base64")}`)
+      const attachment = result.attachments?.[0]
+      expect(result.program?.value).toMatchObject({
+        mime: "image/jpeg", content: jpeg.toString("base64"),
+      })
+      expect(attachment?.mime).toBe("image/webp")
+      expect(attachment?.url).toStartWith("data:image/webp;base64,")
+      expect(attachment?.url.length)
+        .toBeLessThan(jpeg.toString("base64").length)
     }),
   )
 

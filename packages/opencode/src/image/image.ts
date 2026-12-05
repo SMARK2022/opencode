@@ -13,7 +13,6 @@ const MAX_WIDTH = 2000
 const MAX_HEIGHT = 2000
 const AUTO_RESIZE = true
 const JPEG_QUALITIES = [80, 85, 70, 55, 40]
-// #277：token 估算以 base64 字符为单位，常数必须与 token/estimate.ts 的图片估算保持一致
 const TOKEN_ESTIMATE_BASE64_CHARS = 750
 export class ResizerUnavailableError extends Schema.TaggedErrorClass<ResizerUnavailableError>()(
   "ImageResizerUnavailableError",
@@ -124,7 +123,6 @@ export const layer = Layer.effect(
         autoResize: image?.auto_resize ?? AUTO_RESIZE,
         maxWidth: image?.max_width ?? MAX_WIDTH,
         maxHeight: image?.max_height ?? MAX_HEIGHT,
-        // #277：默认尺寸内的大图在调用方收紧预算后仍会进入压缩，避免绕过模型 token 上限
         maxBase64Bytes: targetMaxBase64Bytes(image?.max_base64_bytes ?? MAX_BASE64_BYTES, options),
       }
       if (!input.url.startsWith("data:") || !input.url.includes(";base64,"))
@@ -207,16 +205,22 @@ export const layer = Layer.effect(
           return acc.some((item) => item.width === next.width && item.height === next.height) ? acc : [...acc, next]
         }, [])) {
           const resized = photon.resize(decoded, size.width, size.height, photon.SamplingFilter.Lanczos3)
+          using cleanup = new DisposableStack()
+          cleanup.defer(() => resized.free())
           const candidate = [
-            { data: Buffer.from(resized.get_bytes()).toString("base64"), mime: "image/png" },
+            { data: () => resized.get_bytes(),
+              mime: "image/png" },
             ...JPEG_QUALITIES.map((quality) => ({
-              data: Buffer.from(resized.get_bytes_jpeg(quality)).toString("base64"),
+              data: () => resized.get_bytes_jpeg(quality),
               mime: "image/jpeg",
             })),
           ]
-            .map((item) => ({ ...item, bytes: Buffer.byteLength(item.data, "utf8") }))
-            .find((item) => item.bytes <= info.maxBase64Bytes)
-          resized.free()
+            .values().map((item) => ({
+              data: item.data().toBase64(),
+              mime: item.mime,
+            }))
+            .find((item) => item.data.length <= info.maxBase64Bytes)
+          cleanup.dispose()
 
           if (candidate) {
             yield* Effect.logInfo("using resized image", {
