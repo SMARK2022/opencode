@@ -55,6 +55,7 @@ import { syntax } from "./syntax"
 import { measure } from "./shape"
 import { renderMarkdown } from "./report"
 import { rangeSize, stagedSize, worktreeSize, type SizeHit } from "./size"
+import { lint } from "./lint"
 import { identifyMatch, type Finding, type Hit } from "./identity"
 
 type Counts = Record<string, Record<string, number>>
@@ -111,6 +112,13 @@ const only: string[] | undefined =
       : undefined)
 const METADATA = /(^|\/)(package\.json|tsconfig(\.[^/]+)?\.json|bunfig\.toml)$/
 const full = !feedback && (inventory || !only)
+const lintAll =
+  !only ||
+  inventory ||
+  only.some(
+    (file) =>
+      METADATA.test(file) || /(^|\/)(\.oxlintrc\.json|\.eslintignore|\.gitignore|bun\.lock|turbo\.json)$/.test(file),
+  )
 const partial = feedback || (!full && !since && !only?.some((file) => METADATA.test(file)))
 const mode = inventory
   ? "inventory"
@@ -141,6 +149,7 @@ const OCCURRENCE_RULES = new Set([
   "ci-soft",
   "ci-timeout",
 ])
+const isOccurrence = (rule: string) => OCCURRENCE_RULES.has(rule) || rule.startsWith("lint/")
 const allowances = (baseline: Baseline, rule: string) =>
   baseline.version === 3 && STRUCTURED_RULES.has(rule) ? baseline.structured?.[rule] : baseline.counts[rule]
 
@@ -156,12 +165,9 @@ async function main(): Promise<CheckResult> {
     const base = since ?? (commitRef ? `${commitRef}^` : "HEAD")
     const reference =
       !inventory && git(repo, "rev-parse", "--verify", "--quiet", `${base}^{commit}`).ok ? base : undefined
-    const previous =
-      reference && !feedback && (full || only?.some((file) => /^packages\/.*\.[cm]?[jt]sx?$/.test(file)))
-        ? await exportCommit(repo, reference)
-        : undefined
+    const previous = reference && !feedback ? await exportCommit(repo, reference) : undefined
     try {
-      return await analyze(root, previous?.dir, previous ? undefined : reference)
+      return await analyze(root, previous?.dir, reference)
     } finally {
       await previous?.cleanup()
     }
@@ -182,7 +188,8 @@ async function analyze(root: string, previous?: string, reference?: string): Pro
   }
 
   const current = await sourceView(root, !partial)
-  const prior = previous || reference ? await sourceView(previous ?? repo, full, reference) : undefined
+  const prior =
+    previous || reference ? await sourceView(previous ?? repo, full, previous ? undefined : reference) : undefined
   const pkgs = current.pkgs
   const all = current.files
   const sources = current.sources
@@ -192,6 +199,7 @@ async function analyze(root: string, previous?: string, reference?: string): Pro
   const imports = Map.groupBy(dependencies.edges, (edge) => edge.file)
   const inspect = current.inspect
   const before: Finding[] = []
+  const functions = { current: new Map<string, string>(), prior: new Map<string, string>() }
   if (prior) {
     const parse = prior.inspect
     for (const file of prior.files) {
@@ -201,7 +209,11 @@ async function analyze(root: string, previous?: string, reference?: string): Pro
       ratchets(file, text, parse(file), (rule, key, line, value, identity) => {
         if (identity !== undefined) before.push({ rule, file: key, line, identity, value: value ?? 1 })
       })
-      if (isSrcFile(file) && SHAPE_SCOPE.test(file)) before.push(...measure(text, file).findings)
+      if (isSrcFile(file) && SHAPE_SCOPE.test(file)) {
+        const measured = measure(text, file)
+        before.push(...measured.findings)
+        for (const fn of measured.functions) functions.prior.set(file + "\0" + fn.identity, fn.implementation)
+      }
     }
     before.push(...typed(previous ?? repo, selected ? prior.files.filter((file) => selected.has(file)) : prior.files))
     before.push(...(await workflowFindings(previous ?? repo, prior.commit)))
@@ -228,6 +240,7 @@ async function analyze(root: string, previous?: string, reference?: string): Pro
     ratchets(file, text, parsed, hit)
     if (isSrcFile(file) && SHAPE_SCOPE.test(file)) {
       const m = measure(text, file)
+      for (const fn of m.functions) functions.current.set(file + "\0" + fn.identity, fn.implementation)
       findings.push(...m.findings)
       for (const [rule, n] of Object.entries(m.counts)) {
         if (!n) continue
@@ -245,6 +258,14 @@ async function analyze(root: string, previous?: string, reference?: string): Pro
   for (const finding of await workflowFindings(root)) {
     hit(finding.rule, finding.file, finding.line, finding.value)
     findings.push(finding)
+  }
+  if (!feedback && !args.includes("--write-baseline")) {
+    const scope = lintAll ? undefined : only
+    if (previous) before.push(...(await lint(repo, previous, scope, reference)))
+    for (const finding of await lint(repo, root, scope, commitRef)) {
+      hit(finding.rule, finding.file, finding.line, finding.value)
+      findings.push(finding)
+    }
   }
 
   // 纯转发模块
@@ -307,7 +328,7 @@ async function analyze(root: string, previous?: string, reference?: string): Pro
   const violations: Violation[] = []
   for (const [rule, perKey] of Object.entries(counts))
     for (const [key, n] of Object.entries(perKey)) {
-      if (OCCURRENCE_RULES.has(rule)) continue
+      if (isOccurrence(rule)) continue
       const allowed = Math.min(
         allowances(baseline, rule)?.[key] ?? 0,
         previousBaseline ? (allowances(previousBaseline, rule)?.[key] ?? 0) : Infinity,
@@ -326,9 +347,22 @@ async function analyze(root: string, previous?: string, reference?: string): Pro
       })
     }
 
-  const identityKey = (finding: Finding) => JSON.stringify([finding.rule, finding.identity])
-  const previousHits = Map.groupBy(before, identityKey)
-  for (const [key, entries] of Map.groupBy(findings, identityKey)) {
+  const moved = new Map<string, string>()
+  const removed = [...functions.prior].filter(([key]) => !functions.current.has(key))
+  for (const [key, implementation] of functions.current) {
+    if (functions.prior.has(key)) continue
+    const index = removed.findIndex(([, old]) => old === implementation)
+    if (index >= 0) moved.set(key, removed.splice(index, 1)[0][0])
+  }
+  const identityKey = (finding: Finding, current = false) => {
+    const key = finding.file + "\0" + finding.identity
+    return JSON.stringify([
+      finding.rule,
+      /^(cc|depth)-excess$/.test(finding.rule) ? (current ? (moved.get(key) ?? key) : key) : finding.identity,
+    ])
+  }
+  const previousHits = Map.groupBy(before, (finding) => identityKey(finding))
+  for (const [key, entries] of Map.groupBy(findings, (finding) => identityKey(finding, true))) {
     const previous = previousHits.get(key) ?? []
     const allowed = previous.reduce((sum, entry) => sum + entry.value, 0)
     const count = entries.reduce((sum, entry) => sum + entry.value, 0)
@@ -449,7 +483,7 @@ async function analyze(root: string, previous?: string, reference?: string): Pro
   ]))
     totals[rule] = {
       current: sum(counts[rule]),
-      baseline: OCCURRENCE_RULES.has(rule)
+      baseline: isOccurrence(rule)
         ? before.filter((entry) => entry.rule === rule).reduce((sum, entry) => sum + entry.value, 0)
         : sum(rule.startsWith("B") && !partial ? allowances(baseline, rule) : scoped(allowances(baseline, rule))),
     }
@@ -529,7 +563,15 @@ async function sourceView(root: string, complete: boolean, reference?: string) {
     sources,
     dependencies,
     read,
-    inspect: (file: string) => inspect(file, new Set(applicable(file).map((rule) => rule.id))),
+    inspect: (file: string) =>
+      inspect(
+        file,
+        new Set(
+          applicable(file)
+            .filter((rule) => !rule.pattern)
+            .map((rule) => rule.id),
+        ),
+      ),
     commit,
   }
 }

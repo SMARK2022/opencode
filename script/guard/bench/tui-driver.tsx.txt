@@ -9,7 +9,7 @@ import { createTuiResolvedConfig } from "./fixture/tui-runtime"
 
 test("measure real session frames", async () => {
   const env = process.env
-  const ui = await createTestRenderer({ width: 140, height: 40, useThread: false })
+  const ui = await createTestRenderer({ width: 140, height: 40, useThread: false, gatherStats: true })
   const core = await import("@opentui/core")
   await mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => ui.renderer }))
   const { run } = await import("../src/app")
@@ -28,11 +28,18 @@ test("measure real session frames", async () => {
     },
   }).pipe(Effect.provide(AppNodeBuilder.build(Global.node))))
   const deadline = start + 35_000
-  const frame = async (samples?: number[]) => {
+  const collect = (samples: number[]) => {
+    // FRAME 先发出，工作统计在同一调用栈内随后追加。
+    queueMicrotask(() => {
+      const times = ui.renderer.getStats().frameTimes
+      samples.push(times[times.length - 1])
+    })
+  }
+  let streamSamples: number[] | undefined
+  ui.renderer.on(core.CliRenderEvents.FRAME, () => { if (streamSamples) collect(streamSamples) })
+  const frame = async () => {
     if (performance.now() > deadline || ui.renderer.isDestroyed) throw new Error("TUI 未到达目标画面")
-    const t = performance.now()
     await ui.renderOnce()
-    samples?.push(performance.now() - t)
     return ui.captureCharFrame()
   }
   const until = async (text: string) => {
@@ -57,8 +64,7 @@ test("measure real session frames", async () => {
       const count = scroll.length
       const painted = () => {
         if (scroll.length !== count || viewport.scrollTop >= before) return
-        // FRAME 在原生提交之后发出；即使让步时已经自动绘制，也取那次翻页帧，而不是下一次空闲帧。
-        scroll.push(ui.renderer.getNativeStats().nativeLastFrameTime / 1000)
+        collect(scroll)
       }
       ui.renderer.on(core.CliRenderEvents.FRAME, painted)
       try {
@@ -84,17 +90,20 @@ test("measure real session frames", async () => {
         pressed = performance.now()
         await ui.mockInput.typeText(probe)
       }
-      const text = await frame(progress >= 0 ? stream : undefined)
+      streamSamples = progress >= 0 ? stream : undefined
+      const text = await frame()
       if (pressed !== undefined && tuiInputMs === undefined && text.includes(probe)) tuiInputMs = performance.now() - pressed
       if (stream.length && progress < 0) break
       await Bun.sleep(16)
     }
+    streamSamples = undefined
     if (tuiInputMs === undefined || stream.length < 2) throw new Error("未采集到流式输入和帧")
     const p95 = (s: number[]) => s.toSorted((a, b) => a - b)[Math.ceil(s.length * 0.95) - 1]
     await Bun.write(env.BENCH_OUT!, JSON.stringify({ tuiFirstPaintMs, tuiFullMs, tuiInputMs,
       scrollFrameP95Ms: p95(scroll), scrollFrameMaxMs: Math.max(...scroll),
       streamFrameP95Ms: p95(stream), streamFrameMaxMs: Math.max(...stream) }))
   } finally {
+    streamSamples = undefined
     if (api) api.keymap.dispatchCommand("app.exit")
     else process.emit("SIGHUP")
     await app

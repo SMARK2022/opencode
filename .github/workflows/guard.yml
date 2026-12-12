@@ -121,7 +121,7 @@ jobs:
           POLICY: ${{ needs.plan.outputs.policy }}
         run: |
           mkdir -p "$RUNNER_TEMP/base"
-          git archive "$POLICY" script/guard .github/workflows/guard.yml | tar -x -C "$RUNNER_TEMP/base"
+          git archive "$POLICY" script/guard .oxlintrc.json .github/workflows/guard.yml | tar -x -C "$RUNNER_TEMP/base"
           dir="$RUNNER_TEMP/base/script/guard"
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
       - name: 规则检查
@@ -145,13 +145,18 @@ jobs:
         env:
           POLICY: ${{ needs.plan.outputs.policy }}
           BASE: ${{ needs.plan.outputs.base }}
+          LINUX: ${{ needs.plan.outputs.tests == 'true' && contains(fromJSON(needs.plan.outputs.matrix).include.*.os, 'linux') }}
           GUARD_TYPESCRIPT: ${{ github.workspace }}/node_modules/typescript
           DIR: ${{ steps.src.outputs.dir }}
         run: |
           bun run --cwd script/guard typecheck
-          bun run --cwd script/guard test
+          # Linux 选测已覆盖 Guard 变更，并加载资源检查。
+          if [ "$LINUX" != true ] || git diff --quiet --no-renames "$BASE" HEAD -- script/guard/; then
+            bun run --cwd script/guard test
+          fi
           changed=$(git diff --name-only "$POLICY" HEAD -- \
             script/guard \
+            .oxlintrc.json \
             package.json \
             bun.lock \
             bunfig.toml \
@@ -191,10 +196,9 @@ jobs:
       - uses: ./.github/actions/setup-bun
         with:
           install-flags: --frozen-lockfile
-      # 基准脚本与预算同样取自目标分支：PR 不能改自己的考卷
+      # 基准脚本与预算同样取自已选 policy。
       - name: 准备基准脚本
         id: src
-        if: github.event_name == 'pull_request'
         env:
           POLICY: ${{ needs.plan.outputs.policy }}
         run: |
@@ -206,7 +210,7 @@ jobs:
         env:
           GUARD_TYPESCRIPT: ${{ github.workspace }}/node_modules/typescript
         run: |
-          bun "${{ steps.src.outputs.dir || 'script/guard' }}/bench/opencode.ts" --head HEAD --base "${{ needs.plan.outputs.base }}" \
+          bun "${{ steps.src.outputs.dir }}/bench/opencode.ts" --head HEAD --base "${{ needs.plan.outputs.base }}" \
             --group "${{ matrix.part }}" --json bench.json --markdown "$GITHUB_STEP_SUMMARY" || [ $? -eq 1 ]
       - name: 上传基准结果
         if: always()
@@ -226,7 +230,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ github.event_name == 'pull_request' && needs.plan.outputs.policy || github.sha }}
+          ref: ${{ needs.plan.outputs.policy }}
       - uses: ./.github/actions/setup-bun
         with:
           install-flags: --frozen-lockfile
@@ -388,7 +392,12 @@ jobs:
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME" || true
+        run: |
+          ref="heads/$GITHUB_REF_NAME"
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/$ref" --jq '.[].ref')
+          if grep -Fxq "refs/$ref" <<< "$refs"; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/$ref"
+          fi
 
   logs:
     needs: [comment, result, cleanup]

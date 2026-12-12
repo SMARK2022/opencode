@@ -11,14 +11,14 @@
 // 本地不跑全量测试：选测试的结果是全量、或工作区里有会被测试加载的未提交改动时，转交 preflight，
 // 在线上对同一个 SHA 跑，通过后再 push 即放行。
 // 环境变量（由人设置）：
-//   GUARD_TESTS=off|full                  off 跳过测试（push 之后由 CI 补测）；full 在本地也跑全量
-//   GUARD_PREFLIGHT=off|auto|required     off 不触发 preflight；auto（默认）gh 不可用时只提示；required 时阻断
+//   GUARD_TESTS=off|full                  off 不执行测试，必需任务未完成时阻断；full 在本地也跑全量
+//   GUARD_PREFLIGHT=off|auto|required     off 不触发 preflight；必需远端检查未完成时阻断
 //   GUARD_PREFLIGHT_PLATFORMS             平台敏感改动的 preflight 平台，默认 macos,linux
 //   GUARD_PREFLIGHT_FULL_PLATFORMS        只因全量测试而触发的 preflight 平台，默认 linux
 import path from "node:path"
 import os from "node:os"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { git, gitPath, flag, posix, originRepo, exportIndex, exportCommit } from "./lib"
+import { git, gitPath, flag, posix, originRepo, exportCommit } from "./lib"
 import { MAIN_BRANCH, PROTECTED_PATHS, PROTECTED_GLOBS } from "./rules"
 import { guardPlan, ALWAYS_RUN } from "./affected-rules"
 import { HTTPAPI, HTTP_MODES } from "./affected"
@@ -32,7 +32,13 @@ const here = import.meta.dir
 const ci = process.env.GITHUB_ACTIONS === "true"
 const testsMode = ci ? undefined : process.env.GUARD_TESTS
 const started = performance.now()
-const failures: { title: string; out: string; log: string; summary: string[] }[] = []
+const failures: {
+  title: string
+  code: number
+  out: string
+  log: string
+  summary: string[]
+}[] = []
 const notes: string[] = []
 let waiting = ""
 
@@ -68,6 +74,7 @@ async function step(name: string, detail: string, cmd: string[], opts: StepOptio
   if (state === "fail")
     failures.push({
       title: `${name}  ${detail}`,
+      code,
       out,
       log: saveLog(`${name}-${detail}`, out),
       summary: cmd[0] === "bun" && cmd[1] === "test" ? failureSummary(out) : [],
@@ -79,42 +86,35 @@ async function step(name: string, detail: string, cmd: string[], opts: StepOptio
 }
 
 async function ruleCheck(detail: string, params: string[], base: string, files: string[]) {
-  const policy = await exportCommit(repo, base, ["script/guard"])
+  const paths = ["script/guard", ".oxlintrc.json"]
+  const policy = await exportCommit(repo, base, paths)
   try {
-    const dir = path.join(policy.dir, "script/guard")
-    const baseline = path.join(dir, "baseline.json")
-    const result = await step("规则检查", detail, [
-      "bun",
-      path.join(dir, "check.ts"),
-      repo,
-      ...params,
-      "--previous-baseline",
-      baseline,
-    ])
-    if (result.state !== "ok") return
-    if (
-      !files.some(
-        (file) =>
-          PROTECTED_PATHS.some((prefix) => file.startsWith(prefix)) ||
-          PROTECTED_GLOBS.some((pattern) => pattern.test(file)),
-      )
-    )
-      return
-    const commit = flag(params, "--commit")
-    const snapshot = params.includes("--staged")
-      ? await exportIndex(repo)
-      : commit
-        ? await exportCommit(repo, commit)
-        : undefined
-    try {
-      await step("候选规则", detail, [
+    const check = (name: string, root: string) =>
+      step(name, detail, [
         "bun",
-        path.join(snapshot?.dir ?? repo, "script/guard/check.ts"),
+        path.join(root, "script/guard/check.ts"),
         repo,
         ...params,
         "--previous-baseline",
-        baseline,
+        path.join(policy.dir, "script/guard/baseline.json"),
       ])
+    const result = await check("规则检查", policy.dir)
+    if (result.state !== "ok") return
+
+    const changed = files.some(
+      (file) =>
+        PROTECTED_PATHS.some((prefix) => file.startsWith(prefix)) ||
+        PROTECTED_GLOBS.some((pattern) => pattern.test(file)),
+    )
+    if (!changed) return
+
+    // 此处只加载候选规则；受检源码快照由 check.ts 导出。
+    const tree = params.includes("--staged") ? git(repo, "write-tree") : undefined
+    if (tree && !tree.ok) throw new Error(tree.err)
+    const ref = tree?.out ?? flag(params, "--commit")
+    const snapshot = ref ? await exportCommit(repo, ref, paths) : undefined
+    try {
+      await check("候选规则", snapshot?.dir ?? repo)
     } finally {
       await snapshot?.cleanup()
     }
@@ -200,12 +200,13 @@ type Plan = {
 async function planTests(files: string[]) {
   const selection = await staticPlan(files)
   for (const plan of selection.plans) {
-    if (plan.pkg === "script/guard") continue
+    if (plan.pkg === "script/guard" || plan.full) continue
     const map = gitPath(repo, "guard-cache", `coverage-map-${plan.pkg.split("/").slice(1).join("-")}.json`)
     if (!Bun.file(map).size) continue
 
     // 覆盖率图是可选输入；读取或比较失败时保留已经算好的静态计划。
-    const pick = await selectTests(path.join(repo, plan.pkg), map, files).catch(() => undefined)
+    const dir = path.join(repo, plan.pkg)
+    const pick = await selectTests(dir, map, files, plan.tests).catch(() => undefined)
     if (!pick || pick.mode === "stale") continue
     if (pick.unmapped?.length) {
       plan.tests = [...new Set([...plan.tests, ...(pick.tests ?? [])])]
@@ -233,7 +234,7 @@ async function staticPlan(files: string[]) {
       "--json",
       out,
     ])
-    if (r.state !== "ok") return { plans: [] as Plan[], inputs: [] as string[] }
+    if (r.state !== "ok") throw new Error(r.out)
     const result: { plan: (Omit<Plan, "full" | "via"> & { mode: string })[]; inputs: string[] } =
       await Bun.file(out).json()
     return {
@@ -352,7 +353,7 @@ async function preflight(sha: string, base: string, plan: ReturnType<typeof guar
   if (!["off", "auto", "required"].includes(mode)) throw new Error(`未知 preflight 模式：${mode}`)
   const why = plan.bench ? "性能基准" : reason
   if (mode === "off") {
-    if (!ci) notes.push(`GUARD_PREFLIGHT=off：${why}没有在推送前验证，push 之后由 CI 补测`)
+    waiting = `GUARD_PREFLIGHT=off：${why}尚未验证`
     return
   }
 
@@ -360,13 +361,10 @@ async function preflight(sha: string, base: string, plan: ReturnType<typeof guar
     "preflight",
     `${sha.slice(0, 8)} · ${plan.platforms.join(",")} · ${why}`,
     ["bun", path.join(here, "preflight.ts"), "ensure", "--sha", sha, "--base", base],
-    { states: { 0: "ok", 10: "wait", 3: mode === "required" || plan.bench ? "fail" : "skip" } },
+    { states: { 0: "ok", 10: "wait" } },
   )
   if (r.state !== "fail") for (const l of r.out.trim().split("\n").filter(Boolean)) UI.sub(l)
   if (r.state === "wait") waiting = "通过后再 push 一次即可，本地不用等"
-  if (r.state === "skip")
-    notes.push(`gh 不可用，跳过 preflight：${why}交给 push 之后的 CI（GUARD_PREFLIGHT=required 可改为阻断）`)
-  return r.state
 }
 
 // 会影响测试结果的仓库根配置
@@ -380,22 +378,15 @@ async function push() {
   const comparison = git(repo, "rev-parse", "--verify", `${since}^{commit}`)
   if (!comparison.ok) throw new Error(`无法解析比较基准：${comparison.err}`)
   const base = comparison.out
-  // 显式关闭 preflight 后，只复用相同提交、比较基准和本地测试模式的结果。
-  const localCache = !ci && process.env.GUARD_PREFLIGHT === "off"
-  const stamp = gitPath(repo, "guard", "green", `local-${sha}-${base}-${testsMode ?? "auto"}`)
-  if (localCache && (await Bun.file(stamp).exists())) {
-    UI.line("ok", "push 检查", sha.slice(0, 8), "此前已通过，跳过")
-    return
-  }
   const diff = git(repo, "diff", "--name-only", "-z", "--no-renames", base, sha)
   if (!diff.ok) throw new Error(`无法计算待检改动：${diff.err}`)
   const range = diff.out.split("\0").map(posix).filter(Boolean)
   const testing = testsMode !== "off"
-  if (!testing) notes.push("GUARD_TESTS=off：本次没有运行测试与契约，push 之后由 CI 补测")
+  if (!testing) notes.push("GUARD_TESTS=off：本地未执行测试与契约")
 
   const plan = guardPlan(range, repo)
   const remote = !ci && range.length > 0 && testsMode === undefined && process.env.GUARD_PREFLIGHT !== "off"
-  if (remote && (await preflight(sha, base, plan, "主线验证")) !== "skip") return
+  if (remote) return preflight(sha, base, plan, "主线验证")
 
   // 规则检查与选测试互不依赖，同时进行
   if (testing) syncMaps()
@@ -410,6 +401,7 @@ async function push() {
   ])
 
   const deferred: string[] = []
+  if (!testing && range.length) deferred.push("测试与契约")
   if (!failures.length && selection) {
     // 测试跑在工作区上：待推送提交就是 HEAD，且测试会加载的包里没有未提交改动时，本地结果才代表这个提交
     // 不经过 git()：它会裁掉首行行首的空格，而那是状态列的一部分
@@ -443,13 +435,8 @@ async function push() {
       deferred.push("提交快照的测试与契约")
     }
   }
-  if (!remote && !failures.length && (plan.sensitive || plan.bench || deferred.length))
+  if (!failures.length && (plan.sensitive || plan.bench || deferred.length))
     await preflight(sha, base, plan, deferred.join("、") || "主线验证")
-
-  if (localCache && !failures.length && !waiting) {
-    mkdirSync(path.dirname(stamp), { recursive: true })
-    writeFileSync(stamp, new Date().toISOString())
-  }
 }
 
 async function main() {
@@ -473,8 +460,6 @@ async function main() {
     if (!failures.length && selection) {
       const tests = testJobs(selection.plans)
       await parallel([...tests.jobs, ...contractJobs(guardPlan(files, repo).stopContracts)])
-      if (tests.deferred.length)
-        notes.push(`${tests.deferred.join("、")} 需要全量测试，留到 push 时由 preflight 在线上运行`)
     }
   } else if (tier === "suites") {
     const range = git(repo, "diff", "--name-only", "-z", "--no-renames", flag(args, "--since")!, "HEAD")
@@ -482,7 +467,11 @@ async function main() {
     const files = range.out.split("\0").filter(Boolean)
     syncMaps()
     const selection = await planTests(files)
-    if (!failures.length) await parallel(testJobs(selection.plans).jobs)
+    if (!failures.length) {
+      const tests = testJobs(selection.plans)
+      await parallel(tests.jobs)
+      if (tests.deferred.length) waiting = `${tests.deferred.join("、")} 尚未验证`
+    }
   } else if (tier === "push") {
     await push()
   } else if (tier === "contracts") {
@@ -510,10 +499,16 @@ async function main() {
       UI.line("fail", `未通过（${failures.length} 个步骤）`, "", "", ms)
       if (ci && process.env.GUARD_LOG_ARTIFACT)
         UI.sub(`上传完成后下载完整日志：本次 Actions 运行 → Summary → Artifacts → ${process.env.GUARD_LOG_ARTIFACT}`)
-    } else if (waiting) UI.line("wait", "等待 preflight", waiting)
-    else UI.line("ok", "全部通过", "", "", ms)
+      if (tier === "stop" && failures.every((f) => f.code !== 1)) return 2
+      return 1
+    }
+    if (waiting) {
+      UI.line("wait", "等待 preflight", waiting)
+      return 1
+    }
+    UI.line("ok", "全部通过", "", "", ms)
   }
-  return failures.length || waiting ? 1 : 0
+  return 0
 }
 
 if (import.meta.main) {

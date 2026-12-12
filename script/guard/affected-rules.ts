@@ -44,6 +44,7 @@ export function guardPlan(files: string[], repo = process.cwd(), requested?: str
   const global = files.some((f) =>
     /^(?:package\.json|bun\.lock|bunfig\.toml|tsconfig(?:\.[^/]+)?\.json|turbo\.json)$/.test(f),
   )
+  const config = /^(package\.json|bunfig\.toml|tsconfig(?:\.[^/]+)?\.json)$/
 
   const patches = files.filter((f) => f.startsWith("patches/"))
   const affected = new Set<string>()
@@ -105,11 +106,9 @@ export function guardPlan(files: string[], repo = process.cwd(), requested?: str
       if (!file.startsWith("packages/" + pkg + "/")) return false
       const relative = path.posix.relative("packages/" + pkg, file)
       return (
-        [
-          /^(package\.json|bunfig\.toml|tsconfig(?:\.[^/]+)?\.json)$/,
-          /^tests?\/(preload\.[cm]?[jt]s$|fixture\/|lib\/|fake\/)/,
-          /\.sql\.ts$/,
-        ].some((rule) => rule.test(relative)) || /^packages\/core\/(migration|drizzle)\//.test(file)
+        [config, /^tests?\/(preload\.[cm]?[jt]s$|fixture\/|lib\/|fake\/)/, /\.sql\.ts$/].some((rule) =>
+          rule.test(relative),
+        ) || /^packages\/core\/(migration|drizzle)\//.test(file)
       )
     })
   }
@@ -140,8 +139,18 @@ export function guardPlan(files: string[], repo = process.cwd(), requested?: str
     full,
     sensitive,
     platforms,
-    // 基准自身、主线运行时代码和影响它的依赖补丁触发性能基准。
-    bench: affected.size > 0 || files.some((f) => f.startsWith("script/guard/bench/") || RUNTIME_SOURCE.test(f)),
+    // 基准自身、主线运行时输入和影响它的依赖补丁触发性能基准。
+    bench:
+      global ||
+      affected.size > 0 ||
+      files.some(
+        (f) =>
+          f.startsWith("script/guard/bench/") ||
+          RUNTIME_SOURCE.test(f) ||
+          f === "packages/tui/test/fixture/tui-runtime.ts" ||
+          f === "packages/opencode/test/tool/fixtures/models-api.json" ||
+          main.some((pkg) => config.test(path.posix.relative("packages/" + pkg, f))),
+      ),
     suite: (f: string) => RUNTIME.test(f) && !f.includes("/e2e/"),
     stopContracts: contracts.filter((p) =>
       files.some((f) => f.startsWith("script/guard/") || f.startsWith("packages/" + p + "/")),

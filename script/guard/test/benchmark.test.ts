@@ -2,13 +2,17 @@ import { describe, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import path from "node:path"
 import os from "node:os"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import { z } from "zod"
 import {
   judge,
   signedRankP,
   runOnce,
   startRssSampler,
   validateRounds,
+  listening,
+  stopTarget,
+  waitHealthy,
   type Sample,
   type Target,
 } from "../bench/harness"
@@ -324,6 +328,58 @@ describe("基准报告的完成状态", () => {
     expect(renderBenchMarkdown(failed, "failure")).toContain("基准任务状态：failure")
   })
 
+  test("正式合并拒绝缺失预算指标或场景，保留合法崩溃结果", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "guard-bench-merge-"))
+    const complete = (): BenchResult => ({
+      ...result(),
+      rounds: 15,
+      scenarios: Object.fromEntries(
+        Object.entries(SCENARIO_BUDGETS).map(([name, budgets]) => [
+          name,
+          {
+            pairs: 15,
+            errors: [],
+            verdict: [
+              ...budgets.map(({ metric }) => ({ metric, base: 0, head: 0, ratio: null, p: 1, regressed: false })),
+              { metric: "crashed", base: 0, head: 0, ratio: null, p: 0, regressed: false },
+            ],
+            headMedians: { ...sample(), ...Object.fromEntries(budgets.map(({ metric }) => [metric, 0])) },
+            baseMedians: { ...sample(), ...Object.fromEntries(budgets.map(({ metric }) => [metric, 0])) },
+          },
+        ]),
+      ),
+    })
+    const run = async (value: BenchResult) => {
+      await Bun.write(path.join(dir, "part.json"), JSON.stringify(value))
+      return Bun.spawnSync(
+        [process.execPath, path.join(import.meta.dir, "../report.ts"), "merge", "head", "base", "part.json"],
+        { cwd: dir },
+      )
+    }
+    try {
+      expect((await run(complete())).exitCode).toBe(0)
+      for (const change of [
+        (r: BenchResult) => r.scenarios.list.verdict.pop(),
+        (r: BenchResult) => (r.scenarios.list.verdict[0].metric = "unknown"),
+        (r: BenchResult) => {
+          delete r.scenarios.tui
+          r.unavailable = { tui: "old base" }
+        },
+      ]) {
+        const value = complete()
+        change(value)
+        expect((await run(value)).exitCode).not.toBe(0)
+      }
+      const crashed = complete()
+      crashed.scenarios.tui.verdict = judge(samples({ crashed: 1 }), samples(), SCENARIO_BUDGETS.tui)
+      crashed.scenarios.tui.errors = ["process exited"]
+      expect((await run(crashed)).exitCode).toBe(1)
+      expect(renderBenchMarkdown(crashed)).not.toContain("基准未完成")
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   test("看板复用只接受完整指标和成功场景", () => {
     const value = {
       scenarios: Object.fromEntries(
@@ -407,3 +463,164 @@ test("dependency warmup completes before scenario CPU sampling", async () => {
   expect({ cpu: result.cpuMs, prepared: result.extra?.prepared })
     .toEqual({ cpu: 10, prepared: 1000 })
 })
+
+test(
+  "翻页和流式帧耗时来自真实完成帧的工作统计",
+  async () => {
+    const root = path.resolve(import.meta.dir, "../../..")
+    const dir = await mkdtemp(path.join(os.tmpdir(), "guard-tui-"))
+    const workspace = path.join(dir, "workspace")
+    const home = path.join(dir, "home")
+    await Promise.all([mkdir(workspace), mkdir(home)])
+    let progress = -1
+    const llm = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/bench/progress") return Response.json(progress)
+        const live = (await req.text()).includes("bench:tui-live")
+        const chunks = live
+          ? Array.from({ length: 100 }, () => "x".repeat(20))
+          : ["```text\n" + Array.from({ length: 700 }, (_, i) => `seed ${i}`).join("\n") + "\ntail-0\n```"]
+        let index = 0
+        return new Response(
+          new ReadableStream({
+            async pull(c) {
+              const done = index === chunks.length
+              c.enqueue(
+                `data: ${JSON.stringify({
+                  choices: [{ delta: { content: done ? undefined : chunks[index++] }, finish_reason: done ? "stop" : null }],
+                })}\n\n`,
+              )
+              if (!done) {
+                if (live) {
+                  await Bun.sleep(10)
+                  progress = index / chunks.length
+                }
+                return
+              }
+              c.enqueue("data: [DONE]\n\n")
+              c.close()
+              if (live) progress = -1
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        )
+      },
+    })
+    const server = Bun.spawn(
+      [
+        process.execPath,
+        "run",
+        "--cwd",
+        path.join(root, "packages/opencode"),
+        "src/index.ts",
+        "serve",
+        "--port=0",
+        "--hostname=127.0.0.1",
+      ],
+      {
+        cwd: workspace,
+        stdout: "pipe",
+        stderr: "inherit",
+        env: {
+          ...process.env,
+          OPENCODE_CONFIG: undefined,
+          OPENCODE_CONFIG_DIR: undefined,
+          OPENCODE_TEST_HOME: home,
+          XDG_DATA_HOME: home,
+          XDG_STATE_HOME: home,
+          XDG_CACHE_HOME: home,
+          XDG_CONFIG_HOME: home,
+          OPENCODE_DISABLE_MODELS_FETCH: "1",
+          OPENCODE_DISABLE_LSP_DOWNLOAD: "true",
+          OPENCODE_MODELS_PATH: path.join(root, "packages/opencode/test/tool/fixtures/models-api.json"),
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({
+            model: "bench/mock",
+            autoupdate: false,
+            share: "disabled",
+            provider: {
+              bench: {
+                npm: "@ai-sdk/openai-compatible",
+                options: { baseURL: `http://127.0.0.1:${llm.port}/v1`, apiKey: "x" },
+                models: { mock: { limit: { context: 2_000_000, output: 32_000 } } },
+              },
+            },
+          }),
+        },
+      },
+    )
+    const driver = path.join(root, `packages/tui/test/bench-${crypto.randomUUID()}.test.tsx`)
+    try {
+      const base = await listening(server, 15_000)
+      await waitHealthy(base + "/global/health", 5000, server)
+      const post = async (route: string, body: object) => {
+        const response = await fetch(`${base}${route}?directory=${encodeURIComponent(workspace)}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        })
+        expect(response.ok).toBe(true)
+        return response.json()
+      }
+      const session = z
+        .object({ id: z.string(), title: z.string() })
+        .parse(await post("/session", { title: "bench real frames" }))
+      assertReply(await post(`/session/${session.id}/message`, { parts: [{ type: "text", text: "turn 0" }] }))
+      const clock = `http://127.0.0.1:${llm.port}/bench/progress`
+      await Bun.write(
+        driver,
+        (await Bun.file(path.join(import.meta.dir, "../bench/tui-driver.tsx.txt")).text()) +
+          `
+import { afterAll, expect, spyOn } from "bun:test"
+const { CliRenderer } = await import("@opentui/core")
+const native = CliRenderer.prototype.getNativeStats
+const stats = CliRenderer.prototype.getStats
+const work = new Set<number>()
+spyOn(CliRenderer.prototype, "getNativeStats").mockImplementation(function() {
+  return { ...native.call(this), nativeLastFrameTime: 4321000 }
+})
+spyOn(CliRenderer.prototype, "getStats").mockImplementation(function() {
+  expect(this.getSchedulerState().isRendering).toBe(false)
+  const value = stats.call(this)
+  for (const cost of value.frameTimes) work.add(cost)
+  return value
+})
+afterAll(async () => {
+  const metrics = await Bun.file(String(process.env.BENCH_OUT)).json()
+  for (const key of ["scrollFrameP95Ms", "scrollFrameMaxMs", "streamFrameP95Ms", "streamFrameMaxMs"]) {
+    expect(work.has(metrics[key])).toBe(true)
+  }
+})
+`,
+      )
+      const child = Bun.spawn([process.execPath, "test", "--timeout", "30000", driver], {
+        cwd: path.join(root, "packages/tui"),
+        stdout: "inherit",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          XDG_DATA_HOME: home,
+          XDG_STATE_HOME: home,
+          XDG_CACHE_HOME: home,
+          XDG_CONFIG_HOME: home,
+          BENCH_URL: base,
+          BENCH_DIR: workspace,
+          BENCH_SESSION: session.id,
+          BENCH_TITLE: session.title,
+          BENCH_TAIL: "tail-0",
+          BENCH_CLOCK: clock,
+          BENCH_OUT: path.join(dir, "metrics.json"),
+        },
+      })
+      const stderr = await new Response(child.stderr).text()
+      expect(await child.exited, stderr).toBe(0)
+    } finally {
+      await stopTarget(server)
+      await llm.stop(true)
+      await rm(driver, { force: true })
+      await rm(dir, { recursive: true, force: true })
+    }
+  },
+  30_000,
+)

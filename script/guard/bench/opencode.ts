@@ -22,7 +22,6 @@ import {
   type Target,
 } from "./harness"
 import { GROUPS, SCENARIO_BUDGETS } from "./budgets"
-import { guardPlan } from "../affected-rules"
 import { assertReply } from "./protocol"
 import { renderBenchMarkdown, type BenchResult } from "../report"
 import { editFiles, lastUser, original, populate, relative, scripted } from "./workload"
@@ -497,17 +496,6 @@ async function main() {
       console.table(verdict)
     }
     if (!Object.keys(result.scenarios).length && !Object.keys(result.unavailable ?? {}).length) throw new Error("没有执行基准")
-    // 两个提交之间没有运行时代码改动时，差异只能来自环境：只记录，不判定退化
-    const changed = git("diff", "--name-only", base.sha, ...(headRef ? [head.sha] : [])).split("\n")
-    if (
-      !(headRef && head.sha === base.sha) &&
-      !guardPlan(changed, repo).bench &&
-      !Object.values(result.scenarios).some((s) => s.verdict.some((v) => v.metric === "crashed" && v.regressed))
-    ) {
-      result.note = "两个提交之间没有运行时代码改动，只记录数据，不判定退化"
-      result.regressed = false
-      for (const s of Object.values(result.scenarios)) for (const v of s.verdict) v.regressed = false
-    }
     exit = result.regressed ? 1 : 0
   } catch (e) {
     result.error = e instanceof Error ? e.message : String(e)

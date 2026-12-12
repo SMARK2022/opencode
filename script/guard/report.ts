@@ -338,14 +338,23 @@ export async function merge(files: string[], head: string, base: string) {
       if (names.has(name)) throw new Error(`重复场景：${name}`)
       names.add(name)
     }
-    if (Object.keys(part.scenarios).length && benchError(part)) throw new Error(benchError(part))
     Object.assign(merged.scenarios, part.scenarios)
     Object.assign(merged.unavailable!, part.unavailable)
     merged.regressed ||= part.regressed || Object.values(part.scenarios).some((s) => s.verdict.some((v) => v.regressed))
   }
-  for (const name of Object.keys(SCENARIO_BUDGETS))
-    if (!names.has(name)) throw new Error(`缺少分组结果：${name}`)
-  if (!Object.keys(merged.scenarios).length) throw new Error("没有可比较的场景")
+  for (const [name, budgets] of Object.entries(SCENARIO_BUDGETS)) {
+    if (!Object.hasOwn(merged.scenarios, name)) throw new Error(`缺少分组结果：${name}`)
+    const scenario = merged.scenarios[name]
+    if (scenario.verdict.some((value) => value.metric === "crashed" && value.regressed)) continue
+    if (
+      [...budgets.map((budget) => budget.metric), "crashed"].some(
+        (metric) => !scenario.verdict.some((value) => value.metric === metric),
+      )
+    )
+      throw new Error(`${name} 缺少预算指标`)
+  }
+  const error = benchError(merged)
+  if (error) throw new Error(error)
   return merged
 }
 

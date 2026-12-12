@@ -170,7 +170,6 @@ export const RATCHETS: Ratchet[] = [
     level: "error",
     scope: "src",
     packages: RUNTIME,
-    pattern: /^(export )?(let |const \w+\s*(:[^=]+)?=\s*new (Map|Set|WeakMap)\b)/gm,
     fix: "模块级可变状态会跨实例、跨测试泄漏。状态放进 InstanceState 或 Layer 的 scope。",
   },
   {
@@ -187,8 +186,6 @@ export const RATCHETS: Ratchet[] = [
     scope: "src",
     packages: RUNTIME,
     exclude: /^packages\/core\/src\/(pty|shell)\/|^packages\/core\/src\/process\.ts$/,
-    pattern:
-      /\bBun\.spawn(Sync)?\(|from ["'](node:)?child_process["']|["']cross-spawn["']|\bprocess\.kill\(|\bnew Worker\(|\bprocess\.on\(/g,
     fix: "进程与信号经 AppProcess / ChildProcessSpawner 管理生命周期。",
   },
   {
@@ -197,7 +194,6 @@ export const RATCHETS: Ratchet[] = [
     scope: "src",
     packages: RUNTIME,
     exclude: /^packages\/core\/src\/flag\//,
-    pattern: /\bprocess\.env\b/g,
     fix: "环境变量先在 core/src/flag 声明为 Flag 再读取。",
   },
   {
@@ -220,8 +216,14 @@ export const RATCHETS: Ratchet[] = [
     level: "error",
     scope: "src",
     packages: RUNTIME,
-    pattern: /\bforkDetach\b/g,
     fix: "后台任务必须绑定所属 scope：用 forkScoped 或交给 BackgroundJob。",
+  },
+  {
+    id: "sync-blocking",
+    level: "error",
+    scope: "src",
+    packages: RUNTIME,
+    fix: "同步 IO / spawnSync 会阻塞整个事件循环。改用 Effect FileSystem / ChildProcessSpawner 的异步接口。",
   },
   {
     id: "layernode-make",
@@ -356,17 +358,13 @@ export const SHAPE_RULES: Record<string, { level: Level; fix: string }> = {
     fix: "函数圈复杂度超过 10。删掉没有生产者的防御分支，或在信任边界用 Schema 一次性解码。",
   },
   "depth-excess": { level: "error", fix: "控制结构嵌套超过 3 层。用提前返回压平，或抽出有名字的函数。" },
-  "sync-blocking": {
-    level: "error",
-    fix: "同步 IO / spawnSync 会阻塞整个事件循环。改用 Effect FileSystem / ChildProcessSpawner 的异步接口。",
-  },
   "poll-loop": { level: "error", fix: "循环里 sleep 轮询。改为订阅事件、Deferred 或 Stream。" },
   "unneeded-guards": {
     level: "error",
     fix: "类型已保证结果。删除重复校验或恒等转换，让内部代码直接消费上游契约。",
   },
   "await-in-loop": {
-    level: "warn",
+    level: "error",
     fix: "循环内逐个 await 把 IO 串行化。考虑 Effect.forEach({ concurrency }) 或批量查询。",
   },
 }

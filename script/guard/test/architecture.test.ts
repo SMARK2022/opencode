@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import path from "node:path"
 import os from "node:os"
 import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises"
+import { syntax } from "../syntax"
 
 const CHECK = path.join(import.meta.dir, "..", "check.ts")
 
@@ -59,16 +60,97 @@ async function fixture(files: Record<string, string>) {
 }
 
 describe("能力规则按绑定和语法结构判定", () => {
+  test("进程、环境、同步调用和模块状态使用真实绑定", () => {
+    for (const [rule, source] of [
+      ["raw-process", 'const { spawn: launch } = await import("bun"); launch([])'],
+      ...[
+        'import { exec } from "node:child_process"; exec(cmd)',
+        'import { exec } from "node:child_process"; export const run = exec',
+        'const child = require("node:child_process"); child.exec(cmd)',
+        'const { exec } = require("node:child_process"); exec(cmd)',
+        'const { exec } = await import("node:child_process"); exec(cmd)',
+        'require("node:child_process").exec(cmd)',
+        "const spawn = Bun.spawn; spawn([])",
+      ].map((code) => ["raw-process", code]),
+      ["raw-process", 'const p = require("node:process"); p["kill"](1)'],
+      ["raw-process", 'const W = Worker; new W("worker.js")'],
+      ["raw-process", 'export * from "node:child_process"'],
+      ["env-read", 'import p from "node:process"; const { ["env"]: vars } = p; vars["MODE"]'],
+      ["env-read", 'import { default as p } from "node:process"; const { env: { MODE } } = p'],
+      ["env-read", "const { env } = process; consume(env)"],
+      ["env-read", 'import proc from "node:process"; proc.env[key]'],
+      ["env-read", "process.env[key]"],
+      ["fork-detach", 'const { forkDetach: launch } = require("effect/Effect"); launch(task)'],
+      ["fork-detach", 'import { forkDetach } from "effect/Effect"; forkDetach(task)'],
+      ["sync-blocking", 'import fs from "node:fs"; const { readFileSync: read } = fs; read("a")'],
+      ["sync-blocking", 'const fs = await import("fs"); fs["writeFileSync"]("a", "b")'],
+      ["sync-blocking", 'const wait = Atomics["wait"]; wait(buffer, 0, 1)'],
+      ["module-state", "const value = 1, cache = new Map(); export let ready = false, mode = 0"],
+    ]) {
+      const hits = syntax(new Map([["a.ts", source]]))("a.ts")
+      expect(hits.get(rule), source).toHaveLength(rule === "module-state" ? 3 : 1)
+    }
+    const twice = new Map([["a.ts", "const { spawn } = Bun; spawn([]); spawn([])"]])
+    const hits = syntax(twice)("a.ts")
+    expect(hits.get("raw-process")).toHaveLength(2)
+    const source =
+      'import type { forkDetach } from "effect/Effect"; forkDetach(task); const api = { readFileSync() {}, spawn() {} }; api.readFileSync(); api.spawn(); function local(process, Worker, Map) { let x = 0; const cache = new Map(); process.kill(1); new Worker() }; const env = "pid"; const { [env]: pid } = process; export const value = pid'
+    expect(syntax(new Map([["a.ts", source]]))("a.ts").size).toBe(0)
+  })
+
   test("Effect 恢复的别名、转发和具名回调不能隐藏替代成功", async () => {
     await using fx = await fixture({
       "packages/core/src/bridge.ts":
-        'export { orElseSucceed as recover, catchTag as catchFailure, succeed as ok, fail as reject } from "effect/Effect"',
+        'export { orElseSucceed as recover, catchTag as catchFailure, succeed as ok, fail as reject } from "effect/Effect"; import { sync } from "effect/Effect"; export function handler() { return sync(() => 0) }; export default function () { return sync(() => 1) }',
       "packages/core/src/a.ts":
-        'import { recover, catchFailure, ok, reject } from "./bridge"; const fallback = () => ok(0); export const a = recover(task, () => 0); export const b = catchFailure(task, "Failure", fallback); export const c = catchFailure(task, "Failure", error => isTimeout(error) ? ok(0) : reject(error)); export const d = catchFailure(task, "Failure", error => isTimeout(error) ? reject(error) : reject(error))',
+        'import defaultHandler, { recover, catchFailure, ok, reject, handler } from "./bridge"; const fallback = () => ok(0); export const a = recover(task, () => 0); export const b = catchFailure(task, "Failure", fallback); export const c = catchFailure(task, "Failure", error => isTimeout(error) ? ok(0) : reject(error)); export const d = catchFailure(task, "Failure", error => isTimeout(error) ? reject(error) : reject(error)); export const e = catchFailure(task, "Failure", handler); export const f = catchFailure(task, "Failure", defaultHandler)',
     })
     const result = await fx.run("--files", "packages/core/src/a.ts", "--syntax-only")
-    expect(result.rules.filter((rule) => rule === "fallback")).toHaveLength(3)
+    expect(result.rules.filter((rule) => rule === "fallback")).toHaveLength(5)
     expect(result.code).toBe(1)
+  })
+
+  test("Effect 恢复按构造器和组合后的最终通道判定", () => {
+    const handlers = [
+      'import { Effect } from "effect"',
+      "Effect.catch(Effect.succeed)",
+      "Effect.catchDefect(Effect.succeed)",
+      "Effect.catch(Effect.fail)",
+    ]
+    const hits = syntax(new Map([["a.ts", handlers.join("\n")]]))("a.ts")
+    expect(hits.get("fallback")?.map((hit) => hit.line)).toEqual([2, 3])
+    for (const [expression, expected] of [
+      ...[
+        "sync(() => 0)",
+        "try(() => 0)",
+        "promise(load)",
+        "tryPromise(load)",
+        "async(register)",
+        "void",
+        "gen(function* () { yield* task; return 0 })",
+        "suspend(() => Effect.sync(() => 0))",
+        'logWithLevel("Warn")("x")',
+        'logWarning("x").pipe(Effect.as(undefined))',
+      ].map((value) => [`Effect.${value}`, true] as const),
+      ['Effect.succeed(0).pipe(Effect.flatMap(() => Effect.fail("x")))', false],
+      ['Effect.logWarning("x").pipe(Effect.andThen(Effect.fail("x")))', false],
+      ['Effect.tap(Effect.succeed(0), () => Effect.fail("x"))', false],
+      ['Effect.fail("x").pipe(Effect.map(() => 0), Effect.as(1), Effect.asVoid, Effect.mapError(e => e))', false],
+      ['Effect.gen(function* () { yield* Effect.fail("x"); return 0 })', false],
+      ['Effect.gen(function* () { (yield* Effect.fail("x")); return 0 })', false],
+      ['Effect.gen(function* () { { yield* Effect.fail("x") }; return 0 })', false],
+      ['Effect.gen(function* () { if (flag) { yield* Effect.fail("x"); return 0 }; yield* Effect.fail("x") })', false],
+      ["Effect.gen(function* () { const error = new Failure(); yield* error; return 0 })", false],
+      ['Effect.suspend(() => Effect.fail("x"))', false],
+      ["Effect.fail(1).pipe(Effect.ignore)", true],
+      ["Effect.fail(1).pipe(Effect.flip)", true],
+      ["Effect.succeed(1).pipe(Effect.flip)", false],
+      ["Effect.die(1).pipe(Effect.flip)", false],
+    ] as const) {
+      const source = `import { Effect } from "effect"; Effect.catch(task, () => ${expression})`
+      const hits = syntax(new Map([["a.ts", source]]))("a.ts")
+      expect(hits.has("fallback"), expression).toBe(expected)
+    }
   })
 
   test("catch 内重新抛错和返回失败通道不属于替代成功", async () => {
@@ -142,7 +224,7 @@ describe("能力规则按绑定和语法结构判定", () => {
   test("字符串、注释和局部同名参数不持有受限能力", async () => {
     await using fx = await fixture({
       "packages/core/src/tool/a.ts":
-        'import { Effect } from "effect"; export function explain(Effect: { catchCause: () => number }) { return Effect.catchCause() }\nexport const text = "setTimeout(() => {}, 1); Effect.catchCause(work)"',
+        'import { Effect } from "effect"; export const imported = Effect; export function explain(Effect: { catchCause: () => number }) { return Effect.catchCause() }\nexport const text = "setTimeout(() => {}, 1); Effect.catchCause(work)"',
     })
     expect((await fx.run()).code).toBe(0)
   })
@@ -194,11 +276,16 @@ describe("能力规则按绑定和语法结构判定", () => {
 
   test("工具通过本地转发和别名取得 catchCause 仍失败", async () => {
     await using fx = await fixture({
-      "packages/core/src/bridge.ts": 'export { catchCause as absorb } from "effect/Effect"',
-      "packages/core/src/public.ts": 'import { absorb } from "./bridge"; export const recover = absorb',
-      "packages/core/src/tool/a.ts": 'import { recover } from "../public"; export const task = recover(() => 1)',
+      "packages/core/src/bridge.ts":
+        'export { catchCause as absorb } from "effect/Effect"; export { readFileSync as read } from "node:fs"',
+      "packages/core/src/public.ts":
+        'import { absorb } from "./bridge"; export const recover = absorb; export { read } from "./bridge"',
+      "packages/core/src/tool/a.ts":
+        'import { recover, read } from "../public"; export const task = recover(() => 1); read("a")',
     })
-    expect((await fx.run()).rules).toContain("tool-cause")
+    const result = await fx.run()
+    expect(result.rules).toContain("tool-cause")
+    expect(result.rules).toContain("sync-blocking")
     await fx.write("packages/core/src/public.ts", "export const recover = (value: () => number) => value()")
     expect((await fx.run()).code).toBe(0)
   })

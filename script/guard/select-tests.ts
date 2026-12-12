@@ -82,7 +82,12 @@ export async function buildCoverageMap(pkgDir: string, out: string, jobs = 4) {
   }
 }
 
-export async function selectTests(pkgDir: string, mapFile: string, restrict?: string[]) {
+export async function selectTests(
+  pkgDir: string,
+  mapFile: string,
+  restrict?: string[],
+  candidates?: string[],
+) {
   pkgDir = await realpath(pkgDir)
   const repo = readGit(pkgDir, "rev-parse", "--show-toplevel")
   const pkg = posix(path.relative(repo, pkgDir))
@@ -94,18 +99,29 @@ export async function selectTests(pkgDir: string, mapFile: string, restrict?: st
   if (!git(repo, "cat-file", "-e", map.commit + "^{commit}").ok) return { mode: "stale", reason: "本地没有建图提交" }
   if (!git(repo, "merge-base", "--is-ancestor", map.commit, "HEAD").ok)
     return { mode: "stale", reason: "建图提交不在当前历史上" }
-  const changed = [
-    ...new Set([
+  const modified = new Set(
+    [
       ...readGit(repo, "diff", "--name-only", "-z", "--no-renames", map.commit, "--").split("\0"),
       ...readGit(repo, "ls-files", "-z", "--others", "--exclude-standard").split("\0"),
-    ]),
-  ]
-    .map(posix)
-    .filter((file) => file && (!restrict || restrict.includes(file)))
-  if (pkg === "packages/opencode" && await exists(HTTPAPI))
-    for (const test of HTTP_MODES.keys())
-      map.tests[test] ??= null
-  if (guardPlan(restrict ?? changed, repo).full(pkg.slice(9)))
+    ]
+      .filter(Boolean)
+      .map(posix),
+  )
+  const changed = restrict ? restrict.filter((f) => modified.has(f)) : [...modified]
+  const plan = guardPlan(restrict ?? changed, repo)
+  const tests = candidates ?? []
+  if (!candidates) {
+    for (const file of await listFiles(pkgDir, "**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}")) {
+      const test = pjoin(pkg, file)
+      if (TEST_FILE.test(test) && plan.suite(test)) tests.push(test)
+    }
+    if (pkg === "packages/opencode" && await exists(HTTPAPI)) tests.push(...HTTP_MODES.keys())
+  }
+  for (const test of tests) {
+    const file = HTTP_MODES.has(test) ? HTTPAPI : test
+    if (!(test in map.tests) || modified.has(file)) map.tests[test] = null
+  }
+  if (plan.full(pkg.slice(9)))
     return {
       mode: "full",
       tests: Object.keys(map.tests),

@@ -9,13 +9,9 @@ export const LIMITS = { cc: 10, depth: 3 }
 export type Shape = {
   "cc-excess": number
   "depth-excess": number
-  "sync-blocking": number
   "await-in-loop": number
   "poll-loop": number
 }
-
-const SYNC_BLOCKING =
-  /^(readFileSync|writeFileSync|appendFileSync|existsSync|statSync|lstatSync|readdirSync|mkdirSync|rmSync|copyFileSync|renameSync|execSync|execFileSync|spawnSync|realpathSync|accessSync)$/
 
 export function measure(text: string, fileName: string) {
   const sf = ts.createSourceFile(
@@ -25,9 +21,10 @@ export function measure(text: string, fileName: string) {
     true,
     fileName.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
   )
-  const s: Shape = { "cc-excess": 0, "depth-excess": 0, "sync-blocking": 0, "await-in-loop": 0, "poll-loop": 0 }
+  const s: Shape = { "cc-excess": 0, "depth-excess": 0, "await-in-loop": 0, "poll-loop": 0 }
   const lines: Record<string, number[]> = {}
   const findings: Finding[] = []
+  const functions: { identity: string; implementation: string }[] = []
   const names = new Map<string, number>()
   const at = (rule: keyof Shape, n: Node) => {
     const hit = identify(n)
@@ -46,6 +43,7 @@ export function measure(text: string, fileName: string) {
 
   function fn(root: Node, owner = "") {
     const identity = functionIdentity(root, owner, names)
+    functions.push({ identity, implementation: identify(root).identity })
     let cc = 1
     let maxDepth = 0
     const walk = (n: Node, depth: number, loop: boolean) => {
@@ -72,18 +70,6 @@ export function measure(text: string, fileName: string) {
         n.questionDotToken
       ) {
         cc++
-      }
-      if (ts.isCallExpression(n)) {
-        const callee = n.expression.getText(sf)
-        const name = ts.isPropertyAccessExpression(n.expression)
-          ? n.expression.name.text
-          : ts.isIdentifier(n.expression)
-            ? n.expression.text
-            : ""
-        if (SYNC_BLOCKING.test(name) || callee === "Bun.spawnSync" || callee === "Atomics.wait") {
-          s["sync-blocking"]++
-          at("sync-blocking", n)
-        }
       }
       if (ts.isAwaitExpression(n) && loop) {
         s["await-in-loop"]++
@@ -128,5 +114,5 @@ export function measure(text: string, fileName: string) {
   }
 
   fn(sf)
-  return { counts: s, lines, findings }
+  return { counts: s, lines, findings, functions }
 }

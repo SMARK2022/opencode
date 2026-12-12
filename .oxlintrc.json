@@ -4,10 +4,11 @@
     "typeAware": true
   },
   "categories": {
-    "suspicious": "warn"
+    "correctness": "error",
+    "suspicious": "error"
   },
   "rules": {
-    "typescript/no-base-to-string": "warn",
+    "typescript/no-base-to-string": "error",
     // Effect uses `function*` with Effect.gen/Effect.fnUntraced that don't always yield
     "require-yield": "off",
     // SolidJS uses `let ref: T | undefined` for JSX ref bindings assigned at runtime
@@ -37,15 +38,9 @@
     "no-new": "off",
 
     // Type-aware: catch unhandled promises
-    "typescript/no-floating-promises": "warn",
+    "typescript/no-floating-promises": "error",
     // Warn when spreading non-plain objects (Headers, class instances, etc.)
-    "typescript/no-misused-spread": "warn"
-  },
-  "options": {
-    "typeAware": true
-  },
-  "options": {
-    "typeAware": true
+    "typescript/no-misused-spread": "error"
   },
   "ignorePatterns": ["**/node_modules", "**/dist", "**/.build", "**/.sst", "**/*.d.ts", "**/sdk.gen.ts"]
 }

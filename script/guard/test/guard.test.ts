@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test"
 import path from "node:path"
 import os from "node:os"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises"
 import { posix } from "../lib"
 
 const CHECK = path.join(import.meta.dir, "..", "check.ts")
@@ -20,6 +20,7 @@ const PKGS: Record<string, string> = {
 
 async function fixture(files: Record<string, string>, opts: { extraPkgs?: Record<string, string> } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-fixture-"))
+  await Bun.write(path.join(dir, ".gitignore"), "node_modules/\n")
   for (const [d, name] of Object.entries({ ...PKGS, ...opts.extraPkgs })) {
     await Bun.write(path.join(dir, "packages", d, "package.json"), JSON.stringify({ name }))
     await Bun.write(
@@ -70,11 +71,112 @@ async function expectRules(
   expect(r.stderr).toBe("")
   for (const rule of rules) expect(r.rules).toContain(rule)
   if (rules.length) expect(r.code).toBe(1)
-  if (!rules.length) expect(r.rules.filter((x) => x !== "await-in-loop")).toEqual([])
+  if (!rules.length) expect(r.rules).toEqual([])
   return r
 }
 
 describe("依赖矩阵 B1：值、类型、动态、re-export、require、import() 类型都受约束", () => {
+  test("新增循环 await 硬阻断，存量保持继承", async () => {
+    const file = "packages/core/src/a.ts"
+    await using fx = await fixture({
+      [file]: "export async function run() { for (const item of items) await work(item) }",
+    })
+    const added = await fx.run("--files", file, "--syntax-only")
+    expect(added.rules).toContain("await-in-loop")
+    expect(added.code).toBe(1)
+    await fx.run("--write-baseline")
+    expect((await fx.run("--files", file, "--syntax-only")).code).toBe(0)
+  })
+
+  test("正式 lint 完整读取大份存量报告，拦截工程文件中的新增副本", async () => {
+    const file = "packages/core/test/lint.test.ts"
+    await using fx = await fixture({ [file]: "debugger\n".repeat(3000) })
+    await fx.run("--write-baseline")
+    expect((await fx.run("--files", file)).code).toBe(0)
+    await fx.write("script/example.ts", "debugger")
+    const result = await fx.run("--files", `${file},script/example.ts`)
+    expect(result.rules).toContain("lint/eslint(no-debugger)")
+    expect(result.code).toBe(1)
+  })
+
+  test("有定位的 parser 诊断继承存量并阻断新增副本", async () => {
+    const file = "script/parser.tsx"
+    const source = String.raw`export const node = <div class="before:content-['\200B']" />`
+    await using fx = await fixture({ [file]: source })
+    fx.git("add", file)
+    await fx.run("--write-baseline")
+    expect((await fx.run("--files", file)).code).toBe(0)
+    await fx.write("script/copy.tsx", source)
+    const result = await fx.run("--files", `${file},script/copy.tsx`)
+    expect(result.rules).toContain("lint/parser")
+    expect(result.code).toBe(1)
+  })
+
+  test("lint 按 Gitlink 版本继承存量并阻断新增，未初始化时保持空范围", async () => {
+    await using fx = await fixture({})
+    const child = "thirdparty/source"
+    const git = (...args: string[]) => fx.git("-C", path.join(fx.dir, child), ...args)
+    const commit = () => {
+      git("add", "-A")
+      git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "source")
+    }
+    await fx.write(`${child}/src/value.ts`, "debugger")
+    git("init", "-q")
+    commit()
+    fx.git("add", child)
+    await fx.run("--write-baseline")
+    expect((await fx.run("--files", child)).code).toBe(0)
+    await fx.write(`${child}/src/value.ts`, "debugger\ndebugger")
+    commit()
+    fx.git("add", child)
+    expect((await fx.run("--staged", "--files", child)).code).toBe(1)
+    await rm(path.join(fx.dir, child), { recursive: true, force: true })
+    expect((await fx.run("--staged", "--files", child)).code).toBe(0)
+  })
+
+  test.each([
+    { failing: true, vendor: false },
+    { failing: false, vendor: false },
+    { failing: false, vendor: true },
+  ])("lint 使用实际安装来源与暂存 workspace 类型：%j", async (input) => {
+    const core = "packages/core/src/data.ts"
+    const file = "packages/opencode/src/main.ts"
+    const clean = "export function pull(): void {}"
+    await using fx = await fixture({
+      [core]: clean,
+      [file]: 'import { pull } from "@opencode-ai/core/data"; export function run() { pull() }',
+    })
+    const pkg = JSON.stringify({ name: "@opencode-ai/core", exports: { "./*": "./src/*.ts" } })
+    await fx.write("packages/core/package.json", pkg)
+    if (input.vendor) {
+      await fx.write("node_modules/vendor-core/package.json", pkg)
+      await fx.write("node_modules/vendor-core/src/data.ts", clean)
+    }
+    const scope = path.join(fx.dir, "packages/opencode/node_modules/@opencode-ai")
+    await mkdir(scope, { recursive: true })
+    await symlink(
+      path.join(fx.dir, input.vendor ? "node_modules/vendor-core" : "packages/core"),
+      path.join(scope, "core"),
+      process.platform === "win32" ? "junction" : "dir",
+    )
+    for (const pkg of ["core", "opencode"])
+      await fx.write(
+        `packages/${pkg}/tsconfig.json`,
+        JSON.stringify({
+          compilerOptions: { strict: true, target: "ESNext", moduleResolution: "Bundler", module: "ESNext" },
+        }),
+      )
+    await fx.run("--write-baseline")
+    const promised = "export function pull(): Promise<void> { return Promise.resolve() }"
+    await fx.write(core, input.failing || input.vendor ? promised : clean)
+    await fx.write(file, 'import { pull } from "@opencode-ai/core/data"; export function run() { pull(); }')
+    fx.git("add", "packages")
+    await fx.write(core, input.failing ? clean : promised)
+    const result = await fx.run("--staged")
+    expect(result.rules.includes("lint/typescript-eslint(no-floating-promises)")).toBe(input.failing)
+    expect(result.code).toBe(input.failing ? 1 : 0)
+  })
+
   const cases: [string, string][] = [
     ["值导入", `import { a } from "@opencode-ai/core/x"\nexport const b = a`],
     ["类型导入", `import type { A } from "@opencode-ai/core/x"\nexport type B = A`],
@@ -315,6 +417,25 @@ describe("基线：按边登记，只减不增", () => {
     const result = await fx.run()
     expect(result.rules).toContain("cc-excess")
     expect(result.code).toBe(1)
+  })
+
+  test("跨文件同名函数额度独立，完整搬移继承而复制不继承", async () => {
+    const a = "packages/core/src/a.ts"
+    const b = "packages/core/src/b.ts"
+    const moved = "packages/core/src/moved.ts"
+    const fn = (n: number) =>
+      `export function run(x: number) { ${Array.from({ length: n }, (_, i) => `if (x === ${i}) return ${i};`).join("\n")} }`
+    await using fx = await fixture({ [a]: fn(22), [b]: fn(13) })
+    await fx.run("--write-baseline")
+    await fx.write(a, "export const value = 1")
+    await fx.write(b, fn(23))
+    expect((await fx.run()).rules).toContain("cc-excess")
+    await fx.write(a, fn(22))
+    await fx.write(b, fn(13))
+    await fx.write(moved, fn(22))
+    expect((await fx.run()).rules).toContain("cc-excess")
+    await fx.write(a, "export const value = 1")
+    expect((await fx.run()).rules).not.toContain("cc-excess")
   })
 
   test("删除另一个类的方法不能转移函数复杂度额度", async () => {

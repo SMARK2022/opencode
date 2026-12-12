@@ -529,10 +529,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - id: llm
-            label: packages/llm
-            path: packages/llm
-            target: ""
           - id: enterprise
             label: packages/enterprise
             path: packages/enterprise

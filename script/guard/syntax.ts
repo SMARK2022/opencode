@@ -65,23 +65,30 @@ export function syntax(
     return target && text(target) !== undefined ? ["local", target] : moduleName(spec)
   }
 
-  function member(base: string[] | undefined, name: string, seen: Set<Node>): string[] | undefined {
-    if (!base) return
-    if (base[0] !== "local") return [...base, name]
+  function member(base: string[] | undefined, name: string, seen: Set<Node>): string[] | Node | undefined {
+    if (!base) return undefined
+    if (base[0] !== "local") return name === "default" ? base : [...base, name]
     const source = context(base[1]).source
     const previous = [...seen].filter((node) => node.getSourceFile().fileName === source.fileName)
     for (const statement of source.statements) {
       if (seen.has(statement) || previous.some((node) => node.pos === statement.pos && node.kind === statement.kind))
         continue
       const visited = new Set(seen).add(statement)
-      if (ts.isExportAssignment(statement) && name === "default") return origin(statement.expression, visited)
+      if (ts.isExportAssignment(statement) && name === "default") return statement.expression
+      if (
+        ts.isFunctionDeclaration(statement) &&
+        (statement.name?.text === name ||
+          (name === "default" &&
+            statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword))) &&
+        statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
+      )
+        return statement
       if (
         ts.isVariableStatement(statement) &&
         statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
       ) {
         for (const declaration of statement.declarationList.declarations)
-          if (ts.isIdentifier(declaration.name) && declaration.name.text === name)
-            return origin(declaration.initializer, visited)
+          if (ts.isIdentifier(declaration.name) && declaration.name.text === name) return declaration.initializer
       }
       if (!ts.isExportDeclaration(statement) || statement.isTypeOnly) continue
       const external =
@@ -105,6 +112,7 @@ export function syntax(
         if (value) return value
       }
     }
+    return undefined
   }
 
   function importedOrigin(node: Node): string[] | undefined {
@@ -113,7 +121,7 @@ export function syntax(
     if (node.parent) return importedOrigin(node.parent)
   }
 
-  function binding(declaration: Node, visited: Set<Node>): string[] | undefined {
+  function binding(declaration: Node, visited: Set<Node>): string[] | Node | undefined {
     if (ts.isImportSpecifier(declaration) && !declaration.isTypeOnly && !declaration.parent.parent.isTypeOnly)
       return member(importedOrigin(declaration), (declaration.propertyName ?? declaration.name).text, visited)
     if (ts.isNamespaceImport(declaration) && !declaration.parent.isTypeOnly) return importedOrigin(declaration)
@@ -121,31 +129,45 @@ export function syntax(
       const base = importedOrigin(declaration)
       return base?.[0] === "local" ? member(base, "default", visited) : base
     }
-    if (ts.isVariableDeclaration(declaration) && declaration.initializer)
-      return origin(declaration.initializer, visited)
+    if (ts.isVariableDeclaration(declaration) && declaration.initializer) return declaration.initializer
+    if (ts.isFunctionDeclaration(declaration)) return declaration
     if (ts.isBindingElement(declaration) && ts.isObjectBindingPattern(declaration.parent)) {
       const container = declaration.parent.parent
-      if (!ts.isVariableDeclaration(container)) return
-      const key = declaration.propertyName ?? declaration.name
+      const base = ts.isBindingElement(container)
+        ? binding(container, visited)
+        : ts.isVariableDeclaration(container)
+          ? container.initializer
+          : undefined
+      const property = declaration.propertyName ?? declaration.name
+      if (ts.isComputedPropertyName(property) && !ts.isStringLiteralLike(property.expression)) return undefined
+      const key = ts.isComputedPropertyName(property) ? property.expression : property
       if (ts.isIdentifier(key) || ts.isStringLiteralLike(key))
-        return member(origin(container.initializer, visited), key.text, visited)
+        return member(Array.isArray(base) ? base : origin(base, visited), key.text, visited)
     }
+    return undefined
   }
 
-  function origin(value: Node | undefined, seen = new Set<Node>()): string[] | undefined {
-    const node = unwrap(value)
-    if (!node || seen.has(node)) return
-    const visited = new Set(seen).add(node)
+  function reference(node: Node, visited: Set<Node>): string[] | Node | undefined {
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-      const base = origin(node.expression, visited)
       const key = ts.isPropertyAccessExpression(node)
         ? node.name.text
         : ts.isStringLiteralLike(node.argumentExpression)
           ? node.argumentExpression.text
           : undefined
-      if (key) return member(base, key, visited)
-      return
+      return key ? member(origin(node.expression, visited), key, visited) : undefined
     }
+    if (ts.isIdentifier(node))
+      for (const declaration of checker(node).getSymbolAtLocation(node)?.declarations ?? []) {
+        const value = binding(declaration, visited)
+        if (value) return value
+      }
+    return undefined
+  }
+
+  function origin(value: Node | undefined, seen = new Set<Node>()): string[] | undefined {
+    const node = unwrap(value)
+    if (!node || seen.has(node)) return undefined
+    const visited = new Set(seen).add(node)
     if (ts.isCallExpression(node) && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0])) {
       if (
         node.expression.kind === ts.SyntaxKind.ImportKeyword ||
@@ -155,12 +177,15 @@ export function syntax(
       )
         return moduleOrigin(node, node.arguments[0].text)
     }
-    if (!ts.isIdentifier(node)) return
-    const declarations = checker(node).getSymbolAtLocation(node)?.declarations ?? []
-    if (!declarations.length) {
+    if (ts.isIdentifier(node) && !checker(node).getSymbolAtLocation(node)?.declarations?.length) {
       if (["globalThis", "window"].includes(node.text)) return ["global"]
       if (node.text === "Bun") return ["bun"]
-      if (["Promise", "fetch", "undefined", "sleep"].includes(node.text)) return ["global", node.text]
+      if (
+        ["Promise", "fetch", "undefined", "sleep", "process", "Worker", "Atomics", "Map", "Set", "WeakMap"].includes(
+          node.text,
+        )
+      )
+        return ["global", node.text]
       if (
         /^(setTimeout|setInterval|setImmediate|queueMicrotask|requestAnimationFrame|requestIdleCallback)$/.test(
           node.text,
@@ -168,10 +193,8 @@ export function syntax(
       )
         return ["global", node.text]
     }
-    for (const declaration of declarations) {
-      const value = binding(declaration, visited)
-      if (value) return value
-    }
+    const resolved = reference(node, visited)
+    return Array.isArray(resolved) ? resolved : origin(resolved, visited)
   }
 
   function asynchronous(value: Node | undefined, seen = new Set<Node>()): boolean {
@@ -229,61 +252,118 @@ export function syntax(
     return false
   }
 
-  function returnsSuccess(
-    value: Node | undefined,
-    effectOnly = false,
-    seen = new Set<Node>(),
-    result = false,
-  ): boolean {
-    const node = unwrap(value)
-    if (!node || seen.has(node)) return false
-    const visited = new Set(seen).add(node)
+  // 成功与类型化失败可同时可达；缺陷和中断不进入这两个通道。
+  const success = 1
+  const failure = 2
+
+  function exits(node: Node | undefined, effect: boolean, seen: Set<Node>, generator = false): number | undefined {
+    const value = unwrap(node)
+    if (!value || seen.has(value)) return undefined
+    const visited = new Set(seen).add(value)
     if (
-      ts.isArrowFunction(node) ||
-      ts.isFunctionExpression(node) ||
-      ts.isFunctionDeclaration(node) ||
-      ts.isMethodDeclaration(node)
+      ts.isArrowFunction(value) ||
+      ts.isFunctionExpression(value) ||
+      ts.isFunctionDeclaration(value) ||
+      ts.isMethodDeclaration(value)
     ) {
-      if (result) return !effectOnly
-      return !!node.body && returnsSuccess(node.body, effectOnly, visited, !ts.isBlock(node.body))
+      if (!value.body) return undefined
+      return ts.isBlock(value.body)
+        ? exits(value.body, effect, visited, generator)
+        : result(value.body, effect, visited)
     }
-    if (ts.isBlock(node)) {
+    if (ts.isBlock(value)) {
+      let out = 0
       const scan = (child: Node): boolean => {
         if (ts.isFunctionLike(child)) return false
-        if (ts.isReturnStatement(child)) return returnsSuccess(child.expression, effectOnly, visited, true)
-        return ts.forEachChild(child, scan) ?? false
+        if (ts.isBlock(child)) return child.statements.some(scan)
+        if (ts.isIfStatement(child)) {
+          const yes = scan(child.thenStatement)
+          const no = child.elseStatement && scan(child.elseStatement)
+          return yes && !!no
+        }
+        if (ts.isReturnStatement(child)) {
+          out |= child.expression ? (result(child.expression, effect, visited) ?? 0) : generator ? success : 0
+          return true
+        }
+        if (ts.isThrowStatement(child)) return true
+        if (generator && ts.isYieldExpression(child)) {
+          const yielded = result(child.expression, true, visited)
+          if (yielded === undefined) return false
+          out |= yielded & failure
+          return !(yielded & success)
+        }
+        const stop = ts.forEachChild(child, scan)
+        return !!stop && !ts.isIterationStatement(child, false)
       }
-      return ts.forEachChild(node, scan) ?? false
+      if (!scan(value) && generator) out |= success
+      return out
     }
-    if (!result && ts.isObjectLiteralExpression(node))
-      return node.properties.some((property) =>
-        returnsSuccess(ts.isPropertyAssignment(property) ? property.initializer : property, effectOnly, visited),
+    if (ts.isObjectLiteralExpression(value))
+      return value.properties.reduce(
+        (out, p) => out | (exits(ts.isPropertyAssignment(p) ? p.initializer : p, effect, visited) ?? 0),
+        0,
       )
-    if (ts.isIdentifier(node)) {
-      for (const declaration of checker(node).getSymbolAtLocation(node)?.declarations ?? []) {
-        if (ts.isVariableDeclaration(declaration) && declaration.initializer)
-          return returnsSuccess(declaration.initializer, effectOnly, visited, result)
-        if (ts.isFunctionDeclaration(declaration)) return returnsSuccess(declaration, effectOnly, visited, result)
-      }
-    }
-    if (!result) return false
-    if (ts.isYieldExpression(node)) return returnsSuccess(node.expression, true, visited, true)
+    const ref = reference(value, visited)
+    if (Array.isArray(ref)) return effect ? result(value, true, seen) : undefined
+    return exits(ref, effect, visited, generator)
+  }
+
+  function result(value: Node | undefined, effect: boolean, seen: Set<Node>): number | undefined {
+    const node = unwrap(value)
+    if (!node || seen.has(node)) return undefined
+    const visited = new Set(seen).add(node)
+    const ref = reference(node, visited)
+    if (ref && !Array.isArray(ref)) return result(ref, effect, visited)
+    if (ts.isYieldExpression(node)) return result(node.expression, true, visited)
     if (ts.isConditionalExpression(node))
-      return (
-        returnsSuccess(node.whenTrue, effectOnly, visited, true) ||
-        returnsSuccess(node.whenFalse, effectOnly, visited, true)
-      )
-    if (ts.isVoidExpression(node)) return false
-    const name = origin(ts.isCallExpression(node) ? node.expression : node)?.join("/")
-    if (/^(global\/Promise\/reject|effect\/Effect\/(fail\w*|die\w*|interrupt))$/.test(name ?? "")) return false
-    if (!effectOnly) return !(checker(node).getTypeAtLocation(node).flags & ts.TypeFlags.Never)
-    if (/^effect\/Effect\/(succeed|void)$/.test(name ?? "")) return true
-    return (
-      ts.isCallExpression(node) &&
-      ts.isPropertyAccessExpression(node.expression) &&
-      node.expression.name.text === "pipe" &&
-      returnsSuccess(node.expression.expression, true, visited, true)
+      return (result(node.whenTrue, effect, visited) ?? 0) | (result(node.whenFalse, effect, visited) ?? 0)
+    if (ts.isVoidExpression(node)) return 0
+    const name = origin(ts.isCallExpression(node) ? node.expression : node)?.join("/") ?? ""
+    if (/^effect\/Effect\/(die\w*|interrupt|never)$/.test(name)) return 0
+    if (/^(global\/Promise\/reject|effect\/Effect\/fail\w*)$/.test(name)) return failure
+    if (!effect) return checker(node).getTypeAtLocation(node).flags & ts.TypeFlags.Never ? 0 : success
+    if (ts.isNewExpression(node)) return failure
+    if (
+      /^effect\/Effect\/(succeed|void|promise|log|logFatal|logError|logWarning|logInfo|logDebug|logTrace)$/.test(name)
     )
+      return success
+    if (/^effect\/Effect\/(try|tryPromise|async)$/.test(name)) return success | failure
+    if (!ts.isCallExpression(node)) return undefined
+    if (name === "effect/Effect/sync") {
+      const type = checker(node).getTypeAtLocation(node.arguments[0])
+      return type.getCallSignatures().some((sig) => sig.getReturnType().flags & ts.TypeFlags.Never) ? 0 : success
+    }
+    if (name === "effect/Effect/suspend") return exits(node.arguments[0], true, visited)
+    if (name === "effect/Effect/gen") return exits(node.arguments.at(-1), false, visited, true)
+    if (
+      ts.isCallExpression(node.expression) &&
+      origin(node.expression.expression)?.join("/") === "effect/Effect/logWithLevel"
+    )
+      return success
+    const receiver = ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "pipe"
+    const input = receiver ? node.expression.expression : node.arguments[0]
+    const stages = receiver
+      ? node.arguments
+      : /^(effect\/pipe|effect\/Function\/pipe)$/.test(name)
+        ? node.arguments.slice(1)
+        : [node]
+    let out = result(input, true, visited)
+    for (const stage of stages) {
+      const op = origin(ts.isCallExpression(stage) ? stage.expression : stage)?.join("/") ?? ""
+      if (out === undefined) return undefined
+      if (op === "effect/Effect/ignore") out = out === 0 ? 0 : success
+      else if (op === "effect/Effect/flip") out = (out & success ? failure : 0) | (out & failure ? success : 0)
+      else if (/^effect\/Effect\/(flatMap|andThen|tap)$/.test(op) && ts.isCallExpression(stage)) {
+        if (!(out & success)) continue
+        const next = stage.arguments.at(-1)
+        out = (out & failure) | (exits(next, true, visited) ?? result(next, true, visited) ?? 0)
+      } else if (!/^effect\/Effect\/(map|as|asVoid|mapError)$/.test(op)) return undefined
+    }
+    return out
+  }
+
+  function returnsSuccess(handler: Node | undefined, effect = false) {
+    return !!((exits(handler, effect, new Set()) ?? 0) & success)
   }
 
   return (file: string, enabled?: ReadonlySet<string>) => {
@@ -292,6 +372,7 @@ export function syntax(
     const diagnostic = current.program.getSyntacticDiagnostics(source)[0]
     if (diagnostic) throw new Error(`${file}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}`)
     const hits = new Map<string, Hit[]>()
+    if (enabled?.size === 0) return hits
     const names = new Map<string, number>()
     const positions = new Map<string, number>()
     let owner = ""
@@ -312,8 +393,35 @@ export function syntax(
       lines.push(identify(node))
       hits.set(rule, lines)
     }
+    // 有实际使用时只报使用点；仅取得或转交能力时保留绑定处。
+    const operations = new Map<Node, string>()
+    const operation = (rule: string, node: Node) => {
+      let target = ts.isCallExpression(node) || ts.isNewExpression(node) ? node.expression : node
+      while (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) target = target.expression
+      if (ts.isIdentifier(target)) {
+        const decl = checker(target).getSymbolAtLocation(target)?.declarations?.[0]
+        if (decl) operations.delete(ts.isVariableDeclaration(decl) && decl.initializer ? decl.initializer : decl)
+      }
+      operations.set(node, rule)
+    }
     const capability = (name: string | undefined, node: Node) => {
       if (!name) return
+      if (
+        /^(child_process|cross-spawn)(\/|$)|^(bun|global\/Bun)\/spawn(Sync)?$|^global\/(process\/(kill|on)|Worker)$/.test(
+          name,
+        )
+      )
+        operation("raw-process", node)
+      if (/^global\/process\/env(\/|$)/.test(name)) operation("env-read", node)
+      if (name === "effect/Effect/forkDetach") operation("fork-detach", node)
+      if (
+        (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+        /^(fs\/(readFileSync|writeFileSync|appendFileSync|existsSync|statSync|lstatSync|readdirSync|mkdirSync|rmSync|copyFileSync|renameSync|realpathSync|accessSync)|child_process\/(execSync|execFileSync|spawnSync)|(bun|global\/Bun)\/spawnSync|global\/Atomics\/wait)$/.test(
+          name,
+        )
+      )
+        hit("sync-blocking", node)
+      if (!ts.isCallExpression(node) && !ts.isExportSpecifier(node)) return
       if (
         /^(global|timers-promises)\/(setTimeout|setInterval|setImmediate|queueMicrotask|requestAnimationFrame|requestIdleCallback)$/.test(
           name,
@@ -336,9 +444,45 @@ export function syntax(
     const visit = (node: Node) => {
       const parent = owner
       if (node === source || isFunction(node)) owner = functionIdentity(node, owner, names)
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isVariableDeclarationList(node.parent) &&
+        ts.isVariableStatement(node.parent.parent) &&
+        node.parent.parent.parent === source &&
+        (!(node.parent.flags & ts.NodeFlags.Const) ||
+          (node.initializer &&
+            ts.isNewExpression(node.initializer) &&
+            /^global\/(Map|Set|WeakMap)$/.test(origin(node.initializer.expression)?.join("/") ?? "")))
+      )
+        hit("module-state", node)
+      if (ts.isNewExpression(node)) capability(origin(node.expression)?.join("/"), node)
+      if (
+        ts.isBindingElement(node) ||
+        ts.isImportSpecifier(node) ||
+        ts.isNamespaceImport(node) ||
+        ts.isImportClause(node)
+      )
+        capability(origin(node.name)?.join("/"), node)
+      if (
+        (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+        !(
+          (ts.isCallExpression(node.parent) ||
+            ts.isNewExpression(node.parent) ||
+            ts.isPropertyAccessExpression(node.parent) ||
+            (ts.isElementAccessExpression(node.parent) && ts.isStringLiteralLike(node.parent.argumentExpression))) &&
+          node.parent.expression === node
+        )
+      )
+        capability(origin(node)?.join("/"), node)
+      if (ts.isImportDeclaration(node) && !node.importClause) capability(importedOrigin(node)?.join("/"), node)
       if (ts.isCallExpression(node)) {
         const name = origin(node.expression)?.join("/")
-        capability(name, node)
+        const parent = ts.isAwaitExpression(node.parent) ? node.parent.parent : node.parent
+        const consumed =
+          ts.isPropertyAccessExpression(parent) ||
+          ts.isElementAccessExpression(parent) ||
+          (ts.isVariableDeclaration(parent) && ts.isObjectBindingPattern(parent.name))
+        capability(name ?? (consumed ? undefined : origin(node)?.join("/")), node)
         if (/^solid-js\/create(Effect|RenderEffect|Memo|Computed)$/.test(name ?? "") && asynchronous(node.arguments[0]))
           hit("solid-async-effect", node)
         if (
@@ -380,6 +524,7 @@ export function syntax(
         ts.isStringLiteralLike(node.moduleSpecifier)
       ) {
         const base = moduleName(node.moduleSpecifier.text)
+        if (!node.exportClause || ts.isNamespaceExport(node.exportClause)) capability(base.join("/"), node)
         if (node.exportClause && ts.isNamedExports(node.exportClause)) {
           for (const entry of node.exportClause.elements) {
             if (entry.isTypeOnly) continue
@@ -393,6 +538,7 @@ export function syntax(
       owner = parent
     }
     visit(source)
+    for (const [node, rule] of operations) hit(rule, node)
     return hits
   }
 }
@@ -413,7 +559,8 @@ function unwrap(node: Node | undefined): Node | undefined {
 function moduleName(name: string) {
   if (name === "node:timers" || name === "timers") return ["global"]
   if (name === "node:timers/promises" || name === "timers/promises") return ["timers-promises"]
-  return name.split("/")
+  if (name === "node:process" || name === "process") return ["global", "process"]
+  return name.replace(/^node:/, "").split("/")
 }
 
 function emptyCallback(node: Node | undefined, origin: (node: Node | undefined) => string[] | undefined) {

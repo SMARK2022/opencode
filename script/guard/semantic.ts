@@ -48,7 +48,9 @@ export function semantic(program: Program, source: SourceFile, file: string) {
         if (
           ts.isVariableStatement(statement) &&
           statement.declarationList.declarations.every(
-            (declaration) => !declaration.initializer || stable(checker, declaration.initializer),
+            (declaration) =>
+              stable(checker, declaration.name) &&
+              (!declaration.initializer || stable(checker, declaration.initializer)),
           )
         )
           continue
@@ -208,6 +210,16 @@ function exits(node: Node): boolean {
 }
 
 function stable(checker: TypeChecker, node: Node): boolean {
+  if (ts.isObjectBindingPattern(node) || ts.isArrayBindingPattern(node))
+    return node.elements.every((element) => ts.isOmittedExpression(element) || stable(checker, element))
+  if (ts.isBindingElement(node))
+    return (
+      stable(checker, node.name) &&
+      (!node.initializer || stable(checker, node.initializer)) &&
+      (!node.propertyName ||
+        !ts.isComputedPropertyName(node.propertyName) ||
+        stable(checker, node.propertyName.expression))
+    )
   if (
     ts.isIdentifier(node) ||
     ts.isLiteralExpression(node) ||
@@ -353,12 +365,32 @@ function indexLike(checker: TypeChecker, node: Node, seen = new Set<Node>()): bo
     const owner = checker.getTypeAtLocation(node.expression)
     return !!(owner.getStringIndexType() || owner.getNumberIndexType()) && !owner.getProperty(node.name.text)
   }
+  if (ts.isBindingElement(node)) {
+    if (node.initializer || node.dotDotDotToken) return false
+    const name = node.propertyName ?? node.name
+    const literal = ts.isComputedPropertyName(name) ? checker.getTypeAtLocation(name.expression) : undefined
+    const key = ts.isArrayBindingPattern(node.parent)
+      ? String(node.parent.elements.indexOf(node))
+      : literal?.isStringLiteral() || literal?.isNumberLiteral()
+        ? String(literal.value)
+        : ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)
+          ? name.text
+          : undefined
+    return parts(checker.getTypeAtLocation(node.parent)).some((owner) => {
+      const field = key === undefined ? undefined : owner.getProperty(key)
+      return (
+        !!(owner.getStringIndexType() || owner.getNumberIndexType()) &&
+        (!field || (ts.isArrayBindingPattern(node.parent) && !!(field.flags & ts.SymbolFlags.Optional)))
+      )
+    })
+  }
   if (ts.isIdentifier(node))
-    return (checker.getSymbolAtLocation(node)?.declarations ?? []).some(
-      (declaration) =>
-        ts.isVariableDeclaration(declaration) &&
-        !!declaration.initializer &&
-        indexLike(checker, declaration.initializer, seen),
+    return (checker.getSymbolAtLocation(node)?.declarations ?? []).some((declaration) =>
+      ts.isBindingElement(declaration)
+        ? indexLike(checker, declaration, seen)
+        : ts.isVariableDeclaration(declaration) &&
+          !!declaration.initializer &&
+          indexLike(checker, declaration.initializer, seen),
     )
   return false
 }

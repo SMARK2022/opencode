@@ -2,8 +2,7 @@
 //
 // 1. 工具执行前：拒绝绕过 git hook 的命令（直接报错，工具不执行）
 // 2. 工具执行后：对刚改的源码文件跑规则检查，违规追加进工具输出；改到门禁文件时在工具输出末尾附一句提醒
-// 3. 回合结束（session.idle）：对本会话编辑工具碰过的文件跑 gate stop；未通过时把报告写进会话记录，
-//    不触发回复，由人决定是否让 Agent 继续修复
+// 3. 回合结束：只将规则违规和测试失败写入会话，检查器异常通知用户。
 //
 // 本会话的改动只认编辑工具的参数，不看 bash，也不判断其他会话：多个会话改同一个文件时，检查的是文件当前内容。
 //
@@ -27,6 +26,10 @@ const BYPASS: [RegExp, string][] = [
 ]
 export const GuardPlugin: Plugin = async ({ $, client, worktree }) => {
   const idleMode = process.env.GUARD_IDLE ?? "full"
+  const failed = (detail: string) =>
+    client.tui.showToast({
+      body: { message: `Guard 检查未完成：${detail}`, variant: "error" },
+    })
   const rel = (p: string) => path.relative(worktree, path.resolve(worktree, p)).replaceAll("\\", "/")
   const touched = new Map<string, Set<string>>()
   const targets = (args: Record<string, unknown>) => {
@@ -65,9 +68,9 @@ export const GuardPlugin: Plugin = async ({ $, client, worktree }) => {
         .quiet()
         .nothrow()
       const text = `${r.stdout.toString()}\n${r.stderr.toString()}`.trim()
-      if (r.exitCode !== 0)
-        output.output += `\n\n[guard] ${r.exitCode === 1 ? "这次修改违反了机械规则" : "机械检查执行失败"}，继续之前先修复：\n${text}`
-      else if (r.exitCode === 0 && text.includes("△")) output.output += `\n\n[guard] 提示（不阻断）：\n${text}`
+      if (r.exitCode === 1 && r.stdout.length) output.output += `\n\n[guard] 请修复本次修改引入的违规：\n${text}`
+      else if (r.exitCode !== 0) await failed(text)
+      else if (text.includes("△")) output.output += `\n\n[guard] 提示（不阻断）：\n${text}`
     },
 
     event: async ({ event }) => {
@@ -84,6 +87,10 @@ export const GuardPlugin: Plugin = async ({ $, client, worktree }) => {
         .quiet()
         .nothrow()
       if (r.exitCode === 0) return
+      if (r.exitCode !== 1 || !r.stdout.length) {
+        await failed(r.stderr.toString().trim() || r.stdout.toString().trim())
+        return
+      }
       // 沿用这个会话最后一次的 Agent 和模型，写入的记录不会把会话切到默认 Agent
       const messages = await client.session.messages({ path: { id: sessionID } })
       const last = messages.data?.findLast((m) => m.info.role === "user")?.info
@@ -96,7 +103,7 @@ export const GuardPlugin: Plugin = async ({ $, client, worktree }) => {
             {
               type: "text",
               text:
-                `[guard] 本会话改动的文件未通过门禁，必要时请注意检查以及修正你的修改所引入的问题。\n\n` +
+                `[guard] 仅修复本次修改引入的违规或测试失败。\n\n` +
                 `${r.stdout.toString()}\n${r.stderr.toString()}`.trim(),
             },
           ],

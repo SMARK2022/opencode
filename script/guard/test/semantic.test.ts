@@ -5,16 +5,31 @@ import { mkdtemp, rm } from "node:fs/promises"
 
 const ANALYZER = path.join(import.meta.dir, "..", "unneeded-guards.ts")
 
-test("完整包的长文件列表经 stdin 仍检查最后一个文件", async () => {
+test.each([false, true])("完整包的长文件列表经 stdin 使用快照声明，仅检查目标 nullable=%s", async (nullable) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "guard-semantic-package-"))
+  const snapshot = await mkdtemp(path.join(os.tmpdir(), "guard-semantic-snapshot-"))
   try {
     const config = path.join(root, "tsconfig.json")
     await Bun.write(config, JSON.stringify({ compilerOptions: { strict: true, noLib: true } }))
+    await Bun.write(path.join(snapshot, "tsconfig.json"), Bun.file(config))
+    for (const [dir, name, module, suffix] of [
+      [root, "dirty.d.ts", "asset:*", nullable ? "" : " | null"],
+      [snapshot, "env.d.ts", "asset:*", nullable ? " | null" : ""],
+      [snapshot, "unselected.ts", "asset:label", " | undefined"],
+    ])
+      await Bun.write(
+        path.join(dir, name),
+        `declare module '${module}' { const value: { label: string }${suffix}; export default value }`,
+      )
     const files = Array.from({ length: 420 }, (_, index) =>
       path.join(root, "packages/core/src/session", `long-package-source-name-${index}.ts`),
     )
-    for (const file of files) await Bun.write(file, "export const read = (value: { label: string }) => value?.label")
-    const result = Bun.spawnSync([process.execPath, ANALYZER, root, root, config, "--stdin"], {
+    for (const file of files)
+      await Bun.write(
+        path.join(snapshot, path.relative(root, file)),
+        "import value from 'asset:label'; export const read = () => value?.label",
+      )
+    const result = Bun.spawnSync([process.execPath, ANALYZER, root, snapshot, config, "--stdin"], {
       stdin: Buffer.from(JSON.stringify(files)),
       stdout: "pipe",
       stderr: "pipe",
@@ -22,10 +37,10 @@ test("完整包的长文件列表经 stdin 仍检查最后一个文件", async (
     expect(result.stderr.toString()).toBe("")
     expect(result.exitCode).toBe(0)
     const findings: { file: string; rule: string }[] = JSON.parse(result.stdout.toString())
-    expect(findings.filter((finding) => finding.rule === "unneeded-guards")).toHaveLength(420)
-    expect(findings.some((finding) => finding.file.endsWith("long-package-source-name-419.ts"))).toBe(true)
+    expect(findings.filter((finding) => finding.rule === "unneeded-guards")).toHaveLength(nullable ? 0 : 420)
+    expect(findings.some((finding) => finding.file.endsWith("long-package-source-name-419.ts"))).toBe(!nullable)
   } finally {
-    await rm(root, { recursive: true, force: true })
+    for (const dir of [root, snapshot]) await rm(dir, { recursive: true, force: true })
   }
 })
 
@@ -74,10 +89,13 @@ test("已知类型的重复校验和恒等转换逐项报告", async () => {
     "export const g = (v: { key: number }) => v?.key",
     "export const h = (v: number) => v ?? 0",
     "export const i = (v: string) => v !== undefined",
+    "export function j([a]: [number], { key: b }: { key: number }) { return [a ?? 0, b ?? 0] }",
+    "export function k({ items: [a], inner: { key: b } }: { items: [number]; inner: { key: number } }) { return [a ?? 0, b ?? 0] }",
+    "export function l(a: number[], b: Record<string, number>) { const [x = 0] = a; const { key: y = 0 } = b; return [x ?? 0, y ?? 0] }",
   ].join("\n")
   const findings = await analyze(source)
   expect(findings.filter((finding) => finding.rule === "unneeded-guards").map((finding) => finding.line)).toEqual([
-    1, 2, 3, 4, 5, 6, 7, 8, 9,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 11, 12, 12,
   ])
 })
 
@@ -94,6 +112,9 @@ test("联合判别、下标与索引签名、泛型、const 断言和局部同�
       "export const h = (v: number, Number: (v: number) => string) => Number(v)",
       "export const i = (v: number, undefined: number) => v !== undefined",
       "export const j = (v: { key?: number }) => 'key' in v",
+      "export function k(v: number[], { items: [nested] }: { items: number[] }) { const [first] = v; const alias = first; return [alias ?? 0, nested ?? 0] }",
+      "export function l(v: Record<string, number>, { inner: { missing: nested } }: { inner: Record<string, number> }) { const { missing: value } = v; return [value ?? 0, nested ?? 0] }",
+      "export function m([, value]: [number, ...number[]], [optional = null]: (number | null)[]) { return [value ?? 0, optional ?? 0] }",
     ].join("\n"),
     "packages/core/src/util/sample.ts",
   )
@@ -165,13 +186,22 @@ test("可选配置的默认值只能在配置所有者定义", async () => {
 test("提前退出后的同条件重判失败，写入和调用后允许重新判断", async () => {
   const findings = await analyze(
     [
-      "export function a(x: boolean) { if (x) return 0; const y = 1; if (x) return 2; return y }",
+      "export function a(x: boolean, input: { inner: number[] }) { if (x) return 0; const y = 1; const { inner: [value = 1] } = input; if (x) return 2; return y }",
       "export function b(x: boolean) { if (x) throw new Error(); if (x) return 2; return 1 }",
       "export function c(x: boolean) { if (x) return 0; x = true; if (x) return 2; return 1 }",
       "export function d(x: { done: boolean }, update: () => void) { if (x.done) return 0; update(); if (x.done) return 2; return 1 }",
       "export function e(x: number) { if (x === 0) return 0; if (x === 1) return 1; return 2 }",
       "export function f(x: boolean) { if (x) return 0; if (x) console.log('unreachable'); if (x) console.log('also unreachable'); return 1 }",
       "export function g(x: boolean) { if (x) return 0; if (x) console.log('unreachable'); else console.log('reachable'); return 1 }",
+      ...[
+        "{ value = (x.done = 1) }",
+        "{ value = update() }",
+        "{ inner: [value = ++x.done] }",
+        "{ [update()]: value }",
+      ].map(
+        (binding, i) =>
+          `export function binding${i}(x: { done: number }, input: { value?: number; inner: number[]; [key: number]: number }, update: () => number) { if (x.done) return 0; const ${binding} = input; if (x.done) return 2; return 1 }`,
+      ),
     ].join("\n"),
     "packages/core/src/util/sample.ts",
   )

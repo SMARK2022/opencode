@@ -192,7 +192,7 @@ test("gate reports early failures before the output tail and keeps each suite lo
   try {
     expect(Bun.spawnSync(["git", "init", "-q", dir]).exitCode).toBe(0)
     await installPolicy(dir)
-    expect(Bun.spawnSync(["git", "-C", dir, "add", "script/guard"]).exitCode).toBe(0)
+    expect(Bun.spawnSync(["git", "-C", dir, "add", "script/guard", ".oxlintrc.json"]).exitCode).toBe(0)
     expect(
       Bun.spawnSync([
         "git",
@@ -262,7 +262,7 @@ test("parallel gates keep their selected test plans isolated and remove temporar
     const git = (...args: string[]) => Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe" })
     expect(git("init", "-q").exitCode).toBe(0)
     await installPolicy(dir)
-    expect(git("add", "script/guard").exitCode).toBe(0)
+    expect(git("add", "script/guard", ".oxlintrc.json").exitCode).toBe(0)
     expect(
       git("-c", "user.name=guard", "-c", "user.email=guard@example.test", "commit", "--allow-empty", "-qm", "fixture")
         .exitCode,
@@ -404,6 +404,7 @@ describe("资源泄漏在整轮测试结束时判定", () => {
 
 async function installPolicy(dir: string) {
   const source = path.resolve(import.meta.dir, "..")
+  await Bun.write(path.join(dir, ".oxlintrc.json"), Bun.file(path.resolve(source, "../../.oxlintrc.json")))
   for await (const file of new Glob("**/*.ts").scan(source)) {
     if (file.replaceAll("\\", "/").startsWith("test/")) continue
     await Bun.write(path.join(dir, "script/guard", file), Bun.file(path.join(source, file)))
@@ -438,8 +439,8 @@ async function gateRepo(files: Record<string, string>) {
       JSON.stringify({ compilerOptions: { strict: true, noLib: true } }),
     )
   await commit(files)
-  const push = (env: Record<string, string>, ...args: string[]) => {
-    const result = Bun.spawnSync([process.execPath, path.join(dir, "script/guard/gate.ts"), "push", ...args], {
+  const gate = (tier: string, env: Record<string, string>, ...args: string[]) => {
+    const result = Bun.spawnSync([process.execPath, path.join(dir, "script/guard/gate.ts"), tier, ...args], {
       cwd: dir,
       env: {
         ...process.env,
@@ -456,8 +457,54 @@ async function gateRepo(files: Record<string, string>) {
       output: result.stdout.toString() + result.stderr.toString(),
     }
   }
-  return { dir, commit, push, [Symbol.asyncDispose]: () => rm(dir, { recursive: true, force: true }) }
+  return {
+    dir,
+    commit,
+    push: gate.bind(null, "push"),
+    stop: gate.bind(null, "stop"),
+    [Symbol.asyncDispose]: () => rm(dir, { recursive: true, force: true }),
+  }
 }
+
+test("本地回合只验收本阶段任务，延期全量仍由 push 拦截", async () => {
+  const file = "packages/core/test/value.test.ts"
+  const pass = 'import { test } from "bun:test"; test("ok", () => {})'
+  await using repo = await gateRepo({
+    "packages/core/package.json": JSON.stringify({
+      name: "@fixture/core",
+      scripts: { test: "bun test" },
+    }),
+    "packages/schema/test/pass.test.ts": pass,
+    "packages/protocol/test/pass.test.ts": pass,
+    [file]: pass,
+  })
+  await repo.commit({ [file]: pass.replace('"ok"', '"changed"') })
+
+  const local = repo.stop({}, "--files", file)
+  expect(local.output).toContain("转交 preflight")
+  expect(local.code).toBe(0)
+
+  const rules = repo.stop({ GUARD_TESTS: "off" }, "--files", file)
+  expect(rules.code).toBe(0)
+  expect(rules.output).not.toContain("选测试")
+
+  const push = repo.push({ GUARD_PREFLIGHT: "off" }, "--since", "HEAD~1")
+  expect(push.code, push.output).toBe(1)
+  expect(push.output).toContain("GUARD_PREFLIGHT=off")
+})
+
+test("静态回合区分新增违规与检查器执行失败", async () => {
+  const file = "packages/core/src/value.ts"
+  await using repo = await gateRepo({
+    "packages/core/package.json": JSON.stringify({ name: "@fixture/core" }),
+    [file]: "export const value = 1",
+  })
+  const stop = () => repo.stop({ GUARD_TESTS: "off" }, "--files", file)
+  await Bun.write(path.join(repo.dir, file), "export const value = setTimeout(work, 1)")
+  expect(stop().code).toBe(1)
+  await Bun.write(path.join(repo.dir, "script/guard/baseline.json"), "{}")
+  expect(stop().code).toBe(2)
+})
 
 test("候选检查脚本不能为同一提交里的违规放行", async () => {
   await using repo = await gateRepo({
@@ -473,14 +520,14 @@ test("候选检查脚本不能为同一提交里的违规放行", async () => {
   expect(result.output).toContain("raw-timer")
 })
 
-test("同一提交与基准通过一次后，再次 push 直接跳过；GUARD_TESTS=off 只提示", async () => {
+test("空计划可通过但重复 push 不使用本地绿色缓存", async () => {
   await using repo = await gateRepo({ "README.md": "fixture\n" })
   const first = repo.push({ GUARD_TESTS: "off", GUARD_PREFLIGHT: "off" }, "--since", "HEAD")
   expect(first.code).toBe(0)
   expect(first.output).toContain("GUARD_TESTS=off")
   const second = repo.push({ GUARD_TESTS: "off", GUARD_PREFLIGHT: "off" }, "--since", "HEAD")
   expect(second.code).toBe(0)
-  expect(second.output).toContain("此前已通过")
+  expect(second.output).not.toContain("此前已通过")
 })
 
 test("测试会加载的包里有未提交改动时，测试交给 preflight", async () => {
@@ -497,6 +544,8 @@ test("测试会加载的包里有未提交改动时，测试交给 preflight", a
   expect(result.output).toContain("测试交给 preflight")
   expect(result.output).toContain("GUARD_PREFLIGHT=off")
   expect(result.output).not.toContain("1 通过")
+  expect(result.code).toBe(1)
+  expect(repo.push({ GUARD_TESTS: "off", GUARD_PREFLIGHT: "off" }, "--since", "HEAD~1").code).toBe(1)
 })
 
 test("只有门禁那一步之外的失败才按线上环境问题自动重跑，且只重跑一次", () => {

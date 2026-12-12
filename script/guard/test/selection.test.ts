@@ -73,11 +73,23 @@ test("主线补丁、包级输入与全局输入共用一个计划", () => {
   expect(patch.bench).toBe(true)
   expect(guardPlan(["script/guard/bench/harness.ts"]).bench).toBe(true)
   expect(guardPlan(["script/guard/README.md"]).bench).toBe(false)
+  for (const file of [
+    "packages/tui/test/fixture/tui-runtime.ts",
+    "packages/opencode/test/tool/fixtures/models-api.json",
+  ])
+    expect(guardPlan([file]).bench).toBe(true)
   expect(patch.full("tui")).toBe(true)
   expect(patch.suite("packages/app/x.test.ts")).toBe(false)
   const preload = guardPlan(["packages/opencode/test/preload.ts"])
   expect(preload.full("opencode")).toBe(true)
   expect(preload.full("core")).toBe(false)
+  for (const file of ["package.json", "bun.lock", "bunfig.toml", "tsconfig.json", "tsconfig.test.json", "turbo.json"])
+    expect(guardPlan([file], repo).bench).toBe(true)
+  for (const pkg of guardPlan([]).main) {
+    for (const file of ["package.json", "bunfig.toml", "tsconfig.json", "tsconfig.test.json"])
+      expect(guardPlan([`packages/${pkg}/${file}`], repo).bench).toBe(true)
+    expect(guardPlan([`packages/${pkg}/test/fixture/package.json`], repo).bench).toBe(false)
+  }
 })
 
 test("仓库全局输入也不会调度 app 或 sdk-next", async () => {
@@ -176,6 +188,26 @@ test("覆盖率选择保留跨包源文件的消费测试", async () => {
   })
 })
 
+test("旧图只补静态选中的新增或修改测试", async () => {
+  const repo = await fixture(modules())
+  const file = "packages/core/src/value.ts"
+  const map = await coverage(repo, { [file]: [20] })
+  const pkg = "packages/opencode"
+  const dir = `${pkg}/test`
+  const changed = `${dir}/read.spec.js`
+  const added = `${dir}/new.test.ts`
+
+  await Bun.write(path.join(repo, changed), 'import "../src/read.js"')
+  await Bun.write(path.join(repo, added), 'import "../src/read"')
+  await Bun.write(path.join(repo, dir, "unrelated.test.ts"), "")
+  await Bun.write(path.join(repo, dir, "other.test.ts"), "export const other = 1")
+
+  const { plan } = await planAffected(repo, [file])
+  const tests = plan.find((p) => p.pkg === pkg)?.tests
+  const pick = await selectTests(path.join(repo, pkg), map, [file], tests)
+  expect(pick.tests).toEqual([added, changed].sort())
+})
+
 test("覆盖图存在文件但未覆盖改动行时交给静态图", async () => {
   const repo = await fixture({
     ...modules(),
@@ -222,6 +254,8 @@ test("跳过失败覆盖记录，保留成功记录；没有成功记录时不�
     path.join(repo, "packages/core/test/pass.test.ts"),
     'import { test, expect } from "bun:test"\nimport { value } from "../src/value"\ntest("value", () => expect(value).toBe(1))\n',
   )
+  run(repo, "add", ".")
+  run(repo, "-c", "user.name=guard", "-c", "user.email=guard@example.test", "commit", "-qm", "pass test")
   const map = await buildCoverageMap(input, out, 1)
   expect(map.version).toBe(2)
   expect(map.tests["packages/core/test/pass.test.ts"]?.["packages/core/src/value.ts"]).toContain(1)
@@ -275,7 +309,11 @@ async function coverage(repo: string, source: Record<string, number[]>) {
     version: 2,
     commit: run(repo, "rev-parse", "HEAD"),
     pkg: "packages/opencode",
-    tests: { "packages/opencode/test/read.spec.js": source },
+    tests: {
+      "packages/opencode/test/read.spec.js": source,
+      "packages/opencode/test/other.test.ts": {},
+      "packages/opencode/test/third.test.ts": {},
+    },
   }
   await Bun.write(file, JSON.stringify(map))
   return file

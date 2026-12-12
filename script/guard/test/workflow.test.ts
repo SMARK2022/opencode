@@ -7,43 +7,64 @@ import { git } from "../lib"
 
 const bash =
   process.platform === "win32" ? path.resolve(git(import.meta.dir, "--exec-path").out, "../../../bin/bash.exe") : "bash"
+const file = path.resolve(import.meta.dir, "../../../.github/workflows/guard.yml")
+const workflow = YAML.parse(await Bun.file(file).text()) as {
+  jobs: Record<string, { steps: { name?: string; run?: string }[] }>
+}
 
-test("PR、push 和 preflight 均执行固定 policy 的规则脚本", async () => {
-  const workflow = YAML.parse(
-    await Bun.file(path.resolve(import.meta.dir, "../../../.github/workflows/guard.yml")).text(),
-  ) as {
-    jobs: { rules: { steps: { name?: string; run?: string }[] } }
-  }
-  const script = workflow.jobs.rules.steps.find((step) => step.name === "准备规则来源")?.run
-  if (!script) throw new Error("缺少规则来源步骤")
+test("PR、push 和 preflight 均执行固定 policy 的规则和基准脚本", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-trusted-workflow-"))
   try {
     expect(git(dir, "init", "-q").ok).toBe(true)
-    await Bun.write(path.join(dir, "script/guard/check.ts"), 'console.log("trusted-policy"); process.exit(1)')
+    await Bun.write(
+      path.join(dir, "script/guard/check.ts"),
+      'console.log(await Bun.file(new URL("../../.oxlintrc.json", import.meta.url)).text()); process.exit(1)',
+    )
+    await Bun.write(path.join(dir, "script/guard/bench/opencode.ts"), 'console.log("trusted-policy"); process.exit(1)')
+    await Bun.write(path.join(dir, ".oxlintrc.json"), "trusted-policy")
     await Bun.write(path.join(dir, ".github/workflows/guard.yml"), "name: fixture")
     await Bun.write(path.join(dir, "node_modules/.keep"), "")
-    expect(git(dir, "add", "script", ".github").ok).toBe(true)
+    expect(git(dir, "add", "script", ".github", ".oxlintrc.json").ok).toBe(true)
     expect(git(dir, "-c", "user.name=guard", "-c", "user.email=guard@example.test", "commit", "-qm", "policy").ok).toBe(
       true,
     )
     const policy = git(dir, "rev-parse", "HEAD").out
     await Bun.write(path.join(dir, "script/guard/check.ts"), 'console.log("candidate-policy"); process.exit(0)')
-    for (const mode of ["pr", "push", "preflight"]) {
-      const result = Bun.spawnSync([bash, "--noprofile", "--norc", "-e", "-c", `${script}\nbun "$dir/check.ts"`], {
-        cwd: dir,
-        env: {
-          ...process.env,
-          MODE: mode,
-          POLICY: policy,
-          GITHUB_WORKSPACE: dir,
-          RUNNER_TEMP: path.join(dir, mode),
-          GITHUB_OUTPUT: path.join(dir, "output"),
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      })
-      expect(result.stdout.toString()).toContain("trusted-policy")
-      expect(result.exitCode).toBe(1)
+    await Bun.write(
+      path.join(dir, "script/guard/bench/opencode.ts"),
+      'console.log("candidate-policy"); process.exit(0)',
+    )
+    await Bun.write(path.join(dir, ".oxlintrc.json"), "candidate-policy")
+    for (const [job, name, entry] of [
+      ["rules", "准备规则来源", 'bun "$dir/check.ts"'],
+      ["bench-parts", "准备基准脚本", 'bun "$dir/bench/opencode.ts"'],
+    ]) {
+      const step = workflow.jobs[job].steps.find((step) => step.name === name)
+      if (!step?.run) throw new Error(`缺少步骤：${name}`)
+      const condition = "if" in step ? String(step.if) : undefined
+      const script = condition
+        ? `if [ ${condition.replace("github.event_name", '"$EVENT"')} ]; then\n${step.run}\nfi`
+        : step.run
+      for (const mode of ["pr", "push", "preflight"]) {
+        const result = Bun.spawnSync([bash, "--noprofile", "--norc", "-e", "-c", `${script}\n${entry}`], {
+          cwd: dir,
+          env: {
+            ...process.env,
+            MODE: mode,
+            EVENT: mode === "pr" ? "pull_request" : mode === "preflight" ? "workflow_dispatch" : "push",
+            BASE: policy,
+            PLATFORMS: "linux",
+            POLICY: policy,
+            GITHUB_WORKSPACE: dir,
+            RUNNER_TEMP: path.join(dir, job, mode).replaceAll("\\", "/"),
+            GITHUB_OUTPUT: path.join(dir, "output"),
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+        expect(result.stdout.toString(), `${job}/${mode}: ${result.stderr.toString()}`).toContain("trusted-policy")
+        expect(result.exitCode).toBe(1)
+      }
     }
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -51,10 +72,6 @@ test("PR、push 和 preflight 均执行固定 policy 的规则脚本", async () 
 })
 
 test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () => {
-  const file = path.resolve(import.meta.dir, "../../../.github/workflows/guard.yml")
-  const workflow = YAML.parse(await Bun.file(file).text()) as {
-    jobs: Record<string, { steps: { name?: string; run?: string }[] }>
-  }
   const script = workflow.jobs.result.steps.find((step) => step.run)?.run
   expect(script).toBeDefined()
   const cases = [
@@ -97,7 +114,7 @@ test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () =>
     const base = run("write-tree")
     const blob = run("hash-object", "-w", "input")
     const failures = ["full", "", "typecheck", "test", "git"]
-    const paths = ["script/guard/test/workflow.test.ts", "script/guard/check.ts"]
+    const paths = ["script/guard/test/workflow.test.ts", "script/guard/check.ts", ".oxlintrc.json"]
     for (const [index, file] of paths.entries()) {
       run("read-tree", base)
       run("update-index", "--add", "--cacheinfo", `100644,${blob},${file}`)
@@ -126,6 +143,8 @@ test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () =>
             env: {
               ...process.env,
               POLICY: failure === "git" ? "missing-policy" : base,
+              BASE: base,
+              LINUX: index > 0 ? "true" : "false",
               TREE: tree,
               FAILURE: failure,
               DIR: dir,
@@ -135,6 +154,7 @@ test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () =>
           },
         )
         const full = index > 0
+        if (failure === "full") expect(result.stdout.toString().split("\n").includes("test")).toBe(index !== 1)
         expect(result.exitCode === 0).toBe(!failure || (!full && failure === "full"))
         if (failure === "" || failure === "full") expect(result.stdout.toString().includes("full")).toBe(full)
       }
@@ -144,26 +164,33 @@ test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () =>
   }
 })
 
-test("规则检查复用提交规模理由，不再请求 GitHub 审批", async () => {
-  const file = path.resolve(import.meta.dir, "../../../.github/workflows/guard.yml")
-  const workflow = YAML.parse(await Bun.file(file).text()) as {
-    jobs: { rules: { steps: { name?: string; run?: string }[] } }
-  }
-  const script = workflow.jobs.rules.steps.find((step) => step.name === "规则检查")?.run
-  if (!script) throw new Error("缺少规则检查步骤")
+test("规则检查复用提交规模理由，规则与清理保留真实退出码", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-workflow-"))
   try {
-    for (const mode of ["pr", "push", "preflight"]) {
-      for (const failure of ["0", "7"]) {
-        const result = Bun.spawnSync(
-          [
-            bash,
-            "--noprofile",
-            "--norc",
-            "-e",
-            "-c",
-            `
-          gh() { return 97; }
+    for (const step of [
+      workflow.jobs.rules.steps.find((step) => step.name === "规则检查"),
+      workflow.jobs.cleanup.steps.find((step) => step.run),
+    ]) {
+      if (!step?.run) throw new Error("缺少规则检查或清理步骤")
+      for (const mode of step.name ? ["pr", "push", "preflight"] : ["present", "missing"]) {
+        for (const failure of ["0", "7"]) {
+          const result = Bun.spawnSync(
+            [
+              bash,
+              "--noprofile",
+              "--norc",
+              "-e",
+              "-c",
+              `
+          gh() {
+            if [[ "$2" == */matching-refs/heads/preflight/fixture ]]; then
+              if [ "$MODE" = missing ]; then return "$FAILURE"; fi
+              echo "refs/heads/$GITHUB_REF_NAME"
+              return
+            fi
+            printf '%s\\n' "$*"
+            return "$FAILURE"
+          }
           git() {
             if [ "$1" = show ]; then
               printf '{}\\n'
@@ -173,31 +200,39 @@ test("规则检查复用提交规模理由，不再请求 GitHub 审批", async 
             printf '%s\\n' "$*"
             return "$FAILURE"
           }
-          ${script}
+          ${step.run}
         `,
-          ],
-          {
-            cwd: dir,
-            env: {
-              ...process.env,
-              MODE: mode,
-              BASE: "base",
-              DIR: dir,
-              RUNNER_TEMP: dir,
-              GITHUB_STEP_SUMMARY: path.join(dir, "summary.md"),
-              FAILURE: failure,
+            ],
+            {
+              cwd: dir,
+              env: {
+                ...process.env,
+                MODE: mode,
+                BASE: "base",
+                DIR: dir,
+                RUNNER_TEMP: dir,
+                GITHUB_STEP_SUMMARY: path.join(dir, "summary.md"),
+                GITHUB_REPOSITORY: "fixture/repo",
+                GITHUB_REF_NAME: "preflight/fixture",
+                FAILURE: failure,
+              },
+              stdout: "pipe",
+              stderr: "pipe",
             },
-            stdout: "pipe",
-            stderr: "pipe",
-          },
-        )
-        expect(result.exitCode).toBe(Number(failure))
-        const checks = result.stdout.toString().trim().split("\n")
-        expect(checks).toHaveLength(1)
-        for (const args of checks) {
-          expect(args.includes("--no-trailer")).toBe(false)
-          expect(args.includes("--allow-large")).toBe(false)
-          expect(args.includes("--previous-baseline")).toBe(true)
+          )
+          expect(result.exitCode).toBe(Number(failure))
+          if (mode === "missing") {
+            expect(result.stdout.toString()).toBe("")
+            continue
+          }
+          const checks = result.stdout.toString().trim().split("\n")
+          expect(checks).toHaveLength(1)
+          for (const args of checks) {
+            expect(args.includes("--no-trailer")).toBe(false)
+            expect(args.includes("--allow-large")).toBe(false)
+            expect(args.includes("--previous-baseline")).toBe(step.name === "规则检查")
+            if (!step.name) expect(args).toBe("api -X DELETE repos/fixture/repo/git/refs/heads/preflight/fixture")
+          }
         }
       }
     }
