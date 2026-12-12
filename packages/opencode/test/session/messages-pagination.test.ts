@@ -161,6 +161,57 @@ const addCompactionPart = Effect.fn("Test.addCompactionPart")(function* (
   } as any)
 })
 
+const archiveSession = Effect.fn("Test.archiveSession")(function* (sessionID: SessionID) {
+  const database = yield* Database.Service
+  const request = ColdMaintain.parseMaintenanceRequest({ operation: "compress", sessionID, olderThanMs: 0, batchSize: 100 })
+  const result = yield* Effect.promise(() => ColdMaintain.maintain(database.sync, ColdMaintain.prepareMaintenance(request), {
+    lease: { assertOwned() {} }, checkpoint: async () => {},
+    run: body => Effect.runPromise(Database.withSync(database, body)),
+  }))
+  expect(result.type === "task" && result.task.status).toBe("completed")
+})
+
+for (const frozen of [false, true]) it.instance(`preserves archived reviewer evidence and prompt proof (${frozen ? "field-cold" : "inline"})`, () =>
+  withSession(({ session, sessionID }) => Effect.gen(function* () {
+    const database = yield* Database.Service
+    const userID = yield* addUser(sessionID, "Review this change")
+    const assistantID = yield* addAssistant(sessionID, userID)
+    const assistant = yield* MessageV2.get({ sessionID, messageID: assistantID })
+    yield* session.updateMessage({ ...assistant.info, time: { created: 1, completed: 2 } })
+    for (const tool of ["question", "bash"] as const) {
+      yield* session.updatePart({ id: PartID.ascending(), sessionID, messageID: assistantID,
+        type: "tool", tool, callID: tool, state: { status: "completed", input: { command: "deploy" },
+          output: "review-output-".repeat(512), title: "t", time: { start: 0, end: 1 },
+          metadata: tool === "question" ? { answers: [["continue"]] }
+            : { autoReview: { status: "denied", result: { rationale: "Target too broad" } } } } })
+    }
+    if (frozen) for (const part of yield* MessageV2.parts(assistantID)) {
+      expect(yield* Database.withSync(database, sync => ColdStorage.freezeOwner(sync, {
+        type: "part", id: part.id, now: Date.now() + 1, olderThanMs: 0,
+      }).type)).toBe("frozen")
+    }
+    if (frozen) yield* Database.withSync(database, sync => ColdStorage.freezeOwner(sync, { type: "message", id: assistantID, olderThanMs: 0 }))
+    const proof = yield* MessageV2.promptWindowProof(sessionID)
+    yield* archiveSession(sessionID)
+    const coldOwners = ColdMaintain.status(database.sync).coldOwners
+    expect((yield* MessageV2.promptWindowProof(sessionID)).messages.every((row, index) => row.key === proof.messages[index]?.key)).toBe(frozen)
+    const evidence = yield* MessageV2.reviewerEvidence(sessionID)
+    expect(evidence.user.map(row => row.text)).toEqual(["Review this change"])
+    expect(evidence.tools.map(row => [row.tool, row.input, row.answers, row.autoReviewStatus, row.autoReviewRationale])).toEqual([
+      ["question", '{"command":"deploy"}', '[["continue"]]', undefined, undefined],
+      ["bash", '{"command":"deploy"}', undefined, "denied", "Target too broad"],
+    ])
+    expect([evidence.userOmitted, evidence.decisionsOmitted]).toEqual([false, false])
+    expect(ColdMaintain.status(database.sync).coldOwners).toBe(coldOwners)
+    const [part] = yield* MessageV2.parts(assistantID)
+    if (part?.type !== "tool" || part.state.status !== "completed") throw new Error("Expected completed Tool")
+    yield* session.updatePart({ ...part, state: { ...part.state, output: "changed" } })
+    const changed = yield* MessageV2.promptWindowProof(sessionID)
+    expect(changed.messages.find(row => row.id === assistantID)?.key).not.toBe(proof.messages.find(row => row.id === assistantID)?.key)
+    expect(yield* MessageV2.promptWindowProof(sessionID)).toEqual(changed)
+  })),
+)
+
 describe("MessageV2.inputEstimateHistory", () => {
   it.instance("uses confirmed hot metadata without returning archived finish payloads", () =>
     withSession(({ session, sessionID }) => Effect.gen(function* () {
@@ -965,7 +1016,7 @@ describe("Session.findMessage", () => {
 
   // #493/#508：doom-loop tail 跨多个可见 assistant 取末尾 tool rows——hidden part/assistant 双向过滤，
   // 匹配 rows thaw 回填，范围外 owner 不变。
-  it.instance("bounds doom-loop history to the preceding multi-assistant tool tail", () =>
+  for (const archived of [false, true]) it.instance(`bounds doom-loop history to the preceding multi-assistant tool tail (${archived ? "archive" : "physical"})`, () =>
     withSession(({ session, sessionID }) =>
       Effect.gen(function* () {
         const { sync } = yield* Database.Service
@@ -1058,6 +1109,14 @@ describe("Session.findMessage", () => {
         for (const id of partIDs) {
           expect(ColdStorage.freezeOwner(sync, { type: "part", id, now: Date.now() }).type).toBe("frozen")
         }
+        if (archived) {
+          for (const messageID of [previousAssistantID, hiddenAssistantID, midAssistantID]) {
+            const message = yield* MessageV2.get({ sessionID, messageID, includeHidden: true })
+            yield* session.updateMessage({ ...message.info, time: { ...message.info.time, completed: Date.now() } })
+          }
+          yield* archiveSession(sessionID)
+        }
+        const coldOwners = ColdMaintain.status(sync).coldOwners
 
         // 旧全量 Session.messages 默认排除 hidden Message/Part；bounded seam 必须保持同一可见性语义。
         // 最近 3 条 visible non-pending tools：previous 末尾 2 条 + mid 1 条（hidden 不占配额）。
@@ -1067,9 +1126,11 @@ describe("Session.findMessage", () => {
           limit: 3,
         })
         expect(tail.map((part) => part.id)).toEqual([...partIDs.slice(-2), midPartID])
+        expect(tail[0]).toMatchObject({ state: { output: "bounded-output-3".repeat(256) } })
         expect(tail.every((part) => part.type === "tool" && part.state.status !== "pending")).toBe(true)
         // 本 session 的五个 frozen owner 只 thaw 两个；局部精确值不依赖其它 fixture 留存。
-        expect(sessionColdOwners(sync, sessionID)).toBe(3)
+        if (!archived) expect(sessionColdOwners(sync, sessionID)).toBe(3)
+        expect(ColdMaintain.status(sync).coldOwners).toBe(coldOwners - (archived ? 3 : 2))
 
         const two = yield* MessageV2.previousAssistantToolTail({
           sessionID,
@@ -1078,6 +1139,12 @@ describe("Session.findMessage", () => {
         })
         // 证明跨 assistant：最近 2 条来自 previous 末尾 1 条 + mid，而非只扫 mid 一个 assistant。
         expect(two.map((part) => part.id)).toEqual([partIDs[partIDs.length - 1], midPartID])
+        if (archived) {
+          const message = yield* MessageV2.get({ sessionID, messageID: previousAssistantID })
+          yield* MessageV2.warmExecutionWindow([{ ...message, parts: message.parts.slice(0, 1) }])
+          expect(ColdMaintain.status(sync).coldOwners).toBe(coldOwners - 5)
+          expect((yield* MessageV2.parts(previousAssistantID))[0]).toMatchObject({ state: { output: "bounded-output-0".repeat(256) } })
+        }
       }),
     ),
   )

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { Schema } from "effect"
+import { Effect, Schema } from "effect"
 import { Database } from "../database/database"
 import { MessageID, PartID } from "../v1/session"
 import { SessionSchema } from "../session/schema"
@@ -30,6 +30,7 @@ import {
   type PreparedRepack,
 } from "./cold-store"
 import { maintenance as store } from "./cold-store"
+import type { ArchiveCursor } from "./cold-store"
 
 // 重写批次以解压工作量限流，单个超大 entry 仍沿用完整保存合同。
 const REPACK_BATCH_BYTES = 8 * PACK_TARGET_BYTES
@@ -50,6 +51,7 @@ export type MaintenanceRequest =
 // owner cursor 按 Message 后 Part 推进，payload cursor 按 hash 推进；两者不能在 resume 中互换。
 // cursor 只是跳过已提交批次的性能状态，真正幂等事实仍是 owner cold_ref 与 payload refcount。
 export type MaintenanceCursor =
+  | ArchiveCursor
   | { owner: "message" | "part" | "session_message" | "session-summary"; lastID: string }
   | { stage: "payload"; lastHash: string }
 
@@ -242,9 +244,13 @@ function taskCursor(input: unknown, operation: MaintenanceTask["operation"]): Ma
   // cursor 是已提交批次的恢复锚点，缺失时不能默认从头运行并重复 refcount 写入。
   // operation 决定唯一 cursor family，验证后 maintain 无需再解释任意 JSON shape。
   if (!isRecord(input)) throw new ValidationError({ message: "Maintenance task cursor is missing" })
+  if (operation === "compress" && Schema.is(Schema.Literals(["archive-event", "archive-part"]))(input.stage)) return Schema.decodeUnknownSync(Schema.Union([
+    Schema.Struct({ stage: Schema.Literal("archive-event"), sid: Schema.String, after: Schema.Int, through: Schema.Int }),
+    Schema.Struct({ stage: Schema.Literal("archive-part"), lastID: Schema.String }),
+  ]))(input)
   if ((operation === "compress" && input.stage !== "payload") || operation === "expand") {
     if (
-      (input.owner !== "message" && input.owner !== "part" && input.owner !== "session_message" && input.owner !== "session-summary") ||
+      !Schema.is(Schema.Literals(["message", "part", "session_message", "session-summary"]))(input.owner) ||
       typeof input.lastID !== "string"
     ) {
       throw new ValidationError({ message: "Maintenance task owner cursor is invalid" })
@@ -522,6 +528,11 @@ export async function maintain(
     // 回调可保留自己的快照，后续游标推进不会改动它已接收的数据。
     await runtime.checkpoint(structuredClone(task))
   }
+  const lease = runtime.lease
+  const stopped = () => {
+    lease.assertOwned()
+    return runtime.signal?.aborted
+  }
 
   task.status = "running"
   // resume 开始后旧 interrupted error 不再描述当前 attempt；新失败会在 catch 中重新持久化真实原因。
@@ -561,15 +572,8 @@ export async function maintain(
     // 四批有限供给重叠计算与提交；源 raw 总量限于 32MiB，超大单源独占队列。
     // 该预算只计源字节，owner快照和JSON对象另占内存，最终验收同时记录RSS。
     const queue: Array<{ count: number; bytes: number; prepared: Promise<PreparedRepack> }> = []
-    while (!done) {
-      runtime.lease.assertOwned()
-      if (runtime.signal?.aborted) {
-        // finally 关闭执行器并结算预取 RPC，恢复仍从最后一个已提交 cursor 开始。
-        task.status = "interrupted"
-        await checkpoint()
-        return { type: "task", task }
-      }
-
+    const archiving = (cursor: MaintenanceCursor | undefined) => cursor !== undefined && "stage" in cursor && cursor.stage !== "payload"
+    while (!done && !archiving(task.cursor) && !stopped()) {
       if (request.operation === "compress" && task.cursor && "stage" in task.cursor) {
         const cursor = task.cursor
         if (!packs) {
@@ -601,16 +605,11 @@ export async function maintain(
         const pending = queue.shift()
         if (!pending) {
           // 候选与在飞队列都耗尽后，才允许写入最终完成状态。
-          done = true
+          task.cursor = { stage: "archive-event", sid: "", after: -1, through: -1 }
         } else {
           const preparedBatch = await pending.prepared
           // 计算期间可能取消或失去lease，写事务前重新确认写入权限。
-          runtime.lease.assertOwned()
-          if (runtime.signal?.aborted) {
-            task.status = "interrupted"
-            await checkpoint()
-            return { type: "task", task }
-          }
+          if (stopped()) break
           const outcome = await run(() => store.commitPreparedRepackBatch(db, preparedBatch, known))
           // FIFO提交后才推进恢复锚点，已算完但未提交的后续批次不计完成。
           task.cursor = { stage: "payload", lastHash: preparedBatch.lastHash }
@@ -639,12 +638,7 @@ export async function maintain(
               ),
             )
           : []
-        runtime.lease.assertOwned()
-        if (runtime.signal?.aborted) {
-          task.status = "interrupted"
-          await checkpoint()
-          return { type: "task", task }
-        }
+        if (stopped()) break
         // 编码已结束才重新预约写段；同一宿主连接的事务不能跨worker或checkpoint的await。
         const outcome = await run(() => batch ? store.commitFreezeBatch(db, batch, packs) : store.expandOwnerBatch(db, request, cursor))
         if (outcome.empty) {
@@ -670,7 +664,7 @@ export async function maintain(
       } else if (request.operation === "cleanup") {
         // cleanup 只处理真实 orphan；完整 verify/repair 已在上方单一权威快照完成。
         const cursor = task.cursor
-        if (!cursor || !("stage" in cursor)) {
+        if (!cursor || !("lastHash" in cursor)) {
           throw new ValidationError({ message: "Invalid payload maintenance cursor" })
         }
         const outcome = await run(() => store.cleanupBatch(db, request, cursor.lastHash))
@@ -689,7 +683,24 @@ export async function maintain(
       // 持久快照与通知都发生在提交之后，进度不会领先可恢复的数据状态。
       await checkpoint()
     }
-    task.status = "completed"
+    if (request.operation === "compress") {
+      const archive = Effect.promise(async () => {
+        const cursor = task.cursor
+        if (!archiving(cursor) || stopped()) return false
+        task.progress = { stage: cursor.stage, done: 0, total: 0 }
+        const batch = await run(() => store.prepareArchive(db, request, cursor))
+        const encoded = await Promise.all(batch.groups.map(input => encoder.call("archive", input)))
+        if (stopped()) return false
+        const outcome = await run(() => store.commitArchive(db, batch, encoded))
+        task.cursor = batch.next
+        ;(["processed", "skipped", "rawBytes", "compressedBytes"] as const).forEach(key => { task[key] += outcome[key] })
+        await checkpoint()
+        done = batch.done
+        return !done
+      })
+      await Effect.runPromise(Effect.repeat(archive, { while: more => more }))
+    }
+    task.status = done ? "completed" : "interrupted"
     // 最终checkpoint也是任务完成的一部分，调用者等它成功后才收到完成结果。
     await checkpoint()
     // snapshot 只含进度指标，不把 Tool output、diff 或 compressed payload 带入控制面。

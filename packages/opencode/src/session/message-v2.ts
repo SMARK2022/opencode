@@ -30,6 +30,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { NotFoundError } from "@/storage/storage"
 import { and, desc, eq, gt, gte, inArray, lt, lte, or, sql } from "drizzle-orm"
 import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
+import { Archive } from "@opencode-ai/core/storage/cold-store"
 // #0500：boundary-first 读取的权威——compaction 边界决定 hydrate 范围，message-v2 不得自行扫描 marker。
 import { CompactionBoundary } from "@opencode-ai/core/session/compaction-boundary"
 import { PartView } from "@opencode-ai/core/session/part-view"
@@ -1412,11 +1413,11 @@ export const inputEstimateHistory = Effect.fn("MessageV2.inputEstimateHistory")(
         const hot = TokenEstimate.confirmedInputSample(message.info)
         if (hot) selected.push(message)
         if (!hot && chars < recoveryLimit) {
-          const parts = ColdStorage.inspectPartRows(tx, tx.select().from(PartTable)
+          const parts = ColdStorage.inspectPartRows(tx, tx.select({ part: PartTable }).from(Archive.physicalParts)
             .where(and(eq(PartTable.message_id, row.id), eq(PartTable.session_id, input.sessionID),
               sql`json_type(${PartTable.data}, '$.hidden') is null`,
               sql`json_extract(${PartTable.data}, '$.type') = 'step-finish'`))
-            .orderBy(PartTable.id).all()).map(partFromRestored)
+            .orderBy(PartTable.id).all().map(row => row.part)).map(partFromRestored)
           // 读取范围限定step-finish统计，隐藏part继续由原SQL条件排除。
           // 所有已恢复合格step都计入I/O预算，随后只保留最新一个作为该助手的确认点。
           message.parts = parts.filter(part => {
@@ -1450,7 +1451,7 @@ export function stepFinishParts(messageID: MessageID, options?: { includeHidden?
     const { db } = yield* Database.Service
     const rows = yield* db
       .select({ data: PartTable.data })
-      .from(PartTable)
+      .from(Archive.physicalParts)
       .where(and(
         eq(PartTable.message_id, messageID),
         sql`json_extract(${PartTable.data}, '$.type') = 'step-finish'`,
@@ -1762,7 +1763,7 @@ export const promptWindowProof = Effect.fn("MessageV2.promptWindowProof")(functi
         from ${selected} s cross join message m where m.id=s.value`)
         const parts = tx.values<[MessageID, ...unknown[]]>(sql`
         select message_id,id,time_created,time_updated,cast(data as text),cold_ref,hex(cold_key),cast(cold_stats as text)
-        from part indexed by part_message_id_id_idx where session_id=${sessionID} and message_id in (select value from ${selected}) order by message_id,id`)
+        from ${Archive.parts({ sessionID, messageIDs: sql`(select value from ${selected})` })} where session_id=${sessionID} and message_id in (select value from ${selected}) order by message_id,id`)
         tx.run(
           sql`insert or replace into temp.prompt_proof_watch(rowid,session,version) values(1,${sessionID},${version})`,
         )

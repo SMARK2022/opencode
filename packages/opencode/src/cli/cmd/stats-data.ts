@@ -10,7 +10,7 @@ import { RequestUsageAssistantTable, RequestUsageTable } from "@opencode-ai/core
 // #174：单会话 NotFound 降级为空数组，不中断整批
 // #174：单会话缺失降级为空，不中断整批
 import { Database } from "@opencode-ai/core/database/database"
-import { and, gte, inArray, sql } from "drizzle-orm"
+import { gte, inArray, sql } from "drizzle-orm"
 // #174：SessionTable 只用于枚举，不在此写用量
 import {
   MessageTable,
@@ -915,19 +915,11 @@ const loadStatsRows = (sessionIDs: SessionID[], cutoff: number) =>
           .all(),
       )
       // Part query 保留 Tool name/status/time 与 Step tokens 这些既有 hot 统计输入。
-      const partRows = batches.flatMap((batch) =>
-        sync
-          .select()
-          .from(PartTable)
-          .where(
-            and(
-              inArray(PartTable.session_id, batch),
-              sql`json_extract(${PartTable.data}, '$.type') in ('tool', 'step-finish')`,
-            ),
-          )
-          .orderBy(PartTable.message_id, PartTable.id)
-          .all(),
-      )
+      const partRows = batches.flatMap((batch) => {
+        const rows: (typeof PartTable.$inferSelect)[] = []
+        ColdStorage.visitPartRows(sync, { sessionIDs: batch, types: ["tool", "step-finish"] }, parts => parts.forEach(row => rows.push(row)))
+        return rows.sort((a, b) => Buffer.compare(Buffer.from(a.message_id), Buffer.from(b.message_id)) || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)))
+      })
       // v2 读同行投影，v1 grouped decode，hot 现场计算；三者复用 ColdStorage 公式。
       const projections = ColdStorage.inspectPartStats(sync, partRows)
       const parts = new Map<MessageID, StatsPart[]>()

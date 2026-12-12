@@ -18,6 +18,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
+import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
 import { PartTable } from "@opencode-ai/core/session/sql"
 import { eq } from "drizzle-orm"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
@@ -1751,6 +1752,27 @@ describe("permission reviewer effort", () => {
 // [local-smark] reviewerEvidence 定位查询的行为测试：真实 Session + SQLite 种子，
 // 与生产读取同路径；不用 mock store，避免定位语义被内存回显掩盖。
 describe("permission reviewer evidence", () => {
+  evidence.instance("preserves archived first matching tool before checking status", () => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const database = yield* Database.Service
+    const fixture = yield* parentToolPartReviewFixture(parentToolPartSeedMessage("call_archived", "pending", "git add ."))
+    const message = yield* MessageV2.get({ sessionID: fixture.parent.id, messageID: fixture.messageID })
+    const first = message.parts[0]
+    if (first?.type !== "tool") throw new Error("expected tool")
+    const completed = yield* sessions.updatePart({ ...first, state: { status: "completed", input: {}, output: "archived", title: "done", metadata: {}, time: { start: 1, end: 2 } } })
+    yield* sessions.updateMessage({ ...message.info, time: { created: 1, completed: 2 } })
+    expect(yield* Effect.promise(() => ColdMaintain.maintain(database.sync,
+      ColdMaintain.prepareMaintenance({ operation: "compress", sessionID: fixture.parent.id, olderThanMs: 0, batchSize: 10 }),
+      { lease: { assertOwned() {} }, checkpoint: async () => {}, run: body => Effect.runPromise(Database.withSync(database, body)) }))).toMatchObject({ type: "task", task: { status: "completed", failed: 0 } })
+    yield* sessions.updateMessage(message.info)
+    const pending = yield* sessions.updatePart({ ...first, id: PartID.make("prt_tool_seed_later") })
+    const decision = yield* PermissionReviewer.Service.use(reviewer => reviewer.review({
+      ...reviewInput("review_archived", { command: "git add ." }, fixture.parent.id), tool: { messageID: fixture.messageID, callID: first.callID },
+    })).pipe(Effect.provide(fixture.layer))
+    expect(decision.action).toBe("allow")
+    expect((yield* MessageV2.get({ sessionID: fixture.parent.id, messageID: fixture.messageID })).parts).toEqual([completed, pending])
+  }))
+
   evidence.instance("strict review selects its model and reuses its child without request accounting", () => Effect.gen(function* () {
     const session = yield* Session.Service
     const db = yield* Database.Service

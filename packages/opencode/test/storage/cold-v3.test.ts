@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { Worker } from "node:worker_threads"
+import { brotliDecompressSync } from "node:zlib"
 import { Effect } from "effect"
 import { eq, sql } from "drizzle-orm"
 import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
@@ -118,6 +119,57 @@ test("cold reader decodes and validates payloads off the calling thread", async 
   expect(recovered[0]?.envelope?.owner).toBe("message") // 新池恢复后仍使用同一 envelope 校验语义。
 }, 20_000)
 
+test("cold codec recodes exact field bytes to Brotli and restores their content", async () => {
+  const encoder = ColdCodec.createPackEncoder()
+  const raw = Buffer.from('{"entries":[{"text":"literal cold text 中文"}],"owner":"part","version":3}')
+  const original = {
+    hash: createHash("sha256").update("part-pack\0").update(raw).digest("base64url"),
+    kind: "part-pack" as const, codec: "zstd", payload: Bun.zstdCompressSync(raw), raw_bytes: raw.length,
+  }
+  try {
+    const payload = await encoder.call("recode", { ...original, compressed_bytes: original.payload.length })
+    expect(brotliDecompressSync(payload)).toEqual(raw)
+    const stored = { ...original, codec: "brotli", payload, compressed_bytes: payload.length }
+    const decoded = await ColdCodec.decodeColdPayloads([{ owner: "part", payload: stored }])
+    expect(decoded[0]?.entries).toEqual([["00000000", { text: "literal cold text 中文" }]])
+    const scan = await encoder.call("scan", { hash: stored.hash, owner: "part", pack: stored, rows: [] })
+    const encoded = await encoder.call("encode", { hash: stored.hash, handle: scan.handle, owner: "part", chunks: [scan.entries.map(entry => entry.key)] })
+    expect(brotliDecompressSync(encoded.packs[0].payload)).toEqual(raw)
+    expect(brotliDecompressSync(await encoder.call("recode", stored))).toEqual(raw)
+    for (const changed of [{ codec: "unknown" }, { codec: "zstd" }, { hash: "corrupt" }, { raw_bytes: raw.length + 1 }, { compressed_bytes: payload.length + 1 }]) {
+      const decoded = ColdCodec.decodeColdPayloads([{ owner: "part", payload: { ...stored, ...changed } }])
+      expect(await decoded.catch(error => error)).toMatchObject({ _tag: "ColdStorageCorruptionError" })
+      expect(await encoder.call("recode", { ...stored, ...changed }).catch(error => error)).toBeInstanceOf(Error)
+    }
+  } finally {
+    await encoder.close()
+  }
+})
+
+test.each([
+  ["message", '{"fields":{"text":"legacy literal"},"owner":"message","version":1}'],
+  ["part", '{"fields":{"text":"legacy literal"},"owner":"part","version":1}'],
+  ["session_message", '{"fields":{"text":"legacy literal"},"owner":"session_message","version":1}'],
+  ["message-pack", '{"entries":[],"owner":"message","version":2}'],
+  ["session-message-pack", '{"entries":[{"text":"legacy literal"}],"owner":"session_message","version":3}'],
+  ["session-summary", '{"fields":{"delta":[]},"owner":"session-summary","version":2}'],
+] as const)("cold codec preserves %s envelopes through Brotli", async (kind, text) => {
+  const encoder = ColdCodec.createPackEncoder()
+  const raw = Buffer.from(text)
+  const original = { kind, hash: createHash("sha256").update(`${kind}\0`).update(raw).digest("hex"), raw_bytes: raw.length, payload: Bun.zstdCompressSync(raw) }
+  try {
+    const payload = await encoder.call("recode", { ...original, compressed_bytes: original.payload.length })
+    expect(brotliDecompressSync(payload).toString()).toBe(text)
+    expect(brotliDecompressSync(await encoder.call("recode", { ...original, codec: "brotli", payload, compressed_bytes: payload.length })).toString()).toBe(text)
+    if (kind === "message" || kind === "part" || kind === "session_message") {
+      const decoded = await ColdCodec.decodeColdPayloads([{ owner: kind, payload: { ...original, codec: "brotli", payload, compressed_bytes: payload.length } }])
+      expect(decoded[0]?.envelope?.fields).toEqual({ text: "legacy literal" })
+    }
+  } finally {
+    await encoder.close()
+  }
+})
+
 test("cold worker completes a batch with more than 128 source packs", async () => {
   // 同一模块既供正常 import，也作线程入口；workerData 明确选择专属消息处理器。
   const worker = new Worker(new URL("../../../core/src/storage/cold-codec.ts", import.meta.url), {
@@ -175,7 +227,7 @@ test("encoder isolates identical source handles and settles close", async () => 
       owner: "part",
       chunks: [second.entries.map((e) => e.key)],
     })
-    expect(Buffer.from(Bun.zstdDecompressSync(encoded.packs[0].payload))).toEqual(raw)
+    expect(brotliDecompressSync(encoded.packs[0].payload)).toEqual(raw)
     // 已释放句柄保持失效，同内容的新扫描不能重新激活它。
     await expect(
       encoder.call("encode", { hash, handle: first.handle, owner: "part", chunks: [first.entries.map((e) => e.key)] }),
@@ -238,10 +290,10 @@ test("exclusive encoding preserves large canonical content and identity", async 
       )
       expect(encoded.packs[0].hash).toBe(hash)
       expect(Buffer.from(encoded.packs[0].raw)).toEqual(raw)
-      expect(Buffer.from(Bun.zstdDecompressSync(encoded.packs[0].payload))).toEqual(raw)
+      expect(brotliDecompressSync(encoded.packs[0].payload)).toEqual(raw)
       const recoded = await encoder.call("recode", { kind: "part-pack", hash, ...input.pack }, [], exclusive)
       // 断言解压后的业务字节；线程参数允许产生不同的标准压缩帧。
-      expect(Buffer.from(Bun.zstdDecompressSync(recoded))).toEqual(raw)
+      expect(brotliDecompressSync(recoded)).toEqual(raw)
     }
     await encoder.call("drop", { handle: scan.handle })
   } finally {
@@ -542,7 +594,7 @@ it.instance("explicit recompress reduces an existing frame and preserves owner i
     )
     if (!after) throw new Error("Expected retained content identity")
     expect(after.compressed_bytes).toBeLessThan(older.length)
-    expect(Buffer.from(Bun.zstdDecompressSync(after.payload))).toEqual(Buffer.from(raw))
+    expect(brotliDecompressSync(after.payload)).toEqual(Buffer.from(raw))
     // 帧替换仅改变字节存储，owner 的定位、时间和同行统计保持原样。
     expect(yield* withDb((db) => db.select().from(PartTable).where(eq(PartTable.id, value.id)).get())).toEqual(owner)
     // 同一帧的所有引用者共享原位更新，逐owner迁移会破坏这条计数与定位合同。
@@ -609,8 +661,8 @@ it.instance("manual cold Text preserves complete reads and root Text", () =>
             },
           ),
         )
-        // 工作量与展示分母同时为零，不能逐行处理后只报告skipped。
-        expect(maintenance.type === "task" && maintenance.task.processed).toBe(0)
+        // 两条更新事件进入归档，root Text 仍不进入字段维护候选。
+        expect(maintenance.type === "task" && maintenance.task.processed).toBe(2)
         expect(totals.length).toBeGreaterThan(0)
         expect(totals.every((total) => total === 0)).toBe(true)
       }
@@ -714,7 +766,7 @@ for (const scoped of [false, true])
             lease: { assertOwned() {} },
             checkpoint: async (task) => {
               // 预取不是完成：首个 payload cursor 落盘之前，完成包数必须保持零。
-              if (task.progress?.stage === "payload" && task.cursor && "stage" in task.cursor && !task.cursor.lastHash)
+              if (task.progress?.stage === "payload" && task.cursor && "stage" in task.cursor && task.cursor.stage === "payload" && !task.cursor.lastHash)
                 expect(task.progress.done).toBe(0)
             },
           },
@@ -722,7 +774,7 @@ for (const scoped of [false, true])
       )
       expect(result.type === "task" && result.task.status).toBe("completed")
       // session 范围只搬选中的 owner；共享源的其他引用不是并发变更，不能令本次维护空跑。
-      expect(result.type === "task" && result.task.processed).toBe(scoped ? 1 : 2)
+      expect(result.type === "task" && result.task.processed).toBe(scoped ? 2 : 4)
       // 分别经各自Session的公开入口读取，防止只恢复了范围内那一行。
       expect((yield* MessageV2.get({ sessionID: carriedSession.id, messageID: userID })).info).toEqual(user)
       expect((yield* MessageV2.get({ sessionID: session.id, messageID: assistantID })).info).toEqual(assistant)
@@ -905,7 +957,7 @@ it.instance("compact packs retain full content and exact tool statistics", () =>
         lease: { assertOwned() {} },
         signal: controller.signal,
         checkpoint: async (task) => {
-          if (task.cursor && "stage" in task.cursor && task.cursor.lastHash) controller.abort()
+          if (task.cursor && "stage" in task.cursor && task.cursor.stage === "payload" && task.cursor.lastHash) controller.abort()
         },
       }),
     )
@@ -1178,11 +1230,11 @@ it.instance("resumed repack retains every destination until all owners move", ()
         lease: { assertOwned() {} },
         signal: controller.signal,
         checkpoint: async (task) => {
-          if (task.cursor && "stage" in task.cursor && task.cursor.lastHash) controller.abort()
+          if (task.cursor && "stage" in task.cursor && task.cursor.stage === "payload" && task.cursor.lastHash) controller.abort()
         },
       }),
     )
-    if (interrupted.type !== "task" || !interrupted.task.cursor || !("stage" in interrupted.task.cursor))
+    if (interrupted.type !== "task" || !interrupted.task.cursor || !("stage" in interrupted.task.cursor) || interrupted.task.cursor.stage !== "payload")
       throw new Error("Missing payload checkpoint")
     expect(interrupted.task.status).toBe("interrupted")
     expect(interrupted.task.cursor.lastHash < p.hash).toBe(true)

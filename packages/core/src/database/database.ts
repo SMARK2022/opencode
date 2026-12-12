@@ -30,6 +30,9 @@ const layer = (filename: string, readonly: boolean) => Layer.effect(
     const sync = yield* Sqlite.Drizzle
     // 原查询能力显式携带同连接facade，参数式历史读取无需另取全局服务。
     const db = Object.assign(yield* makeDatabase, { sync })
+    const { Archive } = yield* Effect.promise(() => import("../storage/cold-store"))
+    Archive.register(yield* Sqlite.Native)
+    Archive.bind(sync, db.dialect)
     // 只读快照的连接只活到本次读取结束；不迁移、不 checkpoint，也不占主连接许可。
     if (readonly) return { db, sync, filename }
 

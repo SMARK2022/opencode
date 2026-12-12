@@ -3,6 +3,7 @@ import path from "path"
 import { and, asc, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm"
 // #0500：目标分层——cold owner 在 core；TxOrDb 与 SummaryPayload 由 cold-storage 导出。
 import { Database } from "@opencode-ai/core/database/database"
+import { Archive } from "@opencode-ai/core/storage/cold-store"
 import { ToolDiffs } from "@opencode-ai/core/session/tool-diffs"
 import { ColdStorage, type SummaryPayload, type TxOrDb } from "@opencode-ai/core/storage/cold-storage"
 import { InstanceState } from "@/effect/instance-state"
@@ -212,8 +213,9 @@ function loadToolDiffMessages(db: TxOrDb, sessionID: SessionID, after?: string, 
       cold_key: sql`${PartTable.cold_key}`.mapWith(PartTable.cold_key),
       cold_stats: sql`${PartTable.cold_stats}`.mapWith(PartTable.cold_stats),
     })
-    // 仅加 IN 仍可能误选 session 索引；按父消息点查，列解码继续复用原 schema。
-    .from(sql`${PartTable} indexed by part_message_id_id_idx`)
+    .from(Archive.parts({ sessionID,
+      messageIDs: sql`(select id from ${MessageTable} where ${and(...messageConditions)})`,
+    }))
     .where(and(...partConditions))
     .orderBy(asc(PartTable.message_id), asc(PartTable.id))
     .all()

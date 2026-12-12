@@ -2,7 +2,14 @@ import { describe, expect, test } from "bun:test"
 import { $ } from "bun"
 import { fileURLToPath } from "url"
 import path from "path"
-import { SqliteClient } from "@effect/sql-sqlite-bun"
+import { Sqlite } from "@opencode-ai/core/database/sqlite"
+import { layer } from "@opencode-ai/core/database/sqlite.bun"
+import { Archive } from "@opencode-ai/core/storage/cold-store"
+import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
+import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
+import { PartTable } from "@opencode-ai/core/session/sql"
+import archiveMigration from "@opencode-ai/core/database/migration/20261203080000_session_archive"
+import schema from "@opencode-ai/core/database/schema.gen"
 import { EffectDrizzleSqlite } from "@opencode-ai/effect-drizzle-sqlite"
 import { Effect, Layer } from "effect"
 import { eq, inArray, sql } from "drizzle-orm"
@@ -35,12 +42,64 @@ import { tmpdir } from "./fixture/tmpdir"
 
 const run = <A, E>(effect: Effect.Effect<A, E, SqlClientService>) =>
   Effect.runPromise(
-    effect.pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:", disableWAL: true })), Effect.scoped),
+    Effect.gen(function* () {
+      Archive.register(yield* Sqlite.Native)
+      return yield* effect
+    }).pipe(Effect.provide(layer({ filename: ":memory:", disableWAL: true })), Effect.scoped),
   )
 
 const makeDb = EffectDrizzleSqlite.makeWithDefaults()
 
 describe("DatabaseMigration", () => {
+  test("installs identical archive relations on fresh and upgraded databases", async () => {
+    const inspect = sql`select name, sql from sqlite_master where name in
+      ('event_block', 'event_loc', 'event_user', 'part_block', 'part_loc', 'part_link', 'block_ref',
+       'part_block_session_idx', 'block_ref_block_idx', 'retire_part_block', 'retire_event_block', 'retire_part_link') order by name`
+    const fresh = await run(Effect.gen(function* () {
+      const db = yield* makeDb
+      yield* DatabaseMigration.apply(db)
+      return yield* db.all(inspect)
+    }))
+    const upgrade = await run(Effect.gen(function* () {
+      const db = yield* makeDb
+      yield* db.transaction(tx => schema.up(tx))
+      yield* DatabaseMigration.applyOnly(db, [archiveMigration])
+      yield* DatabaseMigration.applyOnly(db, [archiveMigration])
+      return yield* db.all(inspect)
+    }))
+    expect(upgrade).toEqual(fresh)
+    expect(fresh).toHaveLength(12)
+  })
+
+  test("reopens archived history through the readonly database layer", async () => {
+    await using tmp = await tmpdir()
+    const filename = path.join(tmp.path, "archive.sqlite")
+    await Effect.runPromise(Effect.gen(function* () {
+      const database = yield* Database.Service
+      yield* database.db.run(sql`insert into project (id, worktree, time_created, time_updated, sandboxes) values ('global', '/project', 0, 0, '[]')`)
+      yield* database.db.run(sql`insert into session (id, project_id, slug, directory, title, version, time_created, time_updated)
+        values ('ses_readonly_archive', 'global', 'archive', '/project', 'archive', 'test', 0, 0)`)
+      yield* database.db.run(sql`insert into message (id, session_id, time_created, time_updated, data)
+        values ('msg_readonly_archive', 'ses_readonly_archive', 0, 0, '{"role":"assistant","time":{"completed":0}}')`)
+      yield* database.db.run(sql`insert into part (id, message_id, session_id, time_created, time_updated, data)
+        values ('prt_readonly_archive', 'msg_readonly_archive', 'ses_readonly_archive', 0, 0, '{"type":"reasoning","text":"readonly content","time":{"start":1,"end":2}}')`)
+      yield* Effect.promise(() => ColdMaintain.maintain(database.sync, ColdMaintain.prepareMaintenance({ operation: "compress",
+        sessionID: SessionSchema.ID.make("ses_readonly_archive"), olderThanMs: 0, batchSize: 10,
+      }), { lease: { assertOwned() {} }, checkpoint: async () => {}, run: body => Effect.runPromise(Database.withSync(database, body)) }))
+      yield* database.db.run(sql`insert into message (id, session_id, time_created, time_updated, data)
+        values ('msg_unselected', 'ses_readonly_archive', 0, 0, '{"role":"assistant","time":{"completed":0}}')`)
+      yield* database.db.run(sql`insert into part_block (b, sid, first_id, last_id, raw_bytes, payload)
+        values (99, 'ses_readonly_archive', 'prt_unselected', 'prt_unselected', 1, x'00')`)
+      yield* database.db.run(sql`insert into part_link values ('msg_unselected', 99, 0)`)
+      yield* database.db.run(sql`insert into part_loc values ('prt_unselected', 99, 0)`)
+    }).pipe(Effect.provide(Database.layerFromPath(filename)), Effect.scoped))
+    await Effect.runPromise(Effect.gen(function* () {
+      const database = yield* Database.Service
+      const rows = yield* database.db.select({ part: PartTable }).from(Archive.parts({ messageIDs: ["msg_readonly_archive"] })).all()
+      const restored = yield* Database.withSync(database, sync => ColdStorage.inspectPartRows(sync, rows.map(row => row.part)))
+      expect(restored.map(row => row.data)).toEqual([{ type: "reasoning", text: "readonly content", time: { start: 1, end: 2 } }])
+    }).pipe(Effect.provide(Database.layerFromPath(filename, { readonly: true })), Effect.scoped))
+  })
   test("defaults missing workspace names while preserving legacy workspace data", async () => {
     await run(
       Effect.gen(function* () {

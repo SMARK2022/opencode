@@ -190,6 +190,59 @@ function coldPayloadCount(sync: ColdStorage.TxOrDb, sessionIDs: string[]) {
   return refs.size
 }
 describe.serial("ColdStorage", () => {
+  it.instance("compresses and expands complete history through normal message reads", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessions = yield* SessionNs.Service
+      const session = yield* sessions.create({ title: "archive round trip" })
+      const entry = yield* addCompletedSummaryEdit(sessions, {
+        sessionID: session.id,
+        directory: session.directory,
+        file: "archive.ts",
+        patch: "+retained archive content\n".repeat(8192),
+      })
+      const stepID = PartID.make("prt_000_confirmation")
+      yield* sessions.updatePart({ id: stepID, sessionID: session.id, messageID: entry.assistantID,
+        type: "step-finish", reason: "stop", cost: 0, inputChars: 120000,
+        tokens: { input: 30000, output: 10, reasoning: 0, cache: { read: 0, write: 0 } } })
+      const expected = yield* MessageV2.get({ sessionID: session.id, messageID: entry.assistantID })
+      const statistics = yield* aggregateStats()
+      const summary = yield* SessionSummary.Service
+      const before = yield* Database.withSync(database, sync => ColdMaintain.status(sync).activeBytes)
+      for (const operation of ["compress", "expand"]) {
+        const request = ColdMaintain.parseMaintenanceRequest({
+          operation, sessionID: session.id, olderThanMs: 0, batchSize: 100,
+        })
+        const result = yield* Effect.promise(() => ColdMaintain.maintain(database.sync,
+          ColdMaintain.prepareMaintenance(request), {
+            lease: { assertOwned() {} },
+            run: body => Effect.runPromise(Database.withSync(database, body)),
+            checkpoint: async () => {},
+          }))
+        expect(result.type === "task" && result.task.status).toBe("completed")
+        expect(yield* MessageV2.get({ sessionID: session.id, messageID: entry.assistantID })).toEqual(expected)
+        if (operation === "compress") {
+          const after = yield* Database.withSync(database, sync => ColdMaintain.status(sync).activeBytes)
+          expect(after).toBeLessThan(before / 2)
+        }
+        const history = yield* MessageV2.inputEstimateHistory({ sessionID: session.id, messageID: entry.assistantID,
+          model: { providerID: ProviderV2.ID.make("test-provider"), id: ModelV2.ID.make("test-model") } })
+        expect(history.history.map(item => item.parts.map(part => part.id))).toEqual([[stepID]])
+        expect(history.afterPartID).toBe(entry.partID)
+        expect((yield* MessageV2.stepFinishParts(entry.assistantID)).map(part => part.tokens.input)).toEqual([30000])
+        expect((yield* MessageV2.historyAnchor(session.id, entry.partID))?.id).toBe(entry.userID)
+        const fork = yield* Database.withSync(database, sync => MessageV2.rawForkRows(sync, { sessionID: session.id }))
+        expect(fork.parts.map(part => part.id)).toEqual([stepID, entry.partID])
+        expect(yield* sessions.getPart({ sessionID: session.id, messageID: entry.assistantID, partID: entry.partID }))
+          .toEqual(expected.parts.find(part => part.id === entry.partID))
+        expect(yield* aggregateStats()).toEqual(statistics)
+        expect((yield* summary.diff({ sessionID: session.id })).map(diff => [diff.file, diff.additions, diff.deletions]))
+          .toEqual([["archive.ts", 8192, 0]])
+      }
+      yield* sessions.remove(session.id)
+    }),
+  )
+
   // 该用例从真实 Session projector 写入 owner，避免直接构造 table row 绕过完整替换合同。
   // 通过修改 Session.time_updated 触发生产 age eligibility，不使用仅供测试的 force 开关。
   // 首次读取必须走 MessageV2.get 公共业务 seam，而不是测试直接调用内部 restore helper。
@@ -2226,8 +2279,9 @@ describe.serial("Packed ColdStorage V2", () => {
       const report = ColdMaintain.status(sync)
       // F4 在 pure pack 上等于 unique raw；F0 会等于 ownerInflatedRaw。
       // sharedBytes 在 pure pack 上应为 0：真共享溢价只来自 owners>keys。
-      expect(report.rawBytes).toBe(uniqueRaw)
-      expect(report.compressedBytes).toBe(payloads.reduce((total, row) => total + row.compressed, 0))
+      const archive = sync.all<{ raw: number; compressed: number }>(sql`select raw_bytes raw, length(payload) compressed from part_block union all select raw_bytes, length(payload) from event_block`)
+      expect(report.rawBytes).toBe(uniqueRaw + archive.reduce((sum, row) => sum + row.raw, 0))
+      expect(report.compressedBytes).toBe([...payloads, ...archive].reduce((total, row) => total + row.compressed, 0))
       expect(report.sharedBytes).toBe(0)
     }),
   )

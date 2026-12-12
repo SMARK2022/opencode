@@ -15,6 +15,7 @@ import { SessionStaleTurn } from "@/session/stale-turn"
 import { SessionProcessor } from "@/session/processor"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
+import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
 import { RequestUsageTable } from "@opencode-ai/core/session/request-usage.sql"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -124,27 +125,45 @@ function seedIncompleteTurn(sessions: SessionNs.Interface, sessionID: SessionID)
 describe("SessionStaleTurn", () => {
   // 行为：owner-transition reconcile 把 incomplete assistant 写成 cancel 等价终态（time.completed + MessageAbortedError）。
   // 这是 INV-01 / 用户可见「· interrupted」的 durable 前提。
+  for (const kind of ["recent", "exit-full"] as const) for (const state of ["hot", "archived", "reopened", "empty"]) {
   it.instance(
-    "recent reconcile terminalizes incomplete assistant in top sessions",
+    `${kind} reconcile terminalizes incomplete assistant (${state})`,
     () =>
       Effect.gen(function* () {
         const sessions = yield* SessionNs.Service
         const chat = yield* sessions.create({ title: "stale-recent" })
         const seeded = yield* seedIncompleteTurn(sessions, chat.id)
+        if (state !== "hot") {
+          const database = yield* Database.Service
+          yield* sessions.updatePart({ ...seeded.tool, state: { status: "completed", input: {}, output: "archived", title: "done", metadata: {}, time: { start: 1, end: 2 } } })
+          yield* sessions.updateMessage({ ...seeded.assistant, time: { created: 1, completed: 2 } })
+          expect(yield* Effect.promise(() => ColdMaintain.maintain(database.sync,
+            ColdMaintain.prepareMaintenance({ operation: "compress", sessionID: chat.id, olderThanMs: 0, batchSize: 10 }),
+            { lease: { assertOwned() {} }, checkpoint: async () => {}, run: body => Effect.runPromise(Database.withSync(database, body)) }))).toMatchObject({ type: "task", task: { status: "completed", failed: 0 } })
+          yield* sessions.updateMessage(seeded.assistant)
+          if (state === "reopened") yield* sessions.updatePart({ ...seeded.tool, id: PartID.ascending() })
+          if (state === "empty") yield* sessions.removePart({ sessionID: chat.id, messageID: seeded.assistant.id, partID: seeded.tool.id })
+        }
 
         // 期望值来自 cancel 合同字面量，不复制 reconcile 内部算法。
-        yield* SessionStaleTurn.reconcile({ kind: "recent", limit: 16 })
+        yield* SessionStaleTurn.reconcile({ kind }, { budgetMs: 2000 })
 
         // MessageV2.get 走 effect 上下文读回投影终态——断言面是 durable 结果而非内存种子。
-        const msg = yield* MessageV2.get({ sessionID: chat.id, messageID: seeded.assistant.id })
+        const msg = yield* MessageV2.get({ sessionID: chat.id, messageID: seeded.assistant.id, includeHidden: true })
         expect(msg.info.role).toBe("assistant")
         if (msg.info.role !== "assistant") return
         // time.completed 存在即退出 streaming；error.name 驱动 TUI interrupted 后缀。
         expect(msg.info.time.completed).toBeDefined()
         expect(msg.info.error?.name).toBe("MessageAbortedError")
+        expect(msg.info.hidden?.reason).toBe(state === "empty" ? "repair-empty-dangling-assistant" : undefined)
+        expect(msg.parts.filter(part => part.type === "tool").map(part => part.state.status)).toEqual(
+          state === "empty" ? [] : state === "hot" ? ["error"] : state === "reopened" ? ["completed", "error"] : ["completed"],
+        )
+        expect((yield* sessions.messages({ sessionID: chat.id })).some(message => message.info.id === seeded.assistant.id)).toBe(state !== "empty")
       }),
     { git: true },
   )
+  }
 
   // 行为：open tool 必须带 TOOL_ABORTED_ERROR + interrupted metadata。
   // UI 与 LLM 回放都依赖该合同；新文案会分叉「· interrupted」路径。

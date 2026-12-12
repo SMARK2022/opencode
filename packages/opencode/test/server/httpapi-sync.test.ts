@@ -5,6 +5,11 @@ import { Flag } from "@opencode-ai/core/flag/flag"
 import { SyncPaths } from "../../src/server/routes/instance/httpapi/groups/sync"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { Session } from "@/session/session"
+import { MessageID } from "@/session/schema"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import { Database } from "@opencode-ai/core/database/database"
+import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
 import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
@@ -12,7 +17,7 @@ import { httpApiLayer, requestInDirectory } from "./httpapi-layer"
 
 const originalWorkspaces = Flag.OPENCODE_EXPERIMENTAL_WORKSPACES
 const context = Context.empty() as Context.Context<unknown>
-const it = testEffect(Layer.mergeAll(LayerNode.compile(Session.node), httpApiLayer))
+const it = testEffect(Layer.mergeAll(LayerNode.compile(LayerNode.group([Session.node, Database.node])), httpApiLayer))
 
 afterEach(async () => {
   mock.restore()
@@ -35,6 +40,16 @@ describe("sync HttpApi", () => {
         expect(started.status).toBe(200)
         expect(yield* started.json).toBe(true)
 
+        const message = { id: MessageID.ascending(), sessionID: session.id, role: "user" as const,
+          time: { created: 1 }, agent: "build",
+          model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") } }
+        yield* Session.use.updateMessage(message)
+        const database = yield* Database.Service
+        yield* Effect.promise(() => ColdMaintain.maintain(database.sync,
+          ColdMaintain.prepareMaintenance({ operation: "compress", sessionID: session.id, olderThanMs: 0, batchSize: 1 }),
+          { lease: { assertOwned() {} }, checkpoint: async () => {}, run: body => Effect.runPromise(Database.withSync(database, body)) }))
+        yield* Session.use.setTitle({ sessionID: session.id, title: "hot title" })
+
         const history = yield* requestInDirectory(SyncPaths.history, tmp.directory, {
           method: "POST",
           headers,
@@ -49,6 +64,13 @@ describe("sync HttpApi", () => {
           data: Record<string, unknown>
         }>
         expect(rows.map((row) => row.aggregate_id)).toContain(session.id)
+        expect(rows.map(row => row.seq)).toEqual([0, 1, 2])
+        expect(rows[1]).toEqual({ id: expect.any(String), aggregate_id: session.id, seq: 1,
+          type: "message.updated.1", data: { info: message, sessionID: session.id } })
+        const excluded = yield* requestInDirectory(SyncPaths.history, tmp.directory, {
+          method: "POST", headers, body: JSON.stringify({ [session.id]: 1 }),
+        })
+        expect(yield* excluded.json).toEqual([expect.objectContaining({ seq: 2, type: "session.updated.1" })])
 
         const replayed = yield* requestInDirectory(SyncPaths.replay, tmp.directory, {
           method: "POST",

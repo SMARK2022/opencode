@@ -20,10 +20,12 @@ import {
   isRecord,
 } from "./cold-codec"
 import {
+  Archive,
   compareStoredMessageCursor,
   ownerCounts,
   requireReferenceMetadata,
   incrementReferences,
+  decrementReferences,
   decodedBatch,
   requiredEnvelope,
   release,
@@ -221,6 +223,7 @@ export function replacePart(
     data: PartData
   },
 ) {
+  Archive.promote(db, row.id)
   const previous = db.select({ cold_ref: PartTable.cold_ref }).from(PartTable).where(eq(PartTable.id, row.id)).get()
   db.insert(PartTable)
     .values({ ...row, cold_ref: null, cold_key: null, cold_stats: null })
@@ -235,6 +238,7 @@ export function replacePart(
 // 单 Part 删除先按 session/id 双重限定 owner，防止跨 session 的错误事件递减其他会话引用。
 // owner 不存在或本来为热态时保持幂等；有 ref 时清除和 release 必须位于 projector transaction。
 export function releasePart(db: TxOrDb, partID: PartID, sessionID: SessionID) {
+  if (db.select({ id: PartTable.id }).from(Archive.parts({ id: partID, sessionID })).get()) Archive.promote(db, partID)
   const row = db
     .select({ cold_ref: PartTable.cold_ref })
     .from(PartTable)
@@ -247,6 +251,7 @@ export function releasePart(db: TxOrDb, partID: PartID, sessionID: SessionID) {
 // usage totals 的扣减由 projector 在同一事务负责；ColdStorage 只拥有 payload 引用生命周期。
 // 共享 fork payload 仍有其他 owner 时 release 只递减，不会让父子任一方丢失可恢复内容。
 export function releaseMessage(db: TxOrDb, messageID: MessageID, sessionID: SessionID) {
+  decrementReferences(db, Archive.detach(db, { messageIDs: [messageID], sessionID }), Date.now())
   const parts = db
     .select({ id: PartTable.id, cold_ref: PartTable.cold_ref })
     .from(PartTable)
@@ -285,6 +290,7 @@ export function replaceSessionMessage(db: TxOrDb, input: {
 // Part 先于 Message 释放与 Message 删除路径一致，transaction 失败时 session 和 payload 都保持原状。
 // 该 primary path 保证 verify --repair 是外部破坏修复工具，而不是正常删除后的最终一致性补丁。
 export function releaseSession(db: TxOrDb, sessionID: SessionID) {
+  decrementReferences(db, Archive.detach(db, { sessionID }), Date.now())
   releaseSessionMessageRows(db, db.select().from(SessionMessageTable).where(eq(SessionMessageTable.session_id, sessionID)).all())
   const parts = db
     .select({ id: PartTable.id, cold_ref: PartTable.cold_ref })
@@ -481,6 +487,7 @@ export function clonePrefix(
     }
   })
   for (let offset = 0; offset < parts.length; offset += DEFAULT_BATCH_SIZE) {
+    Archive.assertVacant(db, parts.slice(offset, offset + DEFAULT_BATCH_SIZE).map(row => row.id))
     db.insert(PartTable)
       .values(parts.slice(offset, offset + DEFAULT_BATCH_SIZE))
       .run()
@@ -654,6 +661,7 @@ export {
   thawPartRows,
   inspectMessageRows,
   inspectPartRows,
+  visitPartRows,
   inspectMessageAndPartRows,
   inspectSessionMessageRows,
   inspectSessionMessageStats,

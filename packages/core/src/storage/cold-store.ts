@@ -1,4 +1,5 @@
-import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm"
+import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql, SQL, Subquery, getTableColumns, getTableName, is, isTable, type SQLWrapper } from "drizzle-orm"
+import { extractUsedTable, QueryBuilder, SQLiteSyncDialect, type SQLiteDialect, type SQLiteSelectConfig } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
 import { Database } from "../database/database"
 import type { Sqlite } from "../database/sqlite"
@@ -7,6 +8,7 @@ import { SessionMessage } from "../session/message"
 import { MessageID, PartID } from "../v1/session"
 import { SessionSchema } from "../session/schema"
 import { CompactionBoundary } from "../session/compaction-boundary"
+import { EventTable } from "../event/sql"
 type SessionID = SessionSchema.ID
 const SessionIDSchema = SessionSchema.ID
 type Db = Sqlite.DrizzleClient
@@ -28,13 +30,12 @@ import {
   ValidationError,
   isRecord,
   canonical,
-  digest,
   packKind,
   entryKey,
   packEnvelope,
   compress,
-  decompress,
-  parseEnvelope,
+  decodeEnvelopePayload,
+  checkedRaw,
   summaryEnvelope,
   summaryStats,
   isSummaryPayload,
@@ -61,6 +62,8 @@ import {
   type PackWire,
   type PackScanResult,
   type PackedChunk,
+  type encodeArchive,
+  decodeArchive,
 } from "./cold-codec"
 
 // root 7 天 session.time_updated、subagent 24 小时 last message、completed compact head 三者 OR；任一成立即可进冷存储。
@@ -159,7 +162,7 @@ function completedReviewMessages(db: TxOrDb, sessionID: SessionID) {
   const open = new Set(
     db
       .select({ id: PartTable.message_id })
-      .from(PartTable)
+      .from(Archive.physicalParts)
       .where(
         and(
           eq(PartTable.session_id, sessionID),
@@ -332,26 +335,7 @@ export function compareStoredMessageCursor(db: TxOrDb, sessionID: SessionID, mes
 // Message 与 Part 都可能引用同一表中的不同 kind payload，因此计数始终合并两个 owner 表。
 // 外键只证明 hash 存在，不能证明 ref_count 正确；release 前必须用真实 owner 数拒绝静默漂移。
 function ownerCount(db: TxOrDb, hash: string) {
-  const messages =
-    db
-      .select({ value: sql<number>`count(*)` })
-      .from(MessageTable)
-      .where(eq(MessageTable.cold_ref, hash))
-      .get()?.value ?? 0
-  const parts =
-    db
-      .select({ value: sql<number>`count(*)` })
-      .from(PartTable)
-      .where(eq(PartTable.cold_ref, hash))
-      .get()?.value ?? 0
-  const summaries =
-    db
-      .select({ value: sql<number>`count(*)` })
-      .from(SessionTable)
-      .where(eq(SessionTable.summary_ref, hash))
-      .get()?.value ?? 0
-  const native = db.select({ value: sql<number>`count(*)` }).from(SessionMessageTable).where(eq(SessionMessageTable.cold_ref, hash)).get()?.value ?? 0
-  return messages + parts + summaries + native
+  return ownerCounts(db, [hash]).get(hash) ?? 0
 }
 
 // ownerCounts 以固定分块执行两个 GROUP BY，既遵守 SQLite variable 上限，也把数万 payload 的验证压成少量查询。
@@ -370,9 +354,12 @@ export function ownerCounts(db: TxOrDb, hashes: string[]) {
       .all()) {
       if (row.hash) result.set(row.hash, row.value)
     }
+    db.all<{ hash: string; value: number }>(sql`select hash, sum(n) value from block_ref
+      where hash in (${sql.join(batch.map(hash => sql`${hash}`), sql`, `)}) group by hash`)
+      .forEach(row => result.set(row.hash, (result.get(row.hash) ?? 0) + row.value))
     for (const row of db
       .select({ hash: PartTable.cold_ref, value: sql<number>`count(*)` })
-      .from(PartTable)
+      .from(Archive.physicalParts)
       .where(inArray(PartTable.cold_ref, batch))
       .groupBy(PartTable.cold_ref)
       .all()) {
@@ -418,7 +405,7 @@ function packKeyStats(db: TxOrDb, hashes: string[]) {
         hash: PartTable.cold_ref,
         keys: sql<number>`count(distinct ${PartTable.cold_key})`,
       })
-      .from(PartTable)
+      .from(Archive.parts({ hashes: batch }))
       .where(inArray(PartTable.cold_ref, batch))
       .groupBy(PartTable.cold_ref)
       .all()) {
@@ -516,7 +503,7 @@ export function requiredEnvelope(values: ReadonlyMap<string, Envelope>, hash: st
 }
 
 // 调用者先完成owner切换，再在同一事务内释放本批旧引用。
-function decrementReferences(db: TxOrDb, hashes: string[], now: number) {
+export function decrementReferences(db: TxOrDb, hashes: string[], now: number) {
   // owner/refcount 交换由调用方的 immediate transaction 包住，崩溃不会留下半写 projection。
   const counts = new Map<string, number>()
   // 多个owner可释放同一地址，按次数聚合而不是按唯一hash减一。
@@ -722,7 +709,7 @@ function freezePartPacked(db: TxOrDb, row: typeof PartTable.$inferSelect, now: n
   if (!target) return { type: "skipped", reason: "no-fields" }
   const existing = db
     .select()
-    .from(PartTable)
+    .from(Archive.physicalParts)
     .where(and(eq(PartTable.session_id, row.session_id), isNotNull(PartTable.cold_ref), isNotNull(PartTable.cold_key)))
     .orderBy(PartTable.id)
     .all()
@@ -1095,7 +1082,7 @@ function commitFreezeBatch(db: TxOrDb, prepared: ReturnType<typeof prepareFreeze
                 .all()
             : db
                 .select()
-                .from(PartTable)
+                .from(Archive.physicalParts)
                 .where(
                   inArray(
                     PartTable.id,
@@ -1184,18 +1171,8 @@ export function release(db: TxOrDb, hash: string) {
 export function decode(db: TxOrDb, hash: string, owner: OwnerKind) {
   const payload = db.select().from(ColdStorageTable).where(eq(ColdStorageTable.hash, hash)).get()
   if (!payload) throw new CorruptionError({ message: "Cold reference points to a missing payload", hash })
-  if (payload.kind !== owner || payload.codec !== "zstd") {
-    throw new CorruptionError({ message: "Cold payload kind or codec is invalid", hash })
-  }
-  if (payload.payload.byteLength !== payload.compressed_bytes) {
-    throw new CorruptionError({ message: "Cold payload compressed size does not match", hash })
-  }
-  const raw = decompress(payload.payload)
-  if (raw.byteLength !== payload.raw_bytes || digest(owner, raw) !== hash) {
-    throw new CorruptionError({ message: "Cold payload size or hash does not match", hash })
-  }
   // 成功 decode 尚未合并 owner；restore 和 owner UPDATE 完成后才能 release 引用。
-  return parseEnvelope(owner, raw, hash)
+  return decodeEnvelopePayload(owner, payload)
 }
 
 // decodePack 是 v2 owner 的唯一 pack integrity gate；解压后同时验证 pack hash、entry key 和 key 顺序。
@@ -1257,17 +1234,10 @@ function retainPackedReference(db: TxOrDb, hash: string, owner: OwnerKind, now: 
 export function decodeSummary(db: TxOrDb, hash: string) {
   const payload = db.select().from(ColdStorageTable).where(eq(ColdStorageTable.hash, hash)).get()
   if (!payload) throw new CorruptionError({ message: "Session summary reference points to a missing payload", hash })
-  if (payload.kind !== "session-summary" || payload.codec !== "zstd") {
+  if (payload.kind !== "session-summary") {
     throw new CorruptionError({ message: "Session summary payload kind or codec is invalid", hash })
   }
-  if (payload.payload.byteLength !== payload.compressed_bytes) {
-    throw new CorruptionError({ message: "Session summary compressed size does not match", hash })
-  }
-  const raw = decompress(payload.payload)
-  if (raw.byteLength !== payload.raw_bytes || digest("session-summary", raw) !== hash) {
-    throw new CorruptionError({ message: "Session summary size or hash does not match", hash })
-  }
-  const value = parseSummaryEnvelope(raw, hash)
+  const value = parseSummaryEnvelope(checkedRaw("session-summary", payload), hash)
   // 完整读取和显式 verify 同时核对派生统计，不能让合法外形掩盖数值漂移。
   if (payload.summary_stats != null &&
     (!isSummaryPayload(payload.summary_stats) || canonical(summaryStats(value)) !== canonical(payload.summary_stats))) {
@@ -1284,7 +1254,6 @@ export function retainSummaryPayload(db: TxOrDb, diffs: SummaryPayload, now: num
   if (existing) {
     if (
       existing.kind !== "session-summary" ||
-      existing.codec !== "zstd" ||
       existing.raw_bytes !== value.raw.byteLength ||
       existing.compressed_bytes !== existing.payload.byteLength ||
       existing.ref_count !== ownerCount(db, value.hash)
@@ -1424,7 +1393,7 @@ function freeze(
     return freezeMessagePacked(db, row, input.now)
   }
 
-  const row = db.select().from(PartTable).where(eq(PartTable.id, input.id)).get()
+  const row = db.select().from(Archive.physicalParts).where(eq(PartTable.id, input.id)).get()
   if (!row) return { type: "skipped", reason: "missing" }
   if (row.cold_key) return { type: "skipped", reason: "already-cold" }
   const source = row.cold_ref ? restorePart(row.data, decode(db, row.cold_ref, "part"), row.cold_ref) : row.data
@@ -1488,20 +1457,15 @@ export function thawMessageRows(db: TxOrDb, rows: (typeof MessageTable.$inferSel
 
 // Part 解冻在清除统计投影前，以恢复后的完整值验证统计一致性。
 export function thawPartRows(db: TxOrDb, rows: (typeof PartTable.$inferSelect)[]) {
-  // fast path 只接受严格 hot `(NULL,NULL,NULL)`；key-only 或 stats-only 状态不能冒充无需处理。
-  if (!rows.some((row) => row.cold_ref)) {
-    if (rows.some((row) => row.cold_key)) throw new CorruptionError({ message: "Part owner has a key without a ref" })
-    if (rows.some((row) => row.cold_stats !== null))
-      throw new CorruptionError({ message: "Hot Part has a cold Stats projection" })
-    return rows
-  }
   return db.transaction(
     (db) => {
+      rows.forEach(row => Archive.promote(db, row.id))
+      if (!rows.some(row => row.cold_ref)) return inspectPartRows(db, rows)
       // 输入可能来自过期查询；事务内按 ID 重读才是选择当前 decoder 的事实。
       const current = rows.map((input) => {
         if (input.cold_key && !input.cold_ref)
           throw new CorruptionError({ message: "Part owner has a key without a ref" })
-        const row = db.select().from(PartTable).where(eq(PartTable.id, input.id)).get()
+        const row = db.select().from(Archive.physicalParts).where(eq(PartTable.id, input.id)).get()
         if (!row) throw new CorruptionError({ message: `Part disappeared during thaw: ${input.id}` })
         return row
       })
@@ -1635,9 +1599,9 @@ export function inspectMessageAndPartRows(
   return Effect.gen(function* () {
     const snapshot = yield* Database.withSync(database, () => database.sync.transaction((tx) => {
       const ids = input.partMessages.map((row) => row.id)
-      const parts = ids.length
-        ? tx.select().from(PartTable).where(inArray(PartTable.message_id, ids)).orderBy(PartTable.message_id, PartTable.id).all()
-        : []
+      const parts: (typeof PartTable.$inferSelect)[] = []
+      visitPartRows(tx, { messageIDs: ids }, rows => rows.forEach(row => parts.push(row)))
+      parts.sort((a, b) => Buffer.compare(Buffer.from(a.message_id), Buffer.from(b.message_id)) || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)))
       const visible = input.includeHidden ? parts : parts.filter((row) => !row.data.hidden)
       const messages = input.messages.map((row) => ({ ...row, cold_key: row.cold_key ? Buffer.from(row.cold_key) : null }))
       const jobs = prepareDecodeJobs(tx, [
@@ -1719,7 +1683,7 @@ function eligibleOwnerCount(db: TxOrDb, now: number, olderThanMs: number) {
       cold_key: PartTable.cold_key,
       cold_stats: PartTable.cold_stats,
     })
-    .from(PartTable)
+    .from(Archive.physicalParts)
     .where(and(isNull(PartTable.cold_key), partCondition))
     .all()
   return (
@@ -1806,7 +1770,7 @@ export function isEligibleOwner(db: TxOrDb, input: Owner & { now?: number; older
       if (!value) return false
       return eligible(eligibility(db, row.session_id, now, olderThanMs), row.id)
     }
-    const row = db.select().from(PartTable).where(eq(PartTable.id, input.id)).get()
+    const row = db.select().from(Archive.physicalParts).where(eq(PartTable.id, input.id)).get()
     if (!row || row.cold_key) return false
     const value = partV2Value(db, row)
     if (!value) return false
@@ -1837,6 +1801,7 @@ function repairToolInputShape(db: TxOrDb) {
     if (row.data.type !== "tool" || (row.data.state.status !== "completed" && row.data.state.status !== "error"))
       continue
     const normalized = typeof row.data.state.input === "string" ? parseToolInputObject(row.data.state.input) : {}
+    Archive.promote(db, row.id)
     db.update(PartTable)
       .set({ data: { ...row.data, state: { ...row.data.state, input: normalized } }, time_updated: row.time_updated })
       .where(eq(PartTable.id, row.id))
@@ -1864,6 +1829,7 @@ function parseToolInputObject(input: string): Record<string, unknown> {
 function verifyWith(db: TxOrDb, input: { repair: boolean; repairToolInput: boolean }): VerifyReport {
   // toolInputFixed 先于 payload 校验统计，修复后的行不会影响后续 integrity 判定。
   const toolInputFixed = input.repairToolInput ? repairToolInputShape(db) : 0
+  const archive = Archive.verify(db, input.repair)
   // verify 同时扫描 ref/key/stats，key-only、stats-only 与半 summary cache 都计入 corruptOwners。
   // repair 仅纠正可证明的 ref_count；坏 key/frame/stats 和 orphan 仍由各自显式操作处理。
   const payloads = db.select().from(ColdStorageTable).all()
@@ -1875,9 +1841,9 @@ function verifyWith(db: TxOrDb, input: { repair: boolean; repairToolInput: boole
     .all()
   const parts = db
     .select({ ref: PartTable.cold_ref, key: PartTable.cold_key, stats: PartTable.cold_stats, data: PartTable.data })
-    .from(PartTable)
+    .from(Archive.physicalParts)
     .where(or(isNotNull(PartTable.cold_ref), isNotNull(PartTable.cold_key), isNotNull(PartTable.cold_stats)))
-    .all()
+    .all().concat(archive.parts.map(row => ({ ref: row.cold_ref, key: row.cold_key, stats: row.cold_stats, data: row.data })))
   const native = db.select().from(SessionMessageTable)
     .where(or(isNotNull(SessionMessageTable.cold_ref), isNotNull(SessionMessageTable.cold_key), isNotNull(SessionMessageTable.cold_stats))).all()
   const summaries = db
@@ -1907,8 +1873,8 @@ function verifyWith(db: TxOrDb, input: { repair: boolean; repairToolInput: boole
   // missing 与 corrupt 分开计数，用户才能判断 refcount repair 是否具有充分证据。
   const missingPayloads = refs.filter((row) => row.hash !== null && !hashes.has(row.hash)).length
   let refCountMismatches = 0
-  let corruptPayloads = 0
-  let corruptOwners = 0
+  let corruptPayloads = archive.corruptPayloads
+  let corruptOwners = archive.corruptOwners
   let repaired = 0
   // 共享 pack 的 owners 复用单次 decode 结果，避免 verify 退化为 O(refs*zstd)。
   const packEntries = new Map<string, Map<string, Record<string, Json>>>()
@@ -2028,7 +1994,7 @@ function verifyWith(db: TxOrDb, input: { repair: boolean; repairToolInput: boole
   // 无引用 payload 不在 verify 中删除；cleanup 才拥有独立的显式删除授权。
   return {
     checkedOwners: refs.length,
-    checkedPayloads: payloads.length,
+    checkedPayloads: payloads.length + archive.checkedPayloads,
     corruptOwners,
     refCountMismatches,
     missingPayloads,
@@ -2061,6 +2027,7 @@ export function expand(db: TxOrDb, input: { sessionID?: SessionID; all: boolean 
   }
   return db.transaction(
     (db) => {
+      while (Archive.expandBatch(db, input.sessionID)) {}
       const messages = db
         .select()
         .from(MessageTable)
@@ -2072,7 +2039,7 @@ export function expand(db: TxOrDb, input: { sessionID?: SessionID; all: boolean 
         .all()
       const parts = db
         .select()
-        .from(PartTable)
+        .from(Archive.physicalParts)
         .where(
           input.sessionID
             ? and(eq(PartTable.session_id, input.sessionID), isNotNull(PartTable.cold_ref))
@@ -2108,6 +2075,7 @@ export function expand(db: TxOrDb, input: { sessionID?: SessionID; all: boolean 
 // delete 前逐候选再次 ownerCount，覆盖 preview 与写事务之间潜在的新引用，避免误删刚被 fork 采用的 blob。
 // cleanup 不调用 verify repair 或 VACUUM；三种维护操作的责任和用户确认边界保持独立。
 function cleanupWith(db: TxOrDb, remove: boolean): CleanupReport {
+  const archive = Archive.cleanup(db, remove)
   const payloads = db.select().from(ColdStorageTable).all()
   const counts = ownerCounts(
     db,
@@ -2122,10 +2090,10 @@ function cleanupWith(db: TxOrDb, remove: boolean): CleanupReport {
     }
   }
   return {
-    candidates: candidates.length,
-    candidateBytes: candidates.reduce((total, row) => total + row.compressed_bytes, 0),
-    deleted: remove ? candidates.length : 0,
-    deletedBytes: remove ? candidates.reduce((total, row) => total + row.compressed_bytes, 0) : 0,
+    candidates: candidates.length + archive.count,
+    candidateBytes: candidates.reduce((total, row) => total + row.compressed_bytes, archive.bytes),
+    deleted: remove ? candidates.length + archive.count : 0,
+    deletedBytes: remove ? candidates.reduce((total, row) => total + row.compressed_bytes, archive.bytes) : 0,
   }
 }
 
@@ -2179,6 +2147,7 @@ function repackCandidates(db: TxOrDb, request: { sessionID?: SessionID; recompre
         (select 1 from json_each(${SessionMessageTable.data}, '$.content') as native_part
           where json_extract(native_part.value, '$.type') = 'text' and json_extract(native_part.value, '$.text') != ''))))`
   const repack = and(
+    sql`not exists (select 1 from block_ref where hash = ${ColdStorageTable.hash})`,
     inArray(ColdStorageTable.kind, ["message-pack", "part-pack", "session-message-pack"]),
     or(sql`length(${ColdStorageTable.hash}) = 64`, pending),
   )
@@ -2193,12 +2162,13 @@ function repackCandidates(db: TxOrDb, request: { sessionID?: SessionID; recompre
       .where(
         and(
           gt(ColdStorageTable.hash, lastHash),
-          request.recompress ? undefined : or(sql`length(${ColdStorageTable.hash}) = 64`, repack),
+          request.recompress ? undefined : or(sql`${ColdStorageTable.codec} != 'brotli'`, repack),
           // scope 约束真实引用者，包的创建者不能代替共享 owner 的所属 Session。
           request.sessionID
             ? sql`(
       exists (select 1 from ${MessageTable} where ${MessageTable.cold_ref} = ${ColdStorageTable.hash} and ${MessageTable.session_id} = ${request.sessionID}) or
       exists (select 1 from ${PartTable} where ${PartTable.cold_ref} = ${ColdStorageTable.hash} and ${PartTable.session_id} = ${request.sessionID}) or
+      exists (select 1 from block_ref r inner join part_block b on b.b = r.b where r.hash = ${ColdStorageTable.hash} and b.sid = ${request.sessionID}) or
       exists (select 1 from ${SessionMessageTable} where ${SessionMessageTable.cold_ref} = ${ColdStorageTable.hash} and ${SessionMessageTable.session_id} = ${request.sessionID}) or
       exists (select 1 from ${SessionTable} where ${SessionTable.summary_ref} = ${ColdStorageTable.hash} and ${SessionTable.id} = ${request.sessionID}))`
             : undefined,
@@ -2241,8 +2211,8 @@ function readRepackSources(
         const payload = db.select().from(ColdStorageTable).where(eq(ColdStorageTable.hash, hash)).get()
         // 批次之间允许用户删除最后一个 owner；已释放的输入包不再需要搬运。
         if (!payload) continue
-        if (payload.codec !== "zstd") throw new CorruptionError({ message: "Invalid cold codec", hash })
         const pack: PackWire = {
+          codec: payload.codec,
           payload: payload.payload,
           raw_bytes: payload.raw_bytes,
           compressed_bytes: payload.compressed_bytes,
@@ -2274,7 +2244,7 @@ function readRepackSources(
           owner === "part"
             ? db
                 .select()
-                .from(PartTable)
+                .from(Archive.physicalParts)
                 .where(
                   and(
                     eq(PartTable.cold_ref, hash),
@@ -2353,7 +2323,7 @@ function readRepackSources(
 function insertPackedBytes(
   db: TxOrDb,
   owner: OwnerKind,
-  pack: { hash: string; raw: Uint8Array; keys: Map<string, Buffer>; payload?: Uint8Array },
+  pack: { hash: string; raw: Uint8Array; keys: Map<string, Buffer>; payload?: Uint8Array; codec?: "zstd" | "brotli" },
   now: number,
 ) {
   const existing = db.select().from(ColdStorageTable).where(eq(ColdStorageTable.hash, pack.hash)).get()
@@ -2361,7 +2331,6 @@ function insertPackedBytes(
     // 同地址复用仍核实元数据及字节，保持与同步冻结相同的冲突合同。
     if (
       existing.kind !== packKind(owner) ||
-      existing.codec !== "zstd" ||
       existing.raw_bytes !== pack.raw.byteLength ||
       existing.compressed_bytes !== existing.payload.byteLength ||
       existing.ref_count !== ownerCount(db, pack.hash)
@@ -2383,7 +2352,7 @@ function insertPackedBytes(
     .values({
       hash: pack.hash,
       kind: packKind(owner),
-      codec: "zstd",
+      codec: pack.codec ?? "zstd",
       // blob 列按 Buffer 写入，与 retainPackPayload 的在线路径保持同一存储形态。
       payload: Buffer.from(payload),
       raw_bytes: pack.raw.byteLength,
@@ -2519,7 +2488,7 @@ function commitRepackBatch(
               .all()
           : db
               .select({ id: PartTable.id, cold_key: PartTable.cold_key, time_updated: PartTable.time_updated })
-              .from(PartTable)
+              .from(Archive.physicalParts)
               .where(
                 and(
                   eq(PartTable.cold_ref, source.hash),
@@ -2559,6 +2528,7 @@ function commitRepackBatch(
       .set({
         payload: Buffer.from(payload),
         compressed_bytes: payload.byteLength,
+        codec: "brotli",
         time_updated: ColdStorageTable.time_updated,
       })
       .where(eq(ColdStorageTable.hash, source.hash))
@@ -2703,7 +2673,7 @@ function nextPartRows(
   if (request.sessionID) conditions.push(eq(PartTable.session_id, request.sessionID))
   return db
     .select()
-    .from(PartTable)
+    .from(Archive.physicalParts)
     .where(and(...conditions))
     .orderBy(PartTable.id)
     .limit(batchSize)
@@ -2753,6 +2723,8 @@ function expandOwnerBatch(
   return db.transaction(
     (db) => {
       if (cursor.owner === "message") {
+        if (Archive.expandBatch(db, request.sessionID)) return { empty: false as const, cursor,
+          processed: 1, skipped: 0, rawBytes: 0, compressedBytes: 0 }
         const rows = nextMessageRows(db, request, cursor.lastID, true, request.batchSize)
         if (!rows.length) return { empty: true as const }
         thawMessageRows(db, rows)
@@ -2787,7 +2759,7 @@ function expandOwnerBatch(
       }
       const rows = nextSummaryRows(db, request, cursor.lastID, request.batchSize)
       if (!rows.length) return { empty: true as const }
-      for (const row of rows) if (row.ref) expandSummaryReference(db, row.id, row.ref)
+      rows.forEach(row => { if (row.ref) expandSummaryReference(db, row.id, row.ref) })
       return {
         empty: false as const,
         cursor: { owner: "session-summary" as const, lastID: rows[rows.length - 1].id },
@@ -2806,7 +2778,7 @@ function countOwnerCandidates(
   request: { operation: "compress" | "expand"; sessionID?: SessionID },
   cursor: { owner: OwnerKind | "session-summary"; lastID: string },
 ) {
-    const count = (table: typeof MessageTable | typeof PartTable) => {
+    const count = (table: typeof MessageTable | typeof Archive.physicalParts) => {
       // 恢复到Part或摘要阶段时，已完成的Message范围不再进入分母。
       if (cursor.owner === "session-summary" || cursor.owner === "session_message" || (table === MessageTable && cursor.owner !== "message")) return 0
       // 展开覆盖全部冷引用，沿用冻结白名单会漏掉已存在的历史表示。
@@ -2835,7 +2807,7 @@ function countOwnerCandidates(
       request.sessionID ? eq(SessionMessageTable.session_id, request.sessionID) : undefined,
       cursor.owner === "session_message" && cursor.lastID ? gt(SessionMessageTable.id, SessionMessage.ID.make(cursor.lastID)) : undefined,
     )).get()?.count ?? 0
-    return count(MessageTable) + count(PartTable) + native
+    return count(MessageTable) + count(Archive.physicalParts) + native
 }
 
 function restoreRepackIndex(db: TxOrDb, known: Map<string, EntryLocation>) {
@@ -2863,6 +2835,9 @@ function restoreRepackIndex(db: TxOrDb, known: Map<string, EntryLocation>) {
 function cleanupBatch(db: TxOrDb, request: { delete: boolean; batchSize: number }, lastHash: string) {
   return db.transaction(
     (db) => {
+      const archive = lastHash === "" ? Archive.cleanup(db, request.delete) : { count: 0, bytes: 0 }
+      if (archive.count && request.delete) return { empty: false as const, cursor: { stage: "payload" as const, lastHash },
+        processed: archive.count, skipped: 0, failed: 0, bytes: archive.bytes }
       const rows = db
         .select()
         .from(ColdStorageTable)
@@ -2909,8 +2884,120 @@ function vacuum(db: TxOrDb) {
   return { pagesBefore, pagesAfter: pageCount(db) }
 }
 
+export type ArchiveCursor =
+  | { stage: "archive-event"; sid: string; after: number; through: number }
+  | { stage: "archive-part"; lastID: string }
+
+const archiveAge = (olderThanMs: number) => sql`(${olderThanMs} = 0 or case when s.parent_id is null then s.time_updated <= ${Date.now() - olderThanMs}
+  else (select max(time_created) from message where session_id = s.id) <= ${Date.now() - SUBAGENT_IDLE_MS} end)`
+
+function archiveParts(db: TxOrDb, request: { sessionID?: SessionID; olderThanMs: number; batchSize: number }, lastID: string) {
+  const candidates = db.select({ id: PartTable.id, bytes: sql<number>`length(cast(${PartTable.data} as blob)) + coalesce(length(${PartTable.cold_stats}), 0) + 256` }).from(Archive.physicalParts)
+    .innerJoin(MessageTable, eq(MessageTable.id, PartTable.message_id))
+    .innerJoin(sql`session s`, sql`s.id = ${PartTable.session_id}`)
+    .where(and(sql`${PartTable.id} > ${lastID}`, request.sessionID ? eq(PartTable.session_id, request.sessionID) : undefined,
+      eq(PartTable.session_id, MessageTable.session_id), archiveAge(request.olderThanMs),
+      sql`json_extract(${MessageTable.data}, '$.role') = 'assistant' and json_type(${MessageTable.data}, '$.time.completed') is not null`,
+      sql`(json_extract(${PartTable.data}, '$.type') in ('reasoning', 'step-start') or
+        (json_extract(${PartTable.data}, '$.type') = 'tool' and json_extract(${PartTable.data}, '$.state.status') in ('completed', 'error')
+          and coalesce(json_type(${PartTable.data}, '$.metadata.executeParent'), '') != 'text'))`))
+    .orderBy(PartTable.id).limit(request.batchSize).all()
+  return db.select().from(Archive.physicalParts).where(inArray(PartTable.id, archiveWindow(candidates))).orderBy(PartTable.id).all()
+    .map(row => [row.id, row.message_id, row.session_id, row.time_created, row.time_updated, row.data,
+      row.cold_ref, row.cold_key?.toString("hex") ?? null, row.cold_stats] as const)
+}
+
+function archiveWindow<Row extends { id: string; bytes: number }>(rows: Row[]): Row["id"][] {
+  let bytes = 0
+  return rows.filter((row, index) => {
+    bytes += row.bytes
+    return bytes <= 8 * 1024 * 1024 || index === 0
+  }).map(row => row.id)
+}
+
+const eventTuple = (row: typeof EventTable.$inferSelect) => [row.id, row.aggregate_id, row.seq, row.type, row.data] as const
+
+function archiveChunks<Row, Kind extends "part" | "event">(kind: Kind, rows: Row[], classify: (row: Row) => { sid: string; target: number }) {
+  const groups: Array<{ kind: Kind; sid: string; bytes: number; rows: Row[] }> = []
+  for (const row of rows) {
+    const item = classify(row)
+    const bytes = Buffer.byteLength(JSON.stringify(row)) + 1
+    const previous = groups.findLast(group => group.sid === item.sid)
+    const group: (typeof groups)[number] = previous && previous.bytes + bytes <= item.target ? previous : { kind, sid: item.sid, bytes: 40, rows: [] }
+    if (group !== previous) groups.push(group)
+    group.rows.push(row)
+    group.bytes += bytes
+  }
+  return groups
+}
+
+function prepareArchive(db: TxOrDb, request: { sessionID?: SessionID; olderThanMs: number; batchSize: number }, cursor: ArchiveCursor) {
+  return db.transaction(tx => {
+    if (cursor.stage === "archive-part") {
+      const rows = archiveParts(tx, request, cursor.lastID)
+      const groups = archiveChunks("part", rows, row => ({ sid: row[2], target: 1024 * 1024 }))
+      return { kind: "part" as const, request, cursor, rows, groups,
+        next: { stage: "archive-part" as const, lastID: rows.at(-1)?.[0] ?? cursor.lastID }, done: rows.length === 0 }
+    }
+    const aggregate = cursor.through < 0 ? tx.get<{ sid: string; through: number; after: number }>(sql`
+      select q.aggregate_id sid, q.seq through, coalesce((select max(last_seq) from event_block where sid = q.aggregate_id), -1) after
+      from event_sequence q inner join session s on s.id = q.aggregate_id where q.aggregate_id > ${cursor.sid}
+      and ${request.sessionID ? sql`q.aggregate_id = ${request.sessionID}` : sql`1`} and ${archiveAge(request.olderThanMs)}
+      order by q.aggregate_id limit 1`) : cursor
+    if (!aggregate) return { kind: "event" as const, request, cursor, rows: [], groups: [], done: false,
+      next: { stage: "archive-part" as const, lastID: "" } }
+    const candidates = tx.select({ id: EventTable.id, bytes: sql<number>`length(cast(${EventTable.data} as blob)) + 256` }).from(EventTable).where(and(eq(EventTable.aggregate_id, aggregate.sid),
+      gt(EventTable.seq, aggregate.after), sql`${EventTable.seq} <= ${aggregate.through}`,
+      inArray(EventTable.type, ["message.updated.1", "message.part.updated.1"]))).orderBy(EventTable.seq).limit(request.batchSize).all()
+    const rows = tx.select().from(EventTable).where(inArray(EventTable.id, archiveWindow(candidates))).orderBy(EventTable.seq).all().map(eventTuple)
+    const groups = archiveChunks("event", rows, row => ({ sid: row[1], target: 8 * 1024 * 1024 }))
+    return { kind: "event" as const, request, cursor, rows, groups, done: false,
+      next: { stage: "archive-event" as const, sid: aggregate.sid,
+        after: rows.at(-1)?.[2] ?? aggregate.after, through: rows.length ? aggregate.through : -1 } }
+  }, { behavior: "deferred" })
+}
+
+function commitArchive(db: TxOrDb, batch: ReturnType<typeof prepareArchive>, packs: ReturnType<typeof encodeArchive>[]) {
+  return db.transaction(tx => {
+    const current = batch.kind === "part" ? archiveParts(tx, batch.request, batch.cursor.lastID)
+      : tx.select({ event: EventTable }).from(EventTable).innerJoin(sql`session s`, sql`s.id = ${EventTable.aggregate_id}`)
+        .where(and(inArray(EventTable.id, batch.rows.map(row => row[0])), archiveAge(batch.request.olderThanMs))).all().map(row => eventTuple(row.event))
+    const live = new Map(current.map(row => [row[0], JSON.stringify(row)]))
+    const outcome = { processed: batch.rows.length, skipped: batch.rows.length, rawBytes: 0, compressedBytes: 0 }
+    packs.forEach((pack, index) => {
+      const group = batch.groups[index]
+      if (!group.rows.every(row => live.get(row[0]) === JSON.stringify(row))) return
+      const ids = inArray(sql`id`, group.rows.map(row => row[0]))
+      const columns = group.kind === "part" ? sql`first_id, last_id` : sql`first_seq, last_seq, first_id, last_id`
+      const values = group.kind === "part" ? sql`min(id), max(id)`
+        : sql`${group.rows[0][2]}, ${group.rows[group.rows.length - 1][2]}, min(id), max(id)`
+      const block = tx.all<{ b: number }>(sql`insert into ${sql.identifier(`${group.kind}_block`)}(sid, ${columns}, raw_bytes, payload)
+        select ${group.sid}, ${values}, ${pack.raw_bytes}, ${Buffer.from(pack.payload)} from ${sql.identifier(group.kind)} where ${ids} limit 1 returning b`)[0]
+      if (group.kind === "part") {
+        tx.run(sql`insert into part_link select message_id, ${block.b}, row_number() over (order by message_id) - 1
+          from part where ${ids} group by message_id`)
+        tx.run(sql`insert into block_ref select cold_ref, ${block.b}, count(*) from part where ${ids} and cold_ref is not null group by cold_ref`)
+      }
+      tx.run(sql`insert into ${sql.identifier(`${group.kind}_loc`)} select id, ${block.b}
+        ${group.kind === "part" ? sql`, (select parent from part_link where b = ${block.b} and message_id = part.message_id)` : sql``}
+        from ${sql.identifier(group.kind)} where ${ids}`)
+      if (group.kind === "event")
+        tx.run(sql`insert into event_user select aggregate_id, json_extract(data, '$.info.id'), seq from event
+          where ${ids} and type = 'message.updated.1' and json_extract(data, '$.info.role') = 'user'`)
+      tx.run(sql`delete from ${sql.identifier(group.kind)} where ${ids}`)
+      outcome.skipped -= group.rows.length
+      outcome.rawBytes += pack.raw_bytes
+      outcome.compressedBytes += pack.payload.byteLength
+    })
+    if (outcome.skipped < outcome.processed) tx.run(sql`PRAGMA optimize=0x10002`)
+    return outcome
+  }, { behavior: "immediate" })
+}
+
 // 维护接口以完整存储操作为单位，流程模块只负责执行顺序和任务生命周期。
 export const maintenance = {
+  prepareArchive,
+  commitArchive,
   SEVEN_DAYS_MS,
   countOwnerCandidates,
   restoreRepackIndex,
@@ -2932,6 +3019,9 @@ function pragmaNumber(db: TxOrDb, name: "page_size" | "page_count" | "freelist_c
 
 // 容量与共享量按元数据汇总，冻结资格复用存储规则。
 export function status(db: TxOrDb): StatusReport {
+    const archive = db.all<{ payloads: number; rawBytes: number; compressedBytes: number }>(sql`
+      select count(*) payloads, coalesce(sum(raw_bytes), 0) rawBytes, coalesce(sum(bytes), 0) compressedBytes
+      from (select raw_bytes, length(payload) bytes from part_block union all select raw_bytes, length(payload) bytes from event_block)`)[0]
     // activeBytes 与 file length 分开，freelist 页面只在显式 VACUUM 后物理消失。
     const pageSize = pragmaNumber(db, "page_size")
     const pages = pragmaNumber(db, "page_count")
@@ -2960,7 +3050,7 @@ export function status(db: TxOrDb): StatusReport {
         .get()?.value ?? 0) +
       (db
         .select({ value: sql<number>`count(*)` })
-        .from(PartTable)
+        .from(Archive.physicalParts)
         .where(isNotNull(PartTable.cold_ref))
         .get()?.value ?? 0) +
       (db.select({ value: sql<number>`count(*)` }).from(SessionMessageTable).where(isNotNull(SessionMessageTable.cold_ref)).get()?.value ?? 0)
@@ -3009,19 +3099,250 @@ export function status(db: TxOrDb): StatusReport {
       targetBytes: 1_500_000_000,
       // 资格计数与默认维护共用 root 7d / subagent 24h 的时钟定义。
       eligibleOwners: eligibleOwnerCount(db, Date.now(), SEVEN_DAYS_MS),
-      coldOwners,
+      coldOwners: coldOwners + db.all<{ n: number }>(sql`select count(*) n from part_loc`)[0].n,
       summaryOwners,
       summaryPayloads: summaryPayloads.length,
       summaryRawBytes: summaryPayloads.reduce((total, row) => total + row.raw_bytes, 0),
       summaryCompressedBytes: summaryPayloads.reduce((total, row) => total + row.compressed_bytes, 0),
-      payloads: payloads.length,
-      rawBytes,
-      compressedBytes,
+      payloads: payloads.length + archive.payloads,
+      rawBytes: rawBytes + archive.rawBytes,
+      compressedBytes: compressedBytes + archive.compressedBytes,
       // 共享收益是逻辑展开与唯一内容之差，物理回收另由 SQLite 页数报告。
       sharedBytes: Math.max(0, rawBytes - referencedRawBytes),
       refCountMismatches,
-      orphans,
+      orphans: orphans + db.all<{ n: number }>(sql`select count(*) n from part_block where b not in (select b from part_loc)`)[0].n,
     }
+}
+
+const physicalParts = new QueryBuilder().select().from(PartTable).as("part")
+
+type PartScope = { id?: string | SQLWrapper; hashes?: readonly string[]; sessionID?: string | SQLWrapper; messageIDs?: readonly string[] | SQL }
+
+const partWhere = (scope: PartScope) => and(
+  scope.id === undefined ? undefined : sql`part.id = ${scope.id}`,
+  scope.hashes === undefined ? undefined : sql`part.cold_ref in (${sql.join(scope.hashes.map(hash => sql`${hash}`), sql`, `)})`,
+  scope.sessionID === undefined ? undefined : sql`${sql.raw([scope.messageIDs, scope.id].some(value => value !== undefined) ? "+part.session_id" : "part.session_id")} = ${scope.sessionID}`,
+  scope.messageIDs === undefined ? undefined : sql`part.message_id in ${memberList(scope.messageIDs)}`,
+) ?? sql`1`
+
+const memberList = (values: readonly string[] | SQL) => values instanceof SQL ? values : sql`(${sql.join(values.map(id => sql`${id}`), sql`, `)})`
+
+const blockRows = (kind: "part" | "event") => sql`jsonb(CAST(archive_decode(a.payload, a.raw_bytes, ${sql.raw(`'${kind}'`)}) AS TEXT))`
+
+function partRelation(scope: PartScope, block?: number) {
+  const blocks = and(
+    sql`a.b = ${block ?? sql`a.b`}`,
+    scope.messageIDs === undefined ? undefined : sql`a.b in (select b from part_link where message_id in ${memberList(scope.messageIDs)})`,
+    scope.hashes === undefined ? undefined : sql`a.b in (select b from block_ref where hash in (${sql.join(scope.hashes.map(hash => sql`${hash}`), sql`, `)}))`,
+  )
+  // 身份和父级从索引目录投影，让外层查询在解压前约束候选块。
+  return sql`(select part.* from part ${scope.messageIDs !== undefined ? sql`indexed by part_message_id_id_idx` : sql``}
+    where ${sql.raw(String(Number(block === undefined)))} and ${partWhere(scope)} union all
+    select l.id, k.message_id, a.sid session_id,
+      j.value ->> '$[3]' time_created, j.value ->> '$[4]' time_updated,
+      j.value ->> '$[5]' data,
+      j.value ->> '$[6]' cold_ref, unhex(j.value ->> '$[7]') cold_key, j.value ->> '$[8]' cold_stats
+    from part_block a inner join jsonb_each(${blockRows("part")}, '$.rows') j
+      inner join part_loc l indexed by sqlite_autoindex_part_loc_1 on l.id = j.value ->> '$[0]' and l.b = a.b
+      inner join part_link k indexed by sqlite_autoindex_part_link_1 on k.message_id = j.value ->> '$[1]' and k.b = a.b where ${blocks})`
+}
+
+function partReader(db: TxOrDb) {
+  const members = db.select({ id: sql<string>`l.id` }).from(sql`json_each(${sql.placeholder("ids")}) j
+    cross join part_loc l on l.id = j.value`).where(sql`l.b = ${sql.placeholder("block")}`).prepare()
+  return (block: number, rows: ReturnType<typeof decodeArchive<"part">>["value"]["rows"]) => {
+    const live = new Set(members.all({ block, ids: JSON.stringify(rows.map(row => row[0])) }).map(row => row.id))
+    return rows.filter(row => live.has(row[0])).map(row => ({ id: row[0], message_id: row[1], session_id: row[2],
+      time_created: row[3], time_updated: row[4], data: row[5], cold_ref: row[6], cold_key: row[7] === null ? null : Buffer.from(row[7], "hex"), cold_stats: row[8] }))
+  }
+}
+
+export function visitPartRows(db: TxOrDb, scope: { sessionIDs?: SessionID[]; messageIDs?: MessageID[]; types?: (typeof PartTable.$inferSelect)["data"]["type"][] }, consume: (rows: (typeof PartTable.$inferSelect)[]) => void) {
+  const parents = scope.messageIDs ? new Set(scope.messageIDs) : undefined
+  const where = and(scope.sessionIDs ? inArray(PartTable.session_id, scope.sessionIDs) : undefined,
+    scope.messageIDs ? inArray(PartTable.message_id, scope.messageIDs) : undefined,
+    scope.types ? inArray(sql`json_extract(${PartTable.data}, '$.type')`, scope.types) : undefined)
+  return db.transaction(tx => {
+    const readParts = partReader(tx)
+    const readBlock = tx.select({ raw_bytes: sql<number>`raw_bytes`, payload: sql<Buffer>`payload` }).from(sql`part_block`)
+      .where(sql`b = ${sql.placeholder("block")}`).prepare()
+    let after: PartID | undefined
+    while (true) {
+      const rows = tx.select().from(physicalParts).where(and(where, after === undefined ? undefined : gt(PartTable.id, after)))
+        .orderBy(PartTable.id).limit(DEFAULT_BATCH_SIZE).all()
+      consume(rows)
+      if (rows.length < DEFAULT_BATCH_SIZE) break
+      after = rows[rows.length - 1].id
+    }
+    for (const block of tx.all<{ b: number }>(sql`select b from part_block a where ${and(sql`1`,
+      scope.sessionIDs ? inArray(sql`a.sid`, scope.sessionIDs) : undefined,
+      scope.messageIDs ? sql`a.b in (select b from part_link where ${inArray(sql`message_id`, scope.messageIDs)})` : undefined)}`)) {
+      const stored = readBlock.all({ block: block.b })[0]
+      const rows = decodeArchive(stored.payload, stored.raw_bytes, "part").value.rows
+      consume(readParts(block.b, parents || scope.types ? rows.filter(row => (!parents || parents.has(row[1])) && (!scope.types || scope.types.includes(row[5].type))) : rows))
+    }
+  }, { behavior: "deferred" })
+}
+
+type EventScope = { aggregateID?: string | SQLWrapper; after?: number; through?: number; id?: string | SQLWrapper; seq?: number }
+
+const eventWhere = (scope: EventScope) => and(
+  scope.aggregateID === undefined ? undefined : sql`event.aggregate_id = ${scope.aggregateID}`,
+  scope.id === undefined ? undefined : sql`event.id = ${scope.id}`,
+  scope.seq === undefined ? undefined : sql`event.seq = ${scope.seq}`,
+  scope.after === undefined ? undefined : sql`event.seq > ${scope.after}`,
+  scope.through === undefined ? undefined : sql`event.seq <= ${scope.through}`,
+) ?? sql`1`
+
+export const Archive = {
+  physicalParts,
+  register(native: unknown) {
+    if (!isRecord(native) || typeof native.function !== "function") throw new Error("SQLite scalar registration is unavailable")
+    native.function("archive_decode", { deterministic: true }, (payload: unknown, size: unknown, kind: unknown) => {
+      if (!(payload instanceof Uint8Array) || typeof size !== "number" || (kind !== "part" && kind !== "event"))
+        throw new CorruptionError({ message: "Archive metadata is invalid" })
+      return decodeArchive(payload, size, kind).raw
+    })
+  },
+  bind(sync: TxOrDb, effect: SQLiteDialect) {
+    const dialect: unknown = Reflect.get(sync, "dialect")
+    if (!is(dialect, SQLiteSyncDialect)) throw new Error("SQLite sync dialect is unavailable")
+    const source = (table: SQLiteSelectConfig["table"]) =>
+      isTable(table) && extractUsedTable(table)[0] === "part" ? Archive.parts({}, undefined, getTableName(table)) : table
+    for (const current of [dialect, effect]) {
+      const select = current.buildSelectQuery.bind(current)
+      current.buildSelectQuery = config => select({ ...config, table: source(config.table),
+        joins: config.joins?.map(join => ({ ...join, table: source(join.table) })) })
+    }
+  },
+  parts: (scope: PartScope = {}, block?: number, name = "part") => new QueryBuilder().select(getTableColumns(PartTable))
+    .from(new Subquery(sql`select * from ${partRelation(scope, block)}`, {}, "part")).where(partWhere(scope)).as(name),
+  events(scope: EventScope = {}) {
+    const where = eventWhere(scope)
+    const blocks = and(
+      scope.aggregateID === undefined ? undefined : sql`a.sid = ${scope.aggregateID}`,
+      scope.id === undefined ? undefined : sql`a.b = (select b from event_loc where id = ${scope.id})`,
+      scope.seq === undefined ? undefined : sql`${scope.seq} between a.first_seq and a.last_seq`,
+      scope.after === undefined ? undefined : sql`a.last_seq > ${scope.after}`,
+      scope.through === undefined ? undefined : sql`a.first_seq <= ${scope.through}`,
+    ) ?? sql`1`
+    return new QueryBuilder().select(getTableColumns(EventTable)).from(new Subquery(sql`
+      select event.* from event where ${where} union all select event.* from (
+      select j.value ->> '$[0]' id, j.value ->> '$[1]' aggregate_id, j.value ->> '$[2]' seq,
+        j.value ->> '$[3]' type, j.value ->> '$[4]' data
+      from event_block a cross join jsonb_each(${blockRows("event")}, '$.rows') j
+        where ${blocks}
+    ) event where ${where}`, {}, "event")).as("event")
+  },
+  readEvents(db: TxOrDb, scope: { aggregateID?: string; after?: number; exclude?: Readonly<Record<string, number>> } = {}) {
+    const exclude = new Map(Object.entries(scope.exclude ?? {}))
+    const where = and(eventWhere(scope), ...[...exclude].map(([aggregate, after]) => sql`(event.aggregate_id != ${aggregate} or event.seq > ${after})`))
+    return db.transaction(tx => {
+      const rows = tx.select().from(EventTable).where(where).all()
+      const blocks = tx.all<{ b: number; raw_bytes: number; payload: Buffer }>(sql`
+        select b, raw_bytes, payload from (select *, sid aggregate_id, last_seq seq from event_block) event where ${where}`)
+      for (const block of blocks) {
+        const frame = decodeArchive(block.payload, block.raw_bytes, "event").value
+        for (const row of frame.rows) {
+          if (row[2] <= Math.max(scope.after ?? -1, exclude.get(row[1]) ?? -1)) continue
+          rows.push({ id: EventTable.id.mapFromDriverValue(row[0]), aggregate_id: row[1], seq: row[2], type: row[3], data: row[4] })
+        }
+      }
+      return rows.sort((a, b) => a.seq - b.seq)
+    }, { behavior: "deferred" })
+  },
+  promote(db: TxOrDb, id: string) {
+    if (!db.get(sql`select 1 from part_loc where id = ${id}`)) return
+    const row = db.select({ part: PartTable }).from(Archive.parts({ id })).get()?.part
+    if (!row) throw new CorruptionError({ message: "Archive locator has no live Part" })
+    Archive.detach(db, { id })
+    db.insert(PartTable).values(row).run()
+  },
+  assertVacant(db: TxOrDb, ids: readonly string[]) {
+    if (db.get(sql`select 1 from part_loc where id in (${sql.join(ids.map(id => sql`${id}`), sql`, `)}) limit 1`))
+      throw new ValidationError({ message: "Fork target Part ID already exists" })
+  },
+  detach(db: TxOrDb, scope: PartScope) {
+    const rows = db.all<{ id: string; message_id: string; cold_ref: string | null; b: number }>(sql`
+      select part.id, part.message_id, part.cold_ref, l.b from ${Archive.parts(scope)}
+      inner join part_loc l on l.id = part.id`)
+    db.run(sql`delete from part_loc where id in (select value from json_each(${JSON.stringify(rows.map(row => row.id))}))`)
+    for (const group of Map.groupBy(rows.filter(row => row.cold_ref), row => `${row.b}:${row.cold_ref}`).values()) {
+      const ref = group[0]
+      db.run(sql`update block_ref set n = n - ${group.length} where hash = ${ref.cold_ref} and b = ${ref.b}`)
+      db.run(sql`delete from block_ref where hash = ${ref.cold_ref} and b = ${ref.b} and n = 0`)
+    }
+    for (const row of new Map(rows.map(row => [`${row.b}:${row.message_id}`, row])).values()) db.run(sql`delete from part_link where message_id = ${row.message_id} and b = ${row.b}
+      and not exists (select 1 from part_loc l where l.b = part_link.b and l.parent = part_link.parent
+        and l.id between (select first_id from part_block where b = ${row.b}) and (select last_id from part_block where b = ${row.b}))`)
+    return rows.flatMap(row => row.cold_ref ? [row.cold_ref] : [])
+  },
+  verify(db: TxOrDb, repair: boolean) {
+    const drift = new Map<number, Map<string | null, (typeof PartTable.$inferSelect)[]>>()
+    const result = { parts: new Array<typeof PartTable.$inferSelect>(), checkedPayloads: 0, corruptPayloads: 0, corruptOwners: 0 }
+    const readParts = partReader(db)
+    for (const kind of ["part", "event"] as const) {
+      const failures = result.corruptPayloads
+      let live = 0
+      db.all<{ b: number }>(sql`select b from ${sql.identifier(`${kind}_block`)}`).forEach(block => {
+        result.checkedPayloads++
+        try {
+          const stored = db.all<{ raw_bytes: number; payload: Buffer }>(sql`select raw_bytes, payload from ${sql.identifier(`${kind}_block`)} where b = ${block.b}`)[0]
+          const frame = decodeArchive(stored.payload, stored.raw_bytes, kind)
+          const directory = db.all<{ live: number; duplicates: number }>(sql`
+            select count(distinct l.id) live, count(*) - count(distinct l.id) + count(distinct hot.id) +
+              coalesce(sum(${kind === "part" ? sql`l.parent is not (select parent from part_link where b = l.b and message_id = j.value ->> '$[1]')` : sql`0`}), 0) duplicates
+            from jsonb_each(jsonb(CAST(${frame.raw} AS TEXT)), '$.rows') j
+            cross join ${sql.identifier(`${kind}_loc`)} l on l.id = j.value ->> '$[0]' and l.b = ${block.b}
+            left join ${sql.identifier(kind)} hot on hot.id = l.id`)[0]
+          live += directory.live
+          result.corruptOwners += directory.duplicates
+          if (frame.value.kind === "event") return
+          const rows = readParts(block.b, frame.value.rows)
+          if (rows.length !== directory.live) result.corruptOwners++
+          const expected = Map.groupBy(rows.filter(row => row.cold_ref !== null), row => row.cold_ref)
+          const refs = db.all<{ hash: string; n: number }>(sql`select hash, n from block_ref where b = ${block.b}`)
+          if (refs.length !== expected.size || refs.some(row => expected.get(row.hash)?.length !== row.n)) drift.set(block.b, expected)
+          result.parts.push(...rows)
+        } catch {
+          result.corruptPayloads++
+        }
+      })
+      // 每类目录只扫描一次；块内用 tuple ID 点查，损坏块无法解码时只报告可证明的缺块定位。
+      const directory = db.all<{ total: number; missing: number }>(sql`
+        select count(*) total, coalesce(sum(a.b is null), 0) missing from ${sql.identifier(`${kind}_loc`)} l
+        left join ${sql.identifier(`${kind}_block`)} a on a.b = l.b`)[0]
+      result.corruptOwners += result.corruptPayloads === failures ? directory.total - live : directory.missing
+    }
+    if (repair && !result.corruptOwners && !result.corruptPayloads) drift.forEach((refs, b) => {
+      db.run(sql`delete from block_ref where b = ${b}`)
+      refs.forEach((group, hash) => db.run(sql`insert into block_ref (hash,b,n) values (${hash},${b},${group.length})`))
+    })
+    else result.corruptOwners += drift.size
+    return result
+  },
+  cleanup(db: TxOrDb, remove: boolean) {
+    const rows = db.all<{ bytes: number }>(remove
+      ? sql`delete from part_block where b not in (select b from part_link) returning length(payload) bytes`
+      : sql`select length(payload) bytes from part_block where b not in (select b from part_link)`)
+    return { count: rows.length, bytes: rows.reduce((sum, row) => sum + row.bytes, 0) }
+  },
+  expandBatch(db: TxOrDb, sessionID?: string) {
+    return db.transaction(tx => {
+      const scope = sessionID === undefined ? sql`1` : sql`sid = ${sessionID}`
+      const block = tx.get<{ kind: "part" | "event"; b: number; sid: string; first_seq: number; last_seq: number }>(sql`
+        select 'part' kind, b, sid, 0 first_seq, 0 last_seq from part_block where ${scope} union all
+        select 'event' kind, b, sid, first_seq, last_seq from event_block where ${scope} limit 1`)
+      if (!block) return false
+      const columns = sql.join(Object.values(getTableColumns(block.kind === "part" ? PartTable : EventTable)).map(column => sql.identifier(column.name)), sql`, `)
+      tx.run(sql`insert into ${sql.identifier(block.kind)} (${columns}) select ${columns}
+        from ${block.kind === "part" ? Archive.parts({}, block.b) : Archive.events({ aggregateID: block.sid, after: block.first_seq - 1, through: block.last_seq })}
+        where id in (select id from ${sql.identifier(`${block.kind}_loc`)} where b = ${block.b})`)
+      if (block.kind === "event") tx.run(sql`delete from event_user where sid = ${block.sid} and seq between ${block.first_seq} and ${block.last_seq}`)
+      tx.run(sql`delete from ${sql.identifier(`${block.kind}_block`)} where b = ${block.b}`)
+      return true
+    }, { behavior: "immediate" })
+  },
 }
 
 export * as ColdStore from "./cold-store"

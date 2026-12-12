@@ -21,11 +21,11 @@ import { SessionMessageUpdater } from "@opencode-ai/core/session/message-updater
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionExecution } from "@opencode-ai/core/session/execution"
 import { SessionInput } from "@opencode-ai/core/session/input"
-import { ColdStorageTable, PartTable, SessionInputTable, SessionMessageTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { ColdStorageTable, MessageTable, PartTable, SessionInputTable, SessionMessageTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { Archive, ColdStore } from "@opencode-ai/core/storage/cold-store"
 import { searchCondition } from "@opencode-ai/core/session/search"
 import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
 import { ColdCodec } from "@opencode-ai/core/storage/cold-codec"
-import { ColdStore } from "@opencode-ai/core/storage/cold-store"
 import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
 import { SessionRequestUsage } from "@opencode-ai/core/session/request-usage"
 import { RequestUsageTable, RequestUsageAssistantTable } from "@opencode-ai/core/session/request-usage.sql"
@@ -65,6 +65,144 @@ const assistantRow = (
 }
 
 describe("SessionProjector", () => {
+  previewIt.live("keeps archived fork references and late mutations exact through cleanup and expand", () => Effect.gen(function* () {
+    const database = yield* Database.Service
+    const db = database.db
+    const events = yield* EventV2.Service
+    const target = SessionV2.ID.make("ses_archive_fork")
+    yield* db.insert(ProjectTable).values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] }).run()
+    yield* db.insert(SessionTable).values([sessionID, target].map(id => ({ id, project_id: Project.ID.global, slug: id, directory: "/project", title: "archive lifecycle", version: "test", time_updated: 0 }))).run()
+    const user = SessionV1.MessageID.make("msg_archive_parent")
+    const ids = ["a", "b"].map(suffix => ({ message: SessionV1.MessageID.make(`msg_archive_${suffix}`), part: SessionV1.PartID.make(`prt_archive_${suffix}`) }))
+    yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID, info: { id: user, sessionID, role: "user", time: { created: 1 }, agent: "build", model: { providerID: model.providerID, modelID: model.id } } })
+    for (const id of ids) {
+      yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID, info: { id: id.message, sessionID, role: "assistant", parentID: user,
+        agent: "build", mode: "build", modelID: model.id, providerID: model.providerID, path: { cwd: "/project", root: "/project" },
+        cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 2, completed: 3 } } })
+      yield* events.publish(SessionV1.Event.PartUpdated, { sessionID, time: 1.5, part: { id: id.part, sessionID, messageID: id.message,
+        type: "tool", tool: "read", callID: id.part, state: { status: "completed", input: {}, output: "Shared archived tool output. 归档原文\n".repeat(4096), title: "read", metadata: {}, time: { start: 2, end: 3 } } } })
+      yield* Database.withSync(database, sync => ColdStorage.freezeOwner(sync, { type: "part", id: id.part, olderThanMs: 0 }))
+    }
+    const maintain = (operation: "compress" | "expand" | "cleanup", sid = sessionID) => Effect.promise(() => ColdMaintain.maintain(database.sync,
+      ColdMaintain.prepareMaintenance(ColdMaintain.parseMaintenanceRequest({ operation, sessionID: sid, olderThanMs: 0, batchSize: 10, delete: true })), {
+        lease: { assertOwned() {} }, checkpoint: async () => {}, run: body => Effect.runPromise(Database.withSync(database, body)),
+      }))
+    const read = (sid = sessionID) => Database.withSync(database, sync => ColdStorage.inspectPartRows(sync,
+      sync.select({ part: PartTable }).from(Archive.parts({ sessionID: sid })).orderBy(PartTable.id).all().map(row => row.part)))
+    const original = yield* read()
+    yield* Database.withSync(database, sync => {
+      const raw = sync.select().from(PartTable).where(eq(PartTable.id, ids[0].part)).get()
+      if (!raw) throw new Error("Missing archive candidate")
+      const batch = ColdStore.maintenance.prepareArchive(sync, { sessionID, olderThanMs: 0, batchSize: 10 }, { stage: "archive-part", lastID: "" })
+      const packs = batch.groups.map(ColdCodec.encodeArchive)
+      sync.update(PartTable).set({ data: sql`json_set(data, '$.state.title', 'changed during encoding')`, time_updated: raw.time_updated }).where(eq(PartTable.id, raw.id)).run()
+      expect(ColdStore.maintenance.commitArchive(sync, batch, packs)).toMatchObject({ processed: 2, skipped: 2, rawBytes: 0, compressedBytes: 0 })
+      sync.update(PartTable).set({ data: raw.data, time_updated: raw.time_updated }).where(eq(PartTable.id, raw.id)).run()
+    })
+    yield* maintain("compress")
+    expect(yield* read()).toEqual(original)
+    yield* Database.withSync(database, sync => {
+      sync.insert(PartTable).values({ ...original[0], cold_ref: null, cold_key: null, cold_stats: null }).run()
+      expect(ColdStorage.verify(sync, { repair: false }).corruptOwners).toBe(1)
+      sync.delete(PartTable).where(eq(PartTable.id, original[0].id)).run()
+      const event = sync.select({ event: EventTable }).from(Archive.events({ aggregateID: sessionID })).get()?.event
+      if (!event) throw new Error("Missing archived Event fixture")
+      sync.insert(EventTable).values(event).run()
+      expect(ColdStorage.verify(sync, { repair: false }).corruptOwners).toBe(1)
+      sync.delete(EventTable).where(eq(EventTable.id, event.id)).run()
+      for (const kind of ["part", "event"] as const) {
+        const block = sync.all<{ b: number; payload: Buffer }>(sql`select b, payload from ${sql.identifier(`${kind}_block`)} limit 1`)[0]
+        const damaged = Buffer.from(block.payload)
+        damaged[damaged.length - 1] ^= 1
+        sync.run(sql`update ${sql.identifier(`${kind}_block`)} set payload = ${damaged} where b = ${block.b}`)
+        expect(ColdStorage.verify(sync, { repair: false }).corruptPayloads).toBe(1)
+        sync.run(sql`update ${sql.identifier(`${kind}_block`)} set payload = ${block.payload} where b = ${block.b}`)
+        for (const b of [-1, block.b]) {
+          sync.run(sql`insert into ${sql.identifier(`${kind}_loc`)} values ('missing-tuple', ${b}${kind === "part" ? sql`, 0` : sql``})`)
+          expect(ColdStorage.verify(sync, { repair: false }).corruptOwners).toBe(1)
+          sync.run(sql`delete from ${sql.identifier(`${kind}_loc`)} where id = 'missing-tuple'`)
+        }
+      }
+    })
+    yield* maintain("compress")
+    expect(yield* read()).toEqual(original)
+    expect(yield* Database.withSync(database, sync => ColdStorage.verify(sync, { repair: false }))).toMatchObject({ corruptOwners: 0, corruptPayloads: 0, refCountMismatches: 0 })
+    const messageMap = [user, ...ids.map(id => id.message)].map(sourceID => ({ sourceID, targetID: SessionV1.MessageID.make(`${sourceID}_fork`) }))
+    const partMap = ids.map(id => ({ sourceID: id.part, targetID: SessionV1.PartID.make(`${id.part}_fork`) }))
+    yield* Database.withSync(database, sync => {
+      expect(() => sync.transaction(tx => ColdStorage.clonePrefix(tx, { sourceSessionID: sessionID, sessionID: target, messageMap,
+        partMap: partMap.map((row, index) => ({ ...row, targetID: ids[index].part })) }))).toThrow("already exists")
+      sync.transaction(tx => ColdStorage.clonePrefix(tx, { sourceSessionID: sessionID, sessionID: target, messageMap, partMap }))
+    })
+    expect((yield* read(target)).map(row => row.data)).toEqual(original.map(row => row.data))
+    yield* maintain("compress", target)
+    yield* Database.withSync(database, sync => {
+      sync.delete(MessageTable).where(eq(MessageTable.id, messageMap[1].targetID)).run()
+      expect(ColdStorage.verify(sync, { repair: false }).corruptOwners).toBe(1)
+      expect(ColdStorage.verify(sync, { repair: true }).corruptOwners).toBe(0)
+      expect(ColdStorage.verify(sync, { repair: false })).toMatchObject({ corruptOwners: 0, refCountMismatches: 0 })
+    })
+    expect((yield* read(target)).map(row => row.data)).toEqual([original[1].data])
+    yield* maintain("expand", target)
+    expect((yield* read(target)).map(row => row.data)).toEqual([original[1].data])
+    yield* events.publish(SessionV1.Event.PartRemoved, { sessionID, messageID: ids[0].message, partID: ids[0].part })
+    yield* maintain("compress")
+    expect((yield* read()).map(row => row.id)).toEqual([ids[1].part])
+    expect(yield* Database.withSync(database, sync => ColdStorage.verify(sync, { repair: false }))).toMatchObject({ refCountMismatches: 0, corruptOwners: 0 })
+    yield* events.publish(SessionV1.Event.PartUpdated, { sessionID, time: 4, part: { id: ids[0].part, sessionID, messageID: ids[0].message, type: "step-start" } })
+    yield* maintain("compress")
+    yield* Database.withSync(database, sync => sync.transaction(tx => {
+      ColdStore.thawOwner(tx, { type: "message", id: ids[0].message })
+      tx.delete(MessageTable).where(eq(MessageTable.id, ids[0].message)).run()
+    }))
+    expect((yield* read()).map(row => row.id)).toEqual([ids[1].part])
+    yield* events.publish(SessionV1.Event.PartUpdated, { sessionID, time: 5, part: { id: ids[0].part, sessionID, messageID: ids[1].message, type: "step-start" } })
+    yield* maintain("compress")
+    expect((yield* read()).map(row => row.id)).toEqual(ids.map(id => id.part))
+    yield* events.publish(SessionV1.Event.PartRemoved, { sessionID, messageID: ids[1].message, partID: ids[0].part })
+    yield* maintain("expand")
+    expect(yield* read()).toEqual([{ ...original[1], cold_ref: null, cold_key: null, cold_stats: null }])
+    yield* events.publish(SessionV1.Event.MessageRemoved, { sessionID, messageID: ids[1].message })
+    yield* Database.withSync(database, sync => sync.transaction(tx => { ColdStorage.releaseSession(tx, target); tx.delete(SessionTable).where(eq(SessionTable.id, target)).run() }))
+    yield* maintain("cleanup")
+    expect(yield* db.select().from(ColdStorageTable).all()).toEqual([])
+    expect(yield* db.all(sql`select id from part_loc`)).toEqual([])
+    expect(yield* db.all(sql`select b from part_block`)).toEqual([])
+  }))
+  previewIt.live("reuses recoded Native and summary payloads without changing their bytes", () => Effect.gen(function* () {
+    const database = yield* Database.Service
+    const db = database.db
+    const target = SessionV2.ID.make("ses_archive_reuse")
+    const ids = ["msg_archive_reuse_a", "msg_archive_reuse_b"].map(id => SessionMessage.ID.make(id))
+    const text = "Retain the original canonical content when another owner freezes the same history.\n".repeat(4096)
+    const summary = { delta: [{ file: "archive.ts", additions: 1, deletions: 0, status: "modified" as const, patch: text }] }
+    yield* db.insert(ProjectTable).values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] }).run()
+    yield* db.insert(SessionTable).values([sessionID, target].map(id => ({ id, project_id: Project.ID.global, slug: id, directory: "/project", title: "reuse", version: "test", time_updated: 0 }))).run()
+    yield* db.insert(SessionMessageTable).values(ids.map((id, index) => ({ ...assistantRow(id, index + 1), session_id: index ? target : sessionID,
+      data: { ...assistantRow(id, index + 1).data, content: [{ type: "reasoning", id: "reason", text }] } }))).run()
+    const retain = (sync: ColdStorage.TxOrDb, id: typeof sessionID) => {
+      const payload = ColdStorage.retainSummaryPayload(sync, summary, 1)
+      ColdStorage.retainSummaryReference(sync, payload.hash, 1)
+      sync.update(SessionTable).set({ summary_ref: payload.hash, summary_cursor: "", summary_initialized: true, time_updated: 0 }).where(eq(SessionTable.id, id)).run()
+    }
+    yield* Database.withSync(database, sync => sync.transaction(tx => {
+      ColdStorage.freezeOwner(tx, { type: "session_message", id: ids[0], olderThanMs: 0 })
+      retain(tx, sessionID)
+    }))
+    yield* Effect.promise(() => ColdMaintain.maintain(database.sync, ColdMaintain.prepareMaintenance({ operation: "compress", sessionID, olderThanMs: 0, batchSize: 10 }), {
+      lease: { assertOwned() {} }, checkpoint: async () => {}, run: body => Effect.runPromise(Database.withSync(database, body)),
+    }))
+    const before = yield* db.select().from(ColdStorageTable).orderBy(ColdStorageTable.hash).all()
+    expect(before.map(row => row.codec)).toEqual(["brotli", "brotli"])
+    yield* Database.withSync(database, sync => sync.transaction(tx => {
+      ColdStorage.freezeOwner(tx, { type: "session_message", id: ids[1], olderThanMs: 0 })
+      retain(tx, target)
+      expect(ColdStorage.verify(tx, { repair: false })).toMatchObject({ corruptPayloads: 0, corruptOwners: 0, refCountMismatches: 0 })
+    }))
+    const after = yield* db.select().from(ColdStorageTable).orderBy(ColdStorageTable.hash).all()
+    expect(after.map(row => ({ hash: row.hash, payload: row.payload, refs: row.ref_count }))).toEqual(before.map(row => ({ hash: row.hash, payload: row.payload, refs: 2 })))
+    expect(yield* Database.withSync(database, sync => ColdStorage.inspectSummary(sync, after.find(row => row.kind === "session-summary")?.hash ?? ""))).toEqual(summary)
+  }))
   previewIt.effect("revalidates Native freeze snapshots before commit and keeps viewing read-only", () => Effect.gen(function* () {
     const db = (yield* Database.Service).db
     const ids = ["msg_native_prepare_a", "msg_native_prepare_b"].map(id => SessionMessage.ID.make(id))
@@ -74,7 +212,7 @@ describe("SessionProjector", () => {
     yield* db.insert(SessionMessageTable).values(ids.map((id, index) => ({ ...assistantRow(id, index + 1), data: { ...assistantRow(id, index + 1).data, content: body } }))).run()
     const encode = (batch: ReturnType<typeof ColdStore.maintenance.prepareFreezeBatch>) => batch.chunks.map(chunk => {
       const pack = ColdCodec.packEnvelope(chunk.owner, chunk.items.map(item => item.entry))
-      return { hash: pack.hash, raw: pack.raw, payload: ColdCodec.compress(pack.raw), slots: [...pack.keys].map(([key, slot]) => [key, slot.toString("hex")] as const) }
+      return { hash: pack.hash, codec: "zstd" as const, raw: pack.raw, payload: ColdCodec.compress(pack.raw), slots: [...pack.keys].map(([key, slot]) => [key, slot.toString("hex")] as const) }
     })
     yield* Database.withSync({ db, sync: db.sync }, sync => {
       const request = { sessionID, olderThanMs: 0, batchSize: 10 }
@@ -248,8 +386,8 @@ describe("SessionProjector", () => {
       const compressed = yield* Effect.promise(() => ColdMaintain.maintain(db.sync, ColdMaintain.prepareMaintenance({
         operation: "compress", sessionID, olderThanMs: 30 * 24 * 60 * 60 * 1000, batchSize: 1,
       }), runtime))
-      expect(compressed).toMatchObject({ type: "task", task: { status: "completed", processed: 3, skipped: 2,
-        cursor: { stage: "payload" } } })
+      expect(compressed).toMatchObject({ type: "task", task: { status: "completed", processed: 4, skipped: 2,
+        cursor: { stage: "archive-part" } } })
       if (compressed.type !== "task") return yield* Effect.die("Missing maintenance task")
       expect(ColdMaintain.parseMaintenanceTask(compressed.task)).toEqual(compressed.task)
       expect((yield* db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, oldID)).get())?.cold_ref).toBeTruthy()
@@ -384,6 +522,7 @@ describe("SessionProjector", () => {
       // 全行比较同时锁定seq、时间、正文及ref/key/stats清理，不靠删断言掩盖格式差异。
       expect(yield* db.select().from(SessionMessageTable).where(inArray(SessionMessageTable.id, [oldID, hiddenID])).orderBy(SessionMessageTable.seq).all()).toEqual(originals)
       expect(yield* db.select().from(ColdStorageTable).all()).toEqual([])
+      return undefined
     }),
   )
   previewIt.effect("reads complete legacy turns without populating the request ledger", () =>
@@ -415,6 +554,11 @@ describe("SessionProjector", () => {
       } })
       const usage = SessionRequestUsage.make(db)
       expect(yield* db.select().from(RequestUsageTable).all()).toEqual([])
+      yield* Effect.promise(() => ColdMaintain.maintain(db.sync, ColdMaintain.prepareMaintenance({
+        operation: "compress", sessionID, olderThanMs: 0, batchSize: 10,
+      }), { lease: { assertOwned() {} }, checkpoint: async () => {},
+        run: body => Effect.runPromise(Database.withSync({ db, sync: db.sync }, body)),
+      }))
       const full = yield* usage.get({ sessionID, requestID })
       expect(full).toMatchObject({ source: "unknown", status: "completed", assistantCount: 2, stepCount: 3, cost: 0.33,
         tokens: { input: 377, output: 71, reasoning: 18, cache: { read: 98, write: 122 }, total: 686 }, time: { completed: 4 } })
@@ -422,6 +566,12 @@ describe("SessionProjector", () => {
       expect(details.map(item => item.assistantMessageID).sort()).toEqual([first, last].sort())
       expect(details.find(item => item.assistantMessageID === first)).toMatchObject({ stepCount: 2, cost: 0.3, tokens: { input: 300 } })
       expect(details.find(item => item.assistantMessageID === last)).toMatchObject({ stepCount: 1, cost: 0.03, tokens: { input: 77 } })
+      const totals = yield* db.select({ input: SessionTable.tokens_input }).from(SessionTable).where(eq(SessionTable.id, sessionID)).get()
+      yield* events.publish(SessionV1.Event.PartUpdated, { sessionID, time: 9, part: {
+        id: SessionV1.PartID.make("prt_legacy_1"), sessionID, messageID: first, type: "step-finish", reason: "stop", cost: 0.1,
+        tokens: { input: 100, output: 20, reasoning: 5, cache: { read: 30, write: 40 } },
+      } })
+      expect(yield* db.select({ input: SessionTable.tokens_input }).from(SessionTable).where(eq(SessionTable.id, sessionID)).get()).toEqual(totals)
       // 查询不补写账本，重复调用不会修改Session费用或消息；真正缺失仍返回undefined。
       expect(yield* usage.get({ sessionID, requestID })).toEqual(full)
       expect(yield* db.select().from(RequestUsageTable).all()).toEqual([])
@@ -982,7 +1132,23 @@ describe("SessionProjector", () => {
       yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID, info: prior })
       yield* events.publish(SessionV1.Event.PartUpdated, { sessionID, part: { ...finish, id: SessionV1.PartID.ascending(), messageID: prior.id, tokens: prior.tokens },
         time: 11 })
+      const reasoningID = SessionV1.PartID.ascending()
+      yield* events.publish(SessionV1.Event.PartUpdated, { sessionID, time: 11, part: { id: reasoningID, sessionID,
+        messageID: prior.id, type: "reasoning", text: "later generation", time: { start: 10, end: 11 } } })
+      const db = (yield* Database.Service).db
+      yield* Effect.promise(() => ColdMaintain.maintain(db.sync, ColdMaintain.prepareMaintenance({
+        operation: "compress", sessionID, olderThanMs: 0, batchSize: 100,
+      }), { lease: { assertOwned() {} }, checkpoint: async task => {
+        if (task.cursor && "stage" in task.cursor && task.cursor.stage === "archive-part" && task.cursor.lastID === "") await Effect.runPromise(events.publish(SessionV1.Event.PartUpdated, { sessionID, time: 11, part: { id: SessionV1.PartID.ascending(), sessionID, messageID: prior.id,
+          type: "tool", tool: "read", callID: "execute-child", metadata: { executeParent: "execute" },
+          state: { status: "completed", input: {}, output: "", title: "child", metadata: {}, time: { start: 10, end: 11 } } } }))
+      }, run: body => Effect.runPromise(Database.withSync({ db, sync: db.sync }, body)),
+      }))
       const next = { ...legacy, id: SessionV1.MessageID.ascending(), tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 12 } }
+      yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID, info: { ...prior, time: { created: 10 } } })
+      expect((yield* sessions.get(sessionID)).request?.stepInput).toBe(0)
+      yield* events.publish(SessionV1.Event.PartRemoved, { sessionID, messageID: prior.id, partID: reasoningID })
+      expect((yield* sessions.get(sessionID)).request?.stepInput).toBe(28)
       yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID, info: next })
       // 新助手无 parts 时也必须得到上一轮 36，不能借用其他请求或全部轮次。
       expect((yield* sessions.get(sessionID)).request).toMatchObject({
