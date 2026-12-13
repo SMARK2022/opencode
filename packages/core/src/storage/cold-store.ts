@@ -3127,7 +3127,8 @@ const partWhere = (scope: PartScope) => and(
   scope.messageIDs && sql`part.message_id in ${memberList(scope.messageIDs)}`,
 ) ?? sql`1`
 const memberList = (ids: readonly (string | number)[] | SQL) => ids instanceof SQL ? ids : sql`(select value from json_each(${JSON.stringify(ids)}))`
-const blockRows = (kind: "part" | "event") => sql`jsonb_each(jsonb(CAST(archive_decode(a.payload, a.raw_bytes, ${sql.raw(`'${kind}'`)}) AS TEXT)), '$.rows') j`
+const frameRows = (raw: SQL | Buffer) => sql`json_each(CAST(${raw} AS TEXT), '$.rows') j`
+const blockRows = (kind: "part" | "event") => frameRows(sql`archive_decode(a.payload, a.raw_bytes, ${sql.raw(`'${kind}'`)})`)
 const eventRows = sql`select j.value ->> '$[0]' id, j.value ->> '$[1]' aggregate_id, j.value ->> '$[2]' seq,
   j.value ->> '$[3]' type, j.value ->> '$[4]' data
   from event_block a cross join ${blockRows("event")}`
@@ -3288,7 +3289,7 @@ export const Archive = {
           const directory = db.all<{ live: number; duplicates: number }>(sql`
             select count(distinct l.id) live, count(*) - count(distinct l.id) + count(distinct hot.id) +
               coalesce(sum(${kind === "part" ? sql`l.parent is not (select parent from part_link where b = l.b and message_id = j.value ->> '$[1]')` : sql`0`}), 0) duplicates
-            from jsonb_each(jsonb(CAST(${frame.raw} AS TEXT)), '$.rows') j
+            from ${frameRows(frame.raw)}
             cross join ${sql.identifier(`${kind}_loc`)} l on l.id = j.value ->> '$[0]' and l.b = ${block.b}
             left join ${sql.identifier(kind)} hot on hot.id = l.id`)[0]
           live += directory.live
