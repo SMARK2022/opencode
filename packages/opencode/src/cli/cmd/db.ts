@@ -259,6 +259,13 @@ function renderCompressionStart() {
 }
 
 // #549：帧时钟驱动 pulse——online 硬 ~10fps 与 durable counter 解耦；rate 只取变化的 durable 快照。
+const labels: Record<string, string> = {
+  owner: "1/4 Scanning cold data",
+  payload: "2/4 Compressing payloads",
+  "archive-event": "3/4 Archiving events",
+  "archive-part": "4/4 Archiving parts",
+}
+
 function compressionProgress(startedAt: number) {
   let visible = false
   let latest: ColdMaintain.MaintenanceTask | undefined
@@ -267,6 +274,13 @@ function compressionProgress(startedAt: number) {
   let phase: { stage: string; at: number; done: number } | undefined
   let displayRatio = 0
   let paintedAt = startedAt
+  function timing(eta = "") {
+    const status = latest?.progress
+    if (!status || latest?.status === "completed") return ""
+    if (status.total && status.done >= status.total) return "  Finalizing stage"
+    return eta || "  Stage ETA calculating"
+  }
+
   renderCompressionStart()
   const paint = () => {
     if (!latest) return
@@ -279,11 +293,11 @@ function compressionProgress(startedAt: number) {
     const elapsedText = duration(elapsed).padStart(8)
     // 有总量估算时显示真实百分比与 ETA；老旧任务记录没有 progress 字段，回退脉冲动画。
     const progress = latest.progress
+    const stage = progress ? labels[progress.stage] : ""
     // running 的零总量继续 pulse；completed 即使零候选也必须能由 finish 补齐 100%。
     if (progress && (progress.total > 0 || latest.status === "completed")) {
       const actual = progress.total > 0 ? Math.min(1, progress.done / progress.total) : 0
-      // 视觉值最多比 durable 进度前瞻 5 个百分点，非 completed 永远不满 100%。
-      const target = latest.status === "completed" ? 1 : Math.min(0.99, actual + 0.05)
+      const target = latest.status === "completed" ? 1 : Math.min(0.99, actual)
       const remaining = target - displayRatio
       // 长同步帧也只推进一个视觉帧步长，避免恢复绘制时按数秒墙钟一次追满。
       const step = 1 - Math.exp(-Math.min(PROGRESS_FRAME_MS, now - paintedAt) / PROGRESS_SMOOTHING_MS)
@@ -294,15 +308,13 @@ function compressionProgress(startedAt: number) {
       const percent = `${(displayRatio * 100).toFixed(1)}%`.padStart(6)
       // 阶段切换和恢复有不同的计数起点，ETA 只使用本观察阶段实际完成的增量。
       const advanced = phase ? progress.done - phase.done : 0
-      // 尚无完成增量时只显示elapsed，避免把第一帧停顿解释成零剩余时间。
       const eta =
         phase && advanced > 0
           ? `  ETA ~${duration(((now - phase.at) * Math.max(0, progress.total - progress.done)) / advanced)}`
           : ""
-      const stage = progress.stage === "payload" ? "Compressing payloads" : "Scanning cold data"
       // 定宽字段 + EL，防止 rate/耗时变短后留下上一帧残影。
       process.stderr.write(
-        `\r  ${stage} ${UI.Style.TEXT_HIGHLIGHT}[${bar}]${UI.Style.TEXT_NORMAL} ${percent}  ${rateText}  elapsed ${elapsedText}${eta}\x1b[K`,
+        `\r  ${stage} ${UI.Style.TEXT_HIGHLIGHT}[${bar}]${UI.Style.TEXT_NORMAL} ${percent}  ${rateText}  elapsed ${elapsedText}${timing(eta)}\x1b[K`,
       )
       return
     }
@@ -310,7 +322,7 @@ function compressionProgress(startedAt: number) {
     const offset = Math.floor(elapsed / PROGRESS_FRAME_MS) % 15
     const pulse = `${"·".repeat(offset)}${"█".repeat(6)}${"·".repeat(14 - offset)}`
     process.stderr.write(
-      `\r  ${UI.Style.TEXT_HIGHLIGHT}[${pulse}]${UI.Style.TEXT_NORMAL}  ${owners} owners  ${rateText}  elapsed ${elapsedText}\x1b[K`,
+      `\r  ${stage}${timing()}  ${UI.Style.TEXT_HIGHLIGHT}[${pulse}]${UI.Style.TEXT_NORMAL}  ${owners} owners  ${rateText}  elapsed ${elapsedText}\x1b[K`,
     )
   }
   // 刷新与任务采样解耦；同步SQLite阶段结束后，事件循环继续绘制最新快照。
@@ -320,6 +332,7 @@ function compressionProgress(startedAt: number) {
       const now = performance.now()
       if (task.progress && phase?.stage !== task.progress.stage) {
         phase = { stage: task.progress.stage, at: now, done: task.progress.done }
+        previous = undefined
         // owners 与 packs 分母不同；满量 running 首帧也受非终态上限约束，不能先 100% 再回退。
         const actual = task.progress.total > 0 ? Math.min(1, task.progress.done / task.progress.total) : 0
         displayRatio = Math.min(actual, task.status === "completed" ? 1 : 0.99)
@@ -462,7 +475,6 @@ function taskResult(value: unknown) {
   return ColdMaintain.parseMaintenanceTask(value.task)
 }
 
-// #535：vacuum 的 page counts 保持原协议；pageSize 由紧邻执行前的 StatusReport 提供。
 function vacuumResult(value: unknown) {
   // page counts 是 vacuum 的唯一物理结果来源，缺失或负值不能被 renderer 当作可回收空间。
   if (
@@ -479,7 +491,7 @@ function vacuumResult(value: unknown) {
   return value as { type: "vacuum"; pagesBefore: number; pagesAfter: number }
 }
 
-async function warnVacuumSpace(report: ColdStorage.StatusReport) {
+async function warnVacuumSpace(report: ReturnType<typeof ColdMaintain.pages>) {
   const dbPath = Database.path()
   if (dbPath === ":memory:") return false
   const disk = await fs.statfs(dbPath)
@@ -642,7 +654,7 @@ async function executeCompression(
     // 显式 machine 组合只打印一个最终 JSON；两个既有 operation 仍各自拥有数据库语义。
     const compressed = await executeMaintenance(db, input.request, { output: false, lock: null })
     const task = taskResult(compressed.result)
-    const report = await Effect.runPromise(Database.withSync(db, ColdMaintain.status))
+    const report = await readPages(db)
     // #549：低于噪声地板时不跑 SQL VACUUM，但保持 compress-vacuum 复合 shape（pageCount 自报）。
     // pagesBefore==pagesAfter 表示逻辑跳过而非 vacuum 失败，脚本仍可解析同一 type。
     if (freelistMetrics(report).reusable < RECLAIM_NOISE_BYTES) {
@@ -671,7 +683,7 @@ async function executeCompression(
       UI.println("  Stop the daemon and run: opencode db vacuum --yes")
       return
     }
-    const report = await Effect.runPromise(Database.withSync(db, ColdMaintain.status))
+    const report = await readPages(db)
     const { reusable } = freelistMetrics(report)
     // #549：completed task 只证明 logical compression；PROMPT 门槛过滤几 KB～小 freelist 噪声。
     if (!reclaimPrompt(report)) return
@@ -871,6 +883,15 @@ const CleanupCommand = effectCmd({
   }),
 })
 
+async function readPages(db: Database.Interface, lock?: ServerLock.ServerLock | null) {
+  if (!lock) return Effect.runPromise(Database.withSync(db, ColdMaintain.pages))
+  return daemonRequest(lock, ServerLock.CONTROL_MAINTENANCE_PATH, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ operation: "status", pagesOnly: true }),
+  }, false).then(parseStatus)
+}
+
 // vacuum 是不可 resume 的 SQLite 原子操作，必须显式 --yes 并持有 maintenance lease。
 // pages before/after 是唯一物理文件收益口径，不与 cold payload compressedBytes 混用。
 const VacuumCommand = effectCmd({
@@ -883,16 +904,13 @@ const VacuumCommand = effectCmd({
     const db = yield* maintenanceDB()
     yield* Effect.promise(async () => {
       if (!args.yes) throw new ColdStorage.ValidationError({ message: "vacuum requires --yes" })
-      // #535：machine 域保持原单 JSON；human 域先取 StatusReport 供 pageSize，再渲染页面前后。
       if (!interactive(args.json)) {
         await executeMaintenance(db, { operation: "vacuum", confirm: true })
         return
       }
       const lock = await liveDaemon()
       // pageSize 必须来自执行前的同一数据库；执行后再读会把 vacuum 后的 page_count 当基准。
-      const report = lock
-        ? parseStatus(await daemonRequest(lock, ServerLock.CONTROL_MAINTENANCE_PATH, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ operation: "status" }) }, false))
-        : await Effect.runPromise(Database.withSync(db, ColdMaintain.status))
+      const report = await readPages(db, lock)
       // #549：human freelist=0 不跑 VACUUM；machine 路径仍走上方 executeMaintenance。
       if (freelistMetrics(report).reusable === 0) {
         UI.println(`${UI.Style.TEXT_DIM}○ No reusable pages to reclaim.${UI.Style.TEXT_NORMAL}`)

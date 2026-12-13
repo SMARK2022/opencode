@@ -294,6 +294,36 @@ describe("database maintenance CLI", () => {
     expect(selected).toEqual(["run"])
     expect(parsed.message).toEqual(["db", "status"])
   })
+  test("archives and reclaims by session", async () => {
+    await using tmp = await tmpdir({ init: seedMalformedToolInput })
+    await seedColdParts(tmp.path, 32)
+    const env = isolatedEnv(tmp.path)
+    const db = new SQLite(env.OPENCODE_DB)
+    db.exec(`update message set data='{"role":"assistant","time":{"completed":2}}'
+      where id = 'msg_cli_progress';
+      insert into event_sequence (aggregate_id, seq) values ('ses_cli_progress',31);
+      insert into event select id,session_id,row_number() over(order by id)-1,
+        'message.part.updated.1',data from part where session_id='ses_cli_progress'`)
+    db.close()
+    const args = ["db", "compress", "--session", "ses_cli_progress",
+      "--batch-size", "1", "--vacuum", "--yes"]
+    const run = async (command: string[]) => {
+      const cli = runPty(command, env)
+      expect(await waitForExit(cli.proc, cli.exited)).toBe(0)
+      return cli.output()
+    }
+    const output = await run(args)
+    expect(output).toMatch(/3\/4 Archiving events(?:(?![1-4]\/4)[^\r\n])*ETA ~\d/)
+    expect(output).toMatch(/4\/4 Archiving parts(?:(?![1-4]\/4)[^\r\n])*ETA ~\d/)
+    expect(output).toMatch(/4\/4 Archiving parts(?:(?![1-4]\/4)[^\r\n])*Finalizing stage/)
+    for (const text of [output, await run(args)]) {
+      const last = text.split("4/4 Archiving parts").at(-1)?.split("Compression completed")[0]
+      expect(last).toMatch(/^(?![\s\S]*(?:ETA|Finalizing))[\s\S]*100\.0%/)
+    }
+    await run(["db", "vacuum", "--yes"])
+    expect((await runCli(tmp.path, [...args, "--json"])).exitCode).toBe(0)
+  }, 60_000)
+
   // 通过真实终端观察提交进度，百分比和ETA分别验证可见的完成度与剩余时间提示。
   ptyInteractive("reports committed compression progress in an interactive terminal", async () => {
     await using tmp = await tmpdir({ init: seedColdParts })

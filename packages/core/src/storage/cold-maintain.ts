@@ -25,6 +25,7 @@ import {
   type CleanupReport,
   verify,
   cleanup,
+  pages,
   status,
   type EntryLocation,
   type PreparedRepack,
@@ -43,7 +44,7 @@ const MAX_BATCH_SIZE = 5000
 export type MaintenanceRequest =
   | { operation: "compress"; sessionID?: SessionID; olderThanMs: number; batchSize: number; recompress?: boolean }
   | { operation: "expand"; sessionID?: SessionID; all: boolean; batchSize: number }
-  | { operation: "status" }
+  | { operation: "status"; pagesOnly?: boolean }
   | { operation: "verify"; repair: boolean; repairToolInput?: boolean; batchSize: number }
   | { operation: "cleanup"; delete: boolean; batchSize: number }
   | { operation: "vacuum"; confirm: boolean }
@@ -103,7 +104,7 @@ export type MaintenanceRuntime = {
 // vacuum 只返回 page 数，不创建伪 cursor；其他写操作都返回持久 task record。
 export type MaintenanceResult =
   | { type: "task"; task: MaintenanceTask }
-  | { type: "status"; report: StatusReport }
+  | { type: "status"; report: StatusReport | ReturnType<typeof pages> }
   | { type: "verify"; report: VerifyReport }
   | { type: "cleanup"; report: CleanupReport }
   | { type: "vacuum"; pagesBefore: number; pagesAfter: number }
@@ -203,7 +204,7 @@ export function parseMaintenanceRequest(input: unknown): MaintenanceRequest {
     case "expand":
       return { operation: "expand", ...(sessionID ? { sessionID } : {}), all: input.all === true, batchSize }
     case "status":
-      return { operation: "status" }
+      return { operation: "status", pagesOnly: input.pagesOnly === true }
     case "verify":
       return {
         operation: "verify",
@@ -501,7 +502,12 @@ export async function maintain(
   // daemon 与 offline CLI 共用此执行器，channel 差异只存在于外层锁和结果传输。
   const run = runtime.run ?? (async <A>(body: () => A) => body())
   if (prepared.type === "immediate") return run(() => {
-    if (prepared.request.operation === "status") return { type: "status", report: status(db) }
+    if (prepared.request.operation === "status") {
+      const report = prepared.request.pagesOnly
+        ? pages(db)
+        : status(db)
+      return { type: "status", report }
+    }
     if (prepared.request.operation === "verify") return { type: "verify", report: verify(db, prepared.request) }
     if (prepared.request.operation === "cleanup") return { type: "cleanup", report: cleanup(db, prepared.request) }
     if (prepared.request.operation !== "vacuum") {
@@ -522,7 +528,11 @@ export async function maintain(
   const request = preparedTask.request
   if (!runtime.lease) throw new ValidationError({ message: "task-backed maintenance requires a lease" })
   runtime.lease.assertOwned()
-  const checkpoint = async () => {
+  const checkpoint = async (start = false) => {
+    const cursor = task.cursor
+    const stage = cursor && "stage" in cursor ? cursor.stage : "owner"
+    if (request.operation === "compress" && (start || task.progress?.stage !== stage))
+      task.progress = { stage, done: 0, total: 0 }
     task.updatedAt = Date.now()
     // callback 只在 DB commit 后通知控制层，外部进度不能领先持久 owner 状态。
     // 回调可保留自己的快照，后续游标推进不会改动它已接收的数据。
@@ -537,7 +547,7 @@ export async function maintain(
   task.status = "running"
   // resume 开始后旧 interrupted error 不再描述当前 attempt；新失败会在 catch 中重新持久化真实原因。
   delete task.error
-  await checkpoint()
+  await checkpoint(true)
 
   const encoder = createPackEncoder()
   try {
@@ -566,6 +576,7 @@ export async function maintain(
       const cursor = task.cursor
       ownerTotal = await run(() => store.countOwnerCandidates(db, request, cursor))
       task.progress = { stage: "owner", done: 0, total: ownerTotal }
+      if (request.operation === "compress") await checkpoint()
     }
     let payloadTotal = 0
     let payloadDone = 0
@@ -573,15 +584,10 @@ export async function maintain(
     // 该预算只计源字节，owner快照和JSON对象另占内存，最终验收同时记录RSS。
     const queue: Array<{ count: number; bytes: number; prepared: Promise<PreparedRepack> }> = []
     const archiving = (cursor: MaintenanceCursor | undefined) => cursor !== undefined && "stage" in cursor && cursor.stage !== "payload"
+    const payload = (c: MaintenanceCursor | undefined) =>
+      !!c && "stage" in c && c.stage === "payload"
     while (!done && !archiving(task.cursor) && !stopped()) {
-      if (request.operation === "compress" && task.cursor && "stage" in task.cursor) {
-        const cursor = task.cursor
-        if (!packs) {
-          packs = await run(() => store.repackCandidates(db, request, cursor.lastHash))
-          // 恢复重打包需要内容去重索引；原位帧重压缩沿用现有身份与引用。
-          if (cursor.lastHash && packs.some((pack) => pack.repack)) await run(() => store.restoreRepackIndex(db, known))
-        }
-        if (payloadTotal === 0) payloadTotal = packs.length
+      if (request.operation === "compress" && packs) {
         while (packs.length && queue.length < 4) {
           // 队列容量按源raw字节计算，压缩率高的包也占用其真实解压预算。
           const buffered = queue.reduce((sum, item) => sum + item.bytes, 0)
@@ -621,10 +627,12 @@ export async function maintain(
           payloadDone += pending.count
         }
         task.progress = { stage: "payload", done: payloadDone, total: payloadTotal }
-      } else if (request.operation === "compress" || request.operation === "expand") {
+      } else if (
+        (request.operation === "compress" || request.operation === "expand") &&
+        task.cursor && "owner" in task.cursor
+      ) {
         const cold = request.operation === "expand"
         const cursor = task.cursor
-        if (!cursor || !("owner" in cursor)) throw new ValidationError({ message: "Invalid owner maintenance cursor" })
         const batch = request.operation === "compress" ? await run(() => store.prepareFreezeBatch(db, request, cursor)) : undefined
         // 存储快照与编码之间释放写锁；Promise.all 接管各 chunk 的失败，整批成功才进入提交。
         const packs = batch
@@ -661,6 +669,13 @@ export async function maintain(
               total: ownerTotal,
             }
         }
+      } else if (request.operation === "compress" && payload(task.cursor)) {
+        const cursor = task.cursor
+        packs = await run(() => store.repackCandidates(db, request, cursor.lastHash))
+        payloadTotal = packs.length
+        task.progress = { stage: "payload", done: 0, total: payloadTotal }
+        if (cursor.lastHash && packs.some((pack) => pack.repack))
+          await run(() => store.restoreRepackIndex(db, known))
       } else if (request.operation === "cleanup") {
         // cleanup 只处理真实 orphan；完整 verify/repair 已在上方单一权威快照完成。
         const cursor = task.cursor
@@ -684,16 +699,51 @@ export async function maintain(
       await checkpoint()
     }
     if (request.operation === "compress") {
+      type Batch = ReturnType<typeof store.prepareArchive>
+      const pending: Parameters<typeof store.prepareArchive>[3] = []
+      const encode = (batch: Batch) =>
+        Promise.allSettled(batch.groups.map(input => encoder.call("archive", input)))
+      const fifo: { batch: Batch; ready: ReturnType<typeof encode> }[] = []
+      let ahead: ArchiveCursor | undefined
+      let progress: NonNullable<MaintenanceTask["progress"]>
+      let drain = false
+      const canFill = () => !drain && fifo.length < 4
+      const fill = async (cursor: ArchiveCursor) => {
+        const batch = await run(() =>
+          store.prepareArchive(db, request, cursor, pending, fifo.length > 0),
+        )
+        ahead = batch.next
+        drain = batch.done || batch.exclusive || !batch.rows.length
+        if (batch.rows.length || !pending.length)
+          fifo.push({ batch, ready: encode(batch) })
+        return true
+      }
       const archive = Effect.promise(async () => {
         const cursor = task.cursor
         if (!archiving(cursor) || stopped()) return false
-        task.progress = { stage: cursor.stage, done: 0, total: 0 }
-        const batch = await run(() => store.prepareArchive(db, request, cursor))
-        const encoded = await Promise.all(batch.groups.map(input => encoder.call("archive", input)))
+        if (!ahead) {
+          const total = await run(() => store.archiveTotal(db, request, cursor))
+          progress = { stage: cursor.stage, done: 0, total }
+          task.progress = progress
+          await checkpoint()
+          ahead = cursor
+        }
+        if (canFill()) return fill(ahead)
+        const [{ batch, ready }] = fifo.splice(0, 1)
+        const encoded = (await ready).map(result => {
+          if (result.status === "rejected") throw result.reason
+          return result.value
+        })
         if (stopped()) return false
-        const outcome = await run(() => store.commitArchive(db, batch, encoded))
+        const outcome = batch.rows.length
+          ? await run(() => store.commitArchive(db, batch, encoded))
+          : { processed: 0, skipped: 0, rawBytes: 0, compressedBytes: 0 }
         task.cursor = batch.next
         ;(["processed", "skipped", "rawBytes", "compressedBytes"] as const).forEach(key => { task[key] += outcome[key] })
+        progress.done = batch.done ? progress.total
+          : progress.done + batch.scanned
+        if (!fifo.length) drain = false
+        if (cursor.stage !== batch.next.stage) ahead = undefined
         await checkpoint()
         done = batch.done
         return !done
@@ -717,5 +767,5 @@ export async function maintain(
   }
 }
 
-export { status } from "./cold-store"
+export { pages, status } from "./cold-store"
 export * as ColdMaintain from "./cold-maintain"

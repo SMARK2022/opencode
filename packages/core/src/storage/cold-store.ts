@@ -251,7 +251,11 @@ function eligibility(db: TxOrDb, sessionID: SessionID, now: number, rootOlderTha
     .from(SessionTable)
     .where(eq(SessionTable.id, sessionID))
     .get()
-  if (!session) return
+  if (!session) return undefined
+  const aged = () => session.parentID
+    ? (lastMessageCreated(db, sessionID) ?? Infinity) <= now - SUBAGENT_IDLE_MS
+    : session.updated <= now - rootOlderThanMs
+  if (aged()) return { aged: true } as const
   const nativeBoundarySeq = db.select({ seq: SessionMessageTable.seq }).from(SessionMessageTable)
     .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "compaction")))
     .orderBy(desc(SessionMessageTable.seq)).limit(1).get()?.seq
@@ -275,15 +279,8 @@ function eligibility(db: TxOrDb, sessionID: SessionID, now: number, rootOlderTha
       .all()
       .map((row) => [row.id, row.time] as const),
   )
-  // parent_id 是 task/subagent 权威分类；fork 无 parent，走 root 时钟，禁止用标题匹配。
-  const aged = session.parentID
-    ? (() => {
-        const last = lastMessageCreated(db, sessionID)
-        return last !== null && last <= now - SUBAGENT_IDLE_MS
-      })()
-    : session.updated <= now - rootOlderThanMs
   return {
-    aged,
+    aged: false as const,
     completed: session.parentID ? completedReviewMessages(db, sessionID) : new Set<string>(),
     nativeCompleted: session.parentID ? completedNativeReviewMessages(db, sessionID) : new Set<number>(),
     nativeBoundarySeq,
@@ -299,10 +296,8 @@ function eligibility(db: TxOrDb, sessionID: SessionID, now: number, rootOlderTha
 // marker、summary 与 tail 即使通过 age/boundary，仍必须通过 extraction 白名单才能真正冻结。
 function eligible(state: ReturnType<typeof eligibility>, messageID: string, markerPart = false) {
   if (!state) return false
-  if (state.completed.has(messageID)) return true
-  if (!state.aged && ((markerPart && messageID === state.markerID) || (!markerPart && messageID === state.summaryID)))
-    return false
-  if (state.aged) return true
+  if (state.aged || state.completed.has(messageID)) return true
+  if (messageID === (markerPart ? state.markerID : state.summaryID)) return false
   const ownerTime = state.messageTimes.get(messageID)
   if (ownerTime === undefined || state.boundary === undefined) return false
   // 同时间 ID 必须按 SQLite BINARY 的 UTF-8 bytes 比较，不能把 caller ID 字典序当作 chronology。
@@ -400,18 +395,16 @@ function packKeyStats(db: TxOrDb, hashes: string[]) {
       .all()) {
       if (row.hash) result.set(row.hash, row.keys)
     }
-    for (const row of db
+    if (!offset) db
       .select({
         hash: PartTable.cold_ref,
         keys: sql<number>`count(distinct ${PartTable.cold_key})`,
       })
-      .from(Archive.parts({ hashes: batch }))
-      .where(inArray(PartTable.cold_ref, batch))
+      .from(Archive.parts({ hashes }))
       .groupBy(PartTable.cold_ref)
-      .all()) {
-      // 正常 kind 下同一 hash 只会出现在 message 或 part 一侧；相加仅防御异常双引用。
-      if (row.hash) result.set(row.hash, (result.get(row.hash) ?? 0) + row.keys)
-    }
+      .all().forEach(row => {
+        if (row.hash) result.set(row.hash, (result.get(row.hash) ?? 0) + row.keys)
+      })
     for (const row of db.select({ hash: SessionMessageTable.cold_ref, keys: sql<number>`count(distinct ${SessionMessageTable.cold_key})` }).from(SessionMessageTable)
       .where(inArray(SessionMessageTable.cold_ref, batch)).groupBy(SessionMessageTable.cold_ref).all()) {
       if (row.hash) result.set(row.hash, (result.get(row.hash) ?? 0) + row.keys)
@@ -2895,82 +2888,160 @@ export type ArchiveCursor =
 const archiveAge = (olderThanMs: number) => sql`(${olderThanMs} = 0 or case when s.parent_id is null then s.time_updated <= ${Date.now() - olderThanMs}
   else (select max(time_created) from message where session_id = s.id) <= ${Date.now() - SUBAGENT_IDLE_MS} end)`
 
-function archiveParts(db: TxOrDb, request: { sessionID?: SessionID; olderThanMs: number; batchSize: number }, lastID: string) {
-  const candidates = db.select({ id: PartTable.id, bytes: sql<number>`length(cast(${PartTable.data} as blob)) + coalesce(length(${PartTable.cold_stats}), 0) + 256` }).from(Archive.physicalParts)
-    .innerJoin(MessageTable, eq(MessageTable.id, PartTable.message_id))
-    .innerJoin(sql`session s`, sql`s.id = ${PartTable.session_id}`)
-    .where(and(sql`${PartTable.id} > ${lastID}`, request.sessionID ? eq(PartTable.session_id, request.sessionID) : undefined,
-      eq(PartTable.session_id, MessageTable.session_id), archiveAge(request.olderThanMs),
-      sql`json_extract(${MessageTable.data}, '$.role') = 'assistant' and json_type(${MessageTable.data}, '$.time.completed') is not null`,
+const partSize = sql<number>`length(cast(data as blob)) + coalesce(length(cold_stats),0) + 256`
+type Candidate = { id: string; seq?: number; bytes: number }
+type ArchiveRequest = {
+  sessionID?: SessionID
+  olderThanMs: number
+  batchSize: number
+}
+
+function partFilter({ sessionID, olderThanMs }: ArchiveRequest) {
+  return and(
+    sessionID ? eq(PartTable.session_id, sessionID) : undefined,
+    sql`(select 1 from session s where s.id = part.session_id
+      and ${archiveAge(olderThanMs)} limit 1)`,
+    sql`(select 1 from message m where m.id = part.message_id
+      and m.session_id = part.session_id
+      and json_extract(m.data, '$.role') = 'assistant'
+      and json_type(m.data, '$.time.completed') is not null limit 1)`,
       sql`(json_extract(${PartTable.data}, '$.type') in ('reasoning', 'step-start') or
         (json_extract(${PartTable.data}, '$.type') = 'tool' and json_extract(${PartTable.data}, '$.state.status') in ('completed', 'error')
-          and coalesce(json_type(${PartTable.data}, '$.metadata.executeParent'), '') != 'text'))`))
-    .orderBy(PartTable.id).limit(request.batchSize).all()
-  return db.select().from(Archive.physicalParts).where(inArray(PartTable.id, archiveWindow(candidates))).orderBy(PartTable.id).all()
+          and coalesce(json_type(data, '$.metadata.executeParent'), '') != 'text'))`,
+  )
+}
+
+function archiveParts(db: TxOrDb, scope: SQL) {
+  return db.select().from(physicalParts)
+    .where(scope).orderBy(PartTable.id).all()
     .map(row => [row.id, row.message_id, row.session_id, row.time_created, row.time_updated, row.data,
       row.cold_ref, row.cold_key?.toString("hex") ?? null, row.cold_stats] as const)
 }
 
-function archiveWindow<Row extends { id: string; bytes: number }>(rows: Row[]): Row["id"][] {
+function archiveWindow<Row>(
+  pending: Candidate[],
+  busy: boolean,
+  size: SQL,
+  load: () => Candidate[],
+  read: (scope: SQL, cached: boolean) => Row[],
+): { rows: Row[]; exclusive: boolean; match: SQL } {
+  const cached = pending.length > 0
+  if (!cached) pending.push(...load())
   let bytes = 0
-  return rows.filter((row, index) => {
+  const end = pending.findIndex((row, i) => {
     bytes += row.bytes
-    return bytes <= 8 * 1024 * 1024 || index === 0
-  }).map(row => row.id)
+    return bytes > LIMIT && (i > 0 || busy)
+  })
+  const page = pending.splice(0, end < 0 ? pending.length : end)
+  if (!page.length) return { rows: [], exclusive: false, match: sql`0` }
+  const seq = page[0].seq === undefined ? sql`0` : sql`seq`
+  const match = sql`(id, ${size}, ${seq}) in (
+    select value ->> 'id', value ->> 'bytes', coalesce(value ->> 'seq', 0)
+    from json_each(${JSON.stringify(page)}))`
+  const rows = read(cached ? match : sql`id in ${memberList(page.map(row => row.id))}`, cached)
+  if (!cached || rows.length === page.length)
+    return { rows, match, exclusive: page[0].bytes > LIMIT }
+  pending.length = 0
+  return archiveWindow(pending, busy, size, load, read)
 }
 
 const eventTuple = (row: typeof EventTable.$inferSelect) => [row.id, row.aggregate_id, row.seq, row.type, row.data] as const
 
 function archiveChunks<Row, Kind extends "part" | "event">(kind: Kind, rows: Row[], classify: (row: Row) => { sid: string; target: number }) {
+  const snapshots = new Map<unknown, string>()
   const groups: Array<{ kind: Kind; sid: string; bytes: number; rows: Row[] }> = []
   for (const row of rows) {
     const item = classify(row)
-    const bytes = Buffer.byteLength(JSON.stringify(row)) + 1
+    const snapshot = JSON.stringify(row)
+    snapshots.set(row, snapshot)
+    const bytes = Buffer.byteLength(snapshot) + 1
     const previous = groups.findLast(group => group.sid === item.sid)
     const group: (typeof groups)[number] = previous && previous.bytes + bytes <= item.target ? previous : { kind, sid: item.sid, bytes: 40, rows: [] }
     if (group !== previous) groups.push(group)
     group.rows.push(row)
     group.bytes += bytes
   }
-  return groups
+  return { groups, snapshots }
 }
 
-function prepareArchive(db: TxOrDb, request: { sessionID?: SessionID; olderThanMs: number; batchSize: number }, cursor: ArchiveCursor) {
+const LIMIT = 8 * 1024 * 1024
+const eventTypes = sql`('message.updated.1','message.part.updated.1')`
+const last = sql`coalesce((select max(last_seq) from event_block where sid = q.aggregate_id), -1)`
+
+function archiveTotal(db: TxOrDb, request: ArchiveRequest, cursor: ArchiveCursor) {
+  if (cursor.stage === "archive-part") {
+    return db.select({ n: sql<number>`count(*)` })
+      .from(physicalParts)
+      .where(and(cursor.lastID ? sql`part.id > ${cursor.lastID}` : undefined,
+        request.sessionID ? partFilter(request) : undefined)).all()[0].n
+  }
+  return db.all<{ n: number }>(sql`
+    select coalesce(sum((select count(*) from event e
+      where e.aggregate_id = q.aggregate_id and e.type in ${eventTypes}
+      and e.seq > iif(q.aggregate_id = ${cursor.sid}, ${cursor.after}, ${last})
+      and e.seq <= iif(q.aggregate_id = ${cursor.sid}, ${cursor.through}, q.seq))),0) n
+    from event_sequence q join session s on s.id = q.aggregate_id
+    where q.aggregate_id >= ${cursor.sid} and ${archiveAge(request.olderThanMs)}
+    and ${request.sessionID ? sql`s.id = ${request.sessionID}` : sql`1`}`)[0].n
+}
+
+function prepareArchive(db: TxOrDb, request: ArchiveRequest, cursor: ArchiveCursor,
+  pending: Candidate[] = [], busy = false) {
   return db.transaction(tx => {
     if (cursor.stage === "archive-part") {
-      const rows = archiveParts(tx, request, cursor.lastID)
-      const groups = archiveChunks("part", rows, row => ({ sid: row[2], target: 1024 * 1024 }))
-      return { kind: "part" as const, request, cursor, rows, groups,
+      const filter = partFilter(request)
+      const { rows, exclusive, match } = archiveWindow(pending, busy, partSize, () =>
+        tx.select({ id: PartTable.id, bytes: partSize }).from(physicalParts)
+          .where(and(filter, sql`part.id > ${cursor.lastID}`))
+          .orderBy(PartTable.id).limit(request.batchSize).all(),
+        (where, cached) => archiveParts(tx, cached ? sql`${where} and ${filter}` : where))
+      const scanned = () => request.sessionID || !rows.length ? rows.length : tx.all<{n:number}>(sql`
+        select count(*) n from part where id > ${cursor.lastID} and id <= ${rows[rows.length-1][0]}`)[0].n
+      const chunks = archiveChunks("part", rows, row => ({ sid: row[2], target: 1024 * 1024 }))
+      return {
+        kind: "part" as const, request, rows, exclusive, match, ...chunks,
+        scanned: scanned(),
         next: { stage: "archive-part" as const, lastID: rows.at(-1)?.[0] ?? cursor.lastID }, done: rows.length === 0 }
     }
     const aggregate = cursor.through < 0 ? tx.get<{ sid: string; through: number; after: number }>(sql`
       select q.aggregate_id sid, q.seq through, coalesce((select max(last_seq) from event_block where sid = q.aggregate_id), -1) after
       from event_sequence q inner join session s on s.id = q.aggregate_id where q.aggregate_id > ${cursor.sid}
       and ${request.sessionID ? sql`q.aggregate_id = ${request.sessionID}` : sql`1`} and ${archiveAge(request.olderThanMs)}
+      and exists(select 1 from event e where e.aggregate_id = s.id
+        and e.type in ${eventTypes} and e.seq between ${last} + 1 and q.seq)
       order by q.aggregate_id limit 1`) : cursor
-    if (!aggregate) return { kind: "event" as const, request, cursor, rows: [], groups: [], done: false,
+    if (!aggregate) return { kind: "event" as const, request, rows: [], groups: [],
+      snapshots: undefined, scanned: 0, exclusive: false, done: false,
       next: { stage: "archive-part" as const, lastID: "" } }
-    const candidates = tx.select({ id: EventTable.id, bytes: sql<number>`length(cast(${EventTable.data} as blob)) + 256` }).from(EventTable).where(and(eq(EventTable.aggregate_id, aggregate.sid),
-      gt(EventTable.seq, aggregate.after), sql`${EventTable.seq} <= ${aggregate.through}`,
-      inArray(EventTable.type, ["message.updated.1", "message.part.updated.1"]))).orderBy(EventTable.seq).limit(request.batchSize).all()
-    const rows = tx.select().from(EventTable).where(inArray(EventTable.id, archiveWindow(candidates))).orderBy(EventTable.seq).all().map(eventTuple)
-    const groups = archiveChunks("event", rows, row => ({ sid: row[1], target: 8 * 1024 * 1024 }))
-    return { kind: "event" as const, request, cursor, rows, groups, done: false,
+    const size = sql<number>`length(cast(data as blob)) + 256`
+    const scope = sql`aggregate_id = ${aggregate.sid} and type in ${eventTypes}
+      and seq > ${aggregate.after} and seq <= ${aggregate.through}`
+    const { rows, exclusive } = archiveWindow(pending, busy, size, () =>
+      tx.select({ id: EventTable.id, seq: EventTable.seq, bytes: size })
+        .from(EventTable).where(scope).orderBy(EventTable.seq).limit(request.batchSize).all(),
+      where => tx.select().from(EventTable).where(and(scope, where))
+        .orderBy(EventTable.seq).all().map(eventTuple))
+    const chunks = archiveChunks("event", rows, row => ({ sid: row[1], target: LIMIT }))
+    const end = () => rows.at(-1)?.[2] === aggregate.through || !rows.length && !pending.length
+    return {
+      kind: "event" as const, request, rows, exclusive, ...chunks,
+      scanned: rows.length, done: false,
       next: { stage: "archive-event" as const, sid: aggregate.sid,
-        after: rows.at(-1)?.[2] ?? aggregate.after, through: rows.length ? aggregate.through : -1 } }
+        after: rows.at(-1)?.[2] ?? aggregate.after, through: end() ? -1 : aggregate.through } }
   }, { behavior: "deferred" })
 }
 
 function commitArchive(db: TxOrDb, batch: ReturnType<typeof prepareArchive>, packs: ReturnType<typeof encodeArchive>[]) {
   return db.transaction(tx => {
-    const current = batch.kind === "part" ? archiveParts(tx, batch.request, batch.cursor.lastID)
+    const current = batch.kind === "part"
+      ? archiveParts(tx, sql`${batch.match} and ${partFilter(batch.request)}`)
       : tx.select({ event: EventTable }).from(EventTable).innerJoin(sql`session s`, sql`s.id = ${EventTable.aggregate_id}`)
         .where(and(inArray(EventTable.id, batch.rows.map(row => row[0])), archiveAge(batch.request.olderThanMs))).all().map(row => eventTuple(row.event))
     const live = new Map(current.map(row => [row[0], JSON.stringify(row)]))
     const outcome = { processed: batch.rows.length, skipped: batch.rows.length, rawBytes: 0, compressedBytes: 0 }
     packs.forEach((pack, index) => {
       const group = batch.groups[index]
-      if (!group.rows.every(row => live.get(row[0]) === JSON.stringify(row))) return
+      if (!group.rows.every(row => live.get(row[0]) === batch.snapshots?.get(row))) return
       const ids = inArray(sql`id`, group.rows.map(row => row[0]))
       const columns = group.kind === "part" ? sql`first_id, last_id` : sql`first_seq, last_seq, first_id, last_id`
       const values = group.kind === "part" ? sql`min(id), max(id)`
@@ -3000,6 +3071,7 @@ function commitArchive(db: TxOrDb, batch: ReturnType<typeof prepareArchive>, pac
 
 // 维护接口以完整存储操作为单位，流程模块只负责执行顺序和任务生命周期。
 export const maintenance = {
+  archiveTotal,
   prepareArchive,
   commitArchive,
   SEVEN_DAYS_MS,
@@ -3021,15 +3093,19 @@ function pragmaNumber(db: TxOrDb, name: "page_size" | "page_count" | "freelist_c
   return isRecord(row) && typeof row[name] === "number" ? row[name] : 0
 }
 
+export function pages(db: TxOrDb) {
+  const pageSize = pragmaNumber(db, "page_size")
+  const pageCount = pragmaNumber(db, "page_count")
+  const freelistPages = pragmaNumber(db, "freelist_count")
+  const activeBytes = Math.max(0, pageCount - freelistPages) * pageSize
+  return { pageSize, pageCount, freelistPages, activeBytes }
+}
+
 // 容量与共享量按元数据汇总，冻结资格复用存储规则。
 export function status(db: TxOrDb): StatusReport {
     const archive = db.all<{ payloads: number; rawBytes: number; compressedBytes: number }>(sql`
       select count(*) payloads, coalesce(sum(raw_bytes), 0) rawBytes, coalesce(sum(bytes), 0) compressedBytes
       from (select raw_bytes, length(payload) bytes from part_block union all select raw_bytes, length(payload) bytes from event_block)`)[0]
-    // activeBytes 与 file length 分开，freelist 页面只在显式 VACUUM 后物理消失。
-    const pageSize = pragmaNumber(db, "page_size")
-    const pages = pragmaNumber(db, "page_count")
-    const freelistPages = pragmaNumber(db, "freelist_count")
     // 容量投影只持有每包的固定大小元数据，内存随包数增长。
     const payloads = db
       .select({
@@ -3095,10 +3171,7 @@ export function status(db: TxOrDb): StatusReport {
     // 孤立帧依据真实引用判定，保留持久计数漂移时的可回收空间信息。
     const orphans = payloads.filter((row) => (counts.get(row.hash) ?? 0) === 0).length
     return {
-      pageSize,
-      pageCount: pages,
-      freelistPages,
-      activeBytes: Math.max(0, pages - freelistPages) * pageSize,
+      ...pages(db),
       // 报表容量参考值以十进制字节表示。
       targetBytes: 1_500_000_000,
       // 资格计数与默认维护共用 root 7d / subagent 24h 的时钟定义。
@@ -3149,7 +3222,8 @@ function partRelation(scope: PartScope) {
   ) ?? sql`1`
   // 身份和父级从索引目录投影，让外层查询在解压前约束候选块。
   return sql`(select part.* from part ${scope.messageIDs !== undefined ? sql`indexed by part_message_id_id_idx` : sql``}
-    where ${partWhere(scope)} union all ${partRows()} where ${blocks})`
+    where ${partWhere(scope)} union all
+    ${partRows(scope.hashes ? sql`cross join` : undefined)} where ${blocks})`
 }
 function partReader(db: TxOrDb) {
   const members = db.select({ id: sql<string>`l.id` }).from(sql`json_each(${sql.placeholder("ids")}) j
