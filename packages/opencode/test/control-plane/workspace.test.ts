@@ -14,7 +14,10 @@ import { ProjectV2 } from "@opencode-ai/core/project"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import { Session as SessionNs } from "@/session/session"
-import { SessionID } from "@/session/schema"
+import { SessionID, MessageID } from "@/session/schema"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventSequenceTable } from "@opencode-ai/core/event/sql"
@@ -1043,6 +1046,14 @@ describe("workspace CRUD", () => {
             registerAdapter(instance.project.id, targetType, remoteAdapter(`${url}/warp-target`).adapter)
             const session = yield* sessionSvc.create({})
             yield* attachSessionToWorkspace(session.id, previous.id)
+            const message = { id: MessageID.ascending(), sessionID: session.id, role: "user" as const,
+              time: { created: 1 }, agent: "build",
+              model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") } }
+            yield* sessionSvc.updateMessage(message)
+            const database = yield* Database.Service
+            yield* Effect.promise(() => ColdMaintain.maintain(database.sync,
+              ColdMaintain.prepareMaintenance({ operation: "compress", sessionID: session.id, olderThanMs: 0, batchSize: 1 }),
+              { lease: { assertOwned() {} }, checkpoint: async () => {}, run: body => Effect.runPromise(Database.withSync(database, body)) }))
             historySessionID = session.id
             historySession = { ...session, workspaceID: previous.id, title: "from source history" }
             historyNextSeq = ((yield* sessionSequence(session.id)) ?? -1) + 1
@@ -1065,6 +1076,12 @@ describe("workspace CRUD", () => {
                   aggregateID: session.id,
                   seq: 0,
                   type: "session.created.1",
+                },
+                {
+                  aggregateID: session.id,
+                  seq: 1,
+                  type: "message.updated.1",
+                  data: { info: message, sessionID: session.id },
                 },
                 {
                   aggregateID: session.id,

@@ -167,7 +167,7 @@ test("maintenance Worker reports ready after durable running state and releases 
     expect(result.type).toBe("task")
     if (result.type === "task") expect(result.task.status).toBe("completed")
     expect(holds.size).toBe(0) // 正常完成后所有数据库持有项必须归零。
-    expect(holdRequests).toBe(10) // 当前空压缩有八段维护预约，open/close 必须再各增加一段，总计十段。
+    expect(holdRequests).toBe(14) // 空压缩也经过 Event/Part 归档阶段，连同连接打开和关闭共十四段预约。
     expect(await Bun.file(lockPath).exists()).toBe(false) // maintenance-only 分支不能启动监听或写 discovery owner。
   } finally {
     DatabaseGate.releaseSupervisor(dbPath, "test-worker") // finally 按监督身份清理，避免失败用例污染后续 gate 测试。

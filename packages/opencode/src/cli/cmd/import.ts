@@ -5,6 +5,7 @@ import { MessageV2 } from "../../session/message-v2"
 import { CliError, effectCmd, fail } from "../effect-cmd"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionTable, MessageTable, PartTable } from "@opencode-ai/core/session/sql"
+import { eq } from "drizzle-orm"
 import { InstanceRef } from "@/effect/instance-ref"
 import { EOL } from "os"
 import path from "path"
@@ -106,7 +107,11 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
         })
         .onConflictDoNothing()
         .run()
-        .pipe(Effect.orDie)
+        .pipe(
+          Effect.when(db.select({ id: PartTable.id }).from(PartTable).where(eq(PartTable.id, partId)).get().pipe(Effect.map(row => !row))),
+          insert => db.transaction(() => insert, { behavior: "immediate" }),
+          Effect.orDie,
+        )
     }
   }
 

@@ -6,6 +6,7 @@ import type { Data, Definition, Payload } from "@opencode-ai/schema/event"
 import { and, asc, eq, gt, inArray } from "drizzle-orm"
 import { Database } from "./database/database"
 import { EventSequenceTable, EventTable } from "./event/sql"
+import { Archive } from "./storage/cold-store"
 import { Location } from "./location"
 import { makeGlobalNode } from "./effect/app-node"
 import { isDeepStrictEqual } from "node:util"
@@ -75,7 +76,7 @@ export const readAggregate = Effect.fn("EventV2.readAggregate")(function* <A>(
   const after = input.after ?? -1
   const rows = yield* db
     .select()
-    .from(EventTable)
+    .from(Archive.events({ aggregateID: input.aggregateID, after }))
     .where(
       and(
         eq(EventTable.aggregate_id, input.aggregateID),
@@ -267,7 +268,7 @@ export const layerWith = (options?: LayerOptions) =>
                           if (input && input.seq <= latest) {
                             const stored = yield* db
                               .select()
-                              .from(EventTable)
+                              .from(Archive.events({ aggregateID, seq: input.seq }))
                               .where(and(eq(EventTable.aggregate_id, aggregateID), eq(EventTable.seq, input.seq)))
                               .get()
                               .pipe(Effect.orDie)
@@ -307,7 +308,7 @@ export const layerWith = (options?: LayerOptions) =>
                           }
                           const stored = yield* db
                             .select({ aggregateID: EventTable.aggregate_id, seq: EventTable.seq })
-                            .from(EventTable)
+                            .from(Archive.events({ id: event.id }))
                             .where(eq(EventTable.id, event.id))
                             .get()
                             .pipe(Effect.orDie)
@@ -373,6 +374,7 @@ export const layerWith = (options?: LayerOptions) =>
               )
             }
           }
+          return undefined
         })
       }
 
@@ -557,12 +559,7 @@ export const layerWith = (options?: LayerOptions) =>
       const readAfter = (aggregateID: string, after: number) =>
         (options?.beforeAggregateRead?.(aggregateID) ?? Effect.void).pipe(
           Effect.andThen(
-            db
-              .select()
-              .from(EventTable)
-              .where(and(eq(EventTable.aggregate_id, aggregateID), gt(EventTable.seq, after)))
-              .orderBy(asc(EventTable.seq))
-              .all(),
+            Database.withSync({ db, sync: db.sync }, sync => Archive.readEvents(sync, { aggregateID, after })),
           ),
           Effect.orDie,
           Effect.map((rows) =>

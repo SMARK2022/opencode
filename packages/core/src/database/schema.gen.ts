@@ -1,5 +1,6 @@
 import { Effect } from "effect"
 import type { DatabaseMigration } from "./migration"
+import { sessionArchiveV1 } from "../session/sql"
 
 export default {
   up(tx) {
@@ -406,6 +407,7 @@ export default {
       yield* tx.run(`CREATE INDEX \`session_parent_idx\` ON \`session\` (\`parent_id\`);`)
       yield* tx.run(`CREATE INDEX \`session_summary_ref_idx\` ON \`session\` (\`summary_ref\`);`)
       yield* tx.run(`CREATE INDEX \`todo_session_idx\` ON \`todo\` (\`session_id\`);`)
+      yield* Effect.forEach(sessionArchiveV1, (statement) => tx.run(statement), { discard: true })
     })
   },
 } satisfies Omit<DatabaseMigration.Migration, "id">

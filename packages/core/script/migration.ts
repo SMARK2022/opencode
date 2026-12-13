@@ -143,11 +143,13 @@ ${renderStatements(sql)}
 function renderSchema(sql: string) {
   return `import { Effect } from "effect"
 import type { DatabaseMigration } from "./migration"
+import { sessionArchiveV1 } from "../session/sql"
 
 export default {
   up(tx) {
     return Effect.gen(function* () {
 ${renderStatements(sql)}
+      yield* Effect.forEach(sessionArchiveV1, (statement) => tx.run(statement), { discard: true })
     })
   },
 } satisfies Omit<DatabaseMigration.Migration, "id">

@@ -19,7 +19,7 @@ const { summary_seed: _summarySeed, ...columns } = getTableColumns(SessionTable)
 export { columns }
 
 // HTTP、列表和事件共用现有 Session SELECT 的请求投影，避免各视图重复扫描历史或另建账本。
-export const selection = (sessionID: SessionSchema.ID) => ({
+export const selection = (sessionID: SessionSchema.ID | ReturnType<typeof sql.placeholder>) => ({
   ...columns,
   request: sql<string | null>`(
     -- 修订、移除和 revert 直接反映存储行，无需额外 replay 去重标记。
@@ -73,6 +73,7 @@ export const selection = (sessionID: SessionSchema.ID) => ({
             WITH updates AS NOT MATERIALIZED (
               SELECT e.seq FROM event e WHERE e.aggregate_id = ${sessionID} AND e.type = 'message.updated.1'
                 AND json_extract(e.data, '$.info.id') = v.id AND json_extract(e.data, '$.info.role') = 'user'
+              UNION ALL SELECT seq FROM event_user WHERE sid = ${sessionID} AND message_id = v.id
             )
             -- 后段无匹配，或前段已存在该用户的更新，则 V1 首次序号早于竞争者。
             SELECT coalesce((SELECT seq FROM updates WHERE seq < r.position ORDER BY seq DESC LIMIT 1), seq)
@@ -141,7 +142,7 @@ export const selection = (sessionID: SessionSchema.ID) => ({
           -- ID 随内容追加递增；缺少记录时用空 ID 比较，表示尚无确认记录或尚未包含任何内容。
           AND coalesce((SELECT id FROM last_step), '') <= coalesce(json_extract(a.data, '$.inputEstimate.afterPartID'), '') THEN '{}'
         -- 没有新的准备资料时，只在消息仍输出且出现新内容时继续估算。
-        WHEN json_extract(a.data, '$.time.completed') IS NULL AND EXISTS (
+        WHEN json_extract(a.data, '$.time.completed') IS NULL AND (EXISTS (
           SELECT 1 FROM part p
           -- 只查看上面选定的这条助手消息，不能借用其他消息或其他 Session 的内容。
           WHERE p.message_id = a.id AND p.session_id = ${sessionID}
@@ -152,7 +153,12 @@ export const selection = (sessionID: SessionSchema.ID) => ({
             -- 模型只生成外层 execute 调用；其内部展开记录不能再次触发输入估算，普通工具仍参与判断。
             AND NOT (json_extract(p.data, '$.type') = 'tool'
               AND coalesce(json_type(p.data, '$.metadata.executeParent'), '') = 'text')
-        ) THEN '{}' ELSE coalesce((SELECT data FROM last_step), '{}') END AS data
+        ) OR EXISTS (
+          SELECT 1 FROM part_link k CROSS JOIN part_block b ON b.b = k.b
+          CROSS JOIN part_loc l ON l.b = k.b AND l.parent = k.parent
+          WHERE k.message_id = a.id AND b.sid = ${sessionID} AND l.id BETWEEN b.first_id AND b.last_id
+            AND l.id > coalesce((SELECT id FROM last_step), '')
+        )) THEN '{}' ELSE coalesce((SELECT data FROM last_step), '{}') END AS data
       FROM last_assistant a
     )
     SELECT json_object(
@@ -241,8 +247,10 @@ export const selection = (sessionID: SessionSchema.ID) => ({
 
 // 页面与请求投影保持同一读快照；补账不要求摘要 seed，避免调用方为满足类型重新读取正文。
 export function withRequests(db: Database.Interface["db"], rows: Omit<typeof SessionTable.$inferSelect, "summary_seed">[]) {
+  const query = db.select({ request: selection(sql.placeholder("sessionID")).request }).from(SessionTable)
+    .where(eq(SessionTable.id, sql.placeholder("sessionID"))).prepare()
   return Effect.forEach(rows, (row) =>
-    db.select({ request: selection(row.id).request }).from(SessionTable).where(eq(SessionTable.id, row.id)).get().pipe(
+    query.get({ sessionID: row.id }).pipe(
       Effect.orDie,
       Effect.map((projection) => ({ ...row, request: projection?.request })),
     ),

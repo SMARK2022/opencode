@@ -5,6 +5,12 @@ import { Event } from "@opencode-ai/schema/event"
 import { Session } from "@opencode-ai/schema/session"
 import { SessionEvent } from "@opencode-ai/schema/session-event"
 import { SessionV1 } from "@opencode-ai/schema/session-v1"
+import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
+import { ColdStore } from "@opencode-ai/core/storage/cold-store"
+import { ColdCodec } from "@opencode-ai/core/storage/cold-codec"
+import { ProjectV2 } from "@opencode-ai/core/project"
+import { ProjectTable } from "@opencode-ai/core/project/sql"
+import { SessionTable } from "@opencode-ai/core/session/sql"
 import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -84,6 +90,52 @@ const it = testEffect(
 const itWithoutLocation = testEffect(AppNodeBuilder.build(LayerNode.group([Database.node, EventV2.node])))
 
 describe("EventV2", () => {
+  it.live("retains archived replay identity and filtered history pages", () => Effect.gen(function* () {
+    const database = yield* Database.Service
+    const events = yield* EventV2.Service
+    const sid = Session.ID.make("ses_archive_events")
+    yield* database.db.insert(ProjectTable).values({ id: ProjectV2.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] }).onConflictDoNothing().run()
+    yield* database.db.insert(SessionTable).values({ id: sid, project_id: ProjectV2.ID.global, slug: sid, directory: "/project", title: "archive events", version: "test" }).run()
+    const first = { id: EventV2.ID.create(), aggregateID: sid, seq: 0, type: "message.updated.1", data: { sessionID: sid,
+      info: { id: "msg_archive_user", sessionID: sid, role: "user", time: { created: 1 }, agent: "build", model: { providerID: "test", modelID: "test" } } } }
+    yield* events.replay(first)
+    yield* events.publish(SyncMessage, { id: sid, text: "filtered gap" })
+    yield* events.replay({ ...first, id: EventV2.ID.create(), seq: 2 })
+    const manifest = { definitions: Event.durable([SessionV1.Event.MessageUpdated]), schema: SessionV1.Event.MessageUpdated }
+    const read = () => EventV2.readAggregate(database.db, { aggregateID: sid, limit: 1, manifest })
+    const expected = yield* read()
+    const controller = new AbortController()
+    const prepared = ColdMaintain.prepareMaintenance({ operation: "compress", sessionID: sid, olderThanMs: 0, batchSize: 1 })
+    const interrupted = yield* Effect.promise(() => ColdMaintain.maintain(database.sync, prepared, {
+      lease: { assertOwned() {} }, signal: controller.signal, checkpoint: async task => { if (task.processed) controller.abort() },
+      run: body => Effect.runPromise(Database.withSync(database, body)),
+    }))
+    if (interrupted.type !== "task") throw new Error("Expected archive task")
+    expect(interrupted.task.status).toBe("interrupted")
+    const appended = { ...first, id: EventV2.ID.create(), seq: 3 }
+    yield* events.replay(appended)
+    yield* Effect.promise(() => ColdMaintain.maintain(database.sync, prepared, {
+      task: ColdMaintain.parseMaintenanceTask(JSON.parse(JSON.stringify(interrupted.task))),
+      lease: { assertOwned() {} }, checkpoint: async () => {}, run: body => Effect.runPromise(Database.withSync(database, body)),
+    }))
+    expect(yield* database.db.select().from(EventTable).where(eq(EventTable.id, appended.id)).get()).toBeDefined()
+    expect(yield* read()).toEqual(expected)
+    yield* events.replay(first)
+    expect(String(yield* events.replay({ ...first, data: { ...first.data, info: { ...first.data.info, agent: "changed" } } }).pipe(Effect.exit))).toContain("Replay diverged")
+    expect(String(yield* events.replay({ ...first, seq: 4 }).pipe(Effect.exit))).toContain("already exists")
+    const page = yield* EventV2.readAggregate(database.db, { aggregateID: sid, after: 0, limit: 2, manifest })
+    expect(page.events.map(event => event.durable?.seq)).toEqual([2, 3])
+    expect(page.hasMore).toBe(false)
+    yield* events.remove(sid)
+    expect((yield* read()).events).toEqual([])
+    yield* events.replay(first)
+    const batch = yield* Database.withSync(database, sync => ColdStore.maintenance.prepareArchive(sync,
+      { sessionID: sid, olderThanMs: 0, batchSize: 10 }, { stage: "archive-event", sid: "", after: -1, through: -1 }))
+    const packs = batch.groups.map(ColdCodec.encodeArchive)
+    yield* events.remove(sid)
+    expect(yield* Database.withSync(database, sync => ColdStore.maintenance.commitArchive(sync, batch, packs))).toMatchObject({ processed: 1, skipped: 1 })
+    expect((yield* read()).events).toEqual([])
+  }))
   it.effect("publishes events with the current location", () =>
     Effect.gen(function* () {
       const events = yield* EventV2.Service

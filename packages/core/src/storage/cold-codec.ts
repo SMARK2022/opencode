@@ -2,11 +2,13 @@ import { createHash } from "node:crypto"
 import os from "node:os"
 import { Worker, parentPort, workerData } from "node:worker_threads"
 import {
+  brotliCompressSync,
+  brotliDecompressSync,
   constants as zlibConstants,
   zstdCompressSync as nodeZstdCompressSync,
   zstdDecompressSync as nodeZstdDecompressSync,
 } from "node:zlib"
-import { Schema } from "effect"
+import { Predicate, Schema } from "effect"
 import type { MessageTable, PartTable, SessionMessageTable, PartColdStats, SessionMessageColdStats } from "../session/sql"
 import { SessionMessage } from "../session/message"
 import { MessageID, PartID } from "../v1/session"
@@ -91,7 +93,7 @@ export class CorruptionError extends Schema.TaggedErrorClass<CorruptionError>()(
   hash: Schema.optional(Schema.String),
 }) {}
 
-// CodecUnavailableError 只描述当前运行时无法执行 zstd，不与 payload 已损坏的 CorruptionError 混淆。
+// CodecUnavailableError 描述当前运行时无法编码，不与 payload 已损坏的 CorruptionError 混淆。
 // typed error 允许 CLI/daemon 给出环境诊断，同时禁止隐式改用另一个持久格式。
 export class CodecUnavailableError extends Schema.TaggedErrorClass<CodecUnavailableError>()(
   "ColdStorageCodecUnavailableError",
@@ -163,14 +165,11 @@ export function canonical(value: unknown) {
 // owner kind 进入 digest 可隔离 Message 与 Part 的恢复 schema，即使 fields JSON 恰好完全相同也不共享。
 // hash 只覆盖 canonical raw bytes；compressed frame 的实现差异不能改变内容地址和 fork 引用身份。
 // SHA-256 collision 被后续 raw size、kind、codec 和解压后 digest 复验共同视为 corruption，而非去重命中。
+const hasher = (owner: StorageKind, raw: Uint8Array | string) => createHash("sha256").update(`${owner}\0`).update(raw)
 export function digest(owner: StorageKind, raw: Uint8Array) {
   // owner prefix 防止相同 JSON 值在 Message/Part 两种恢复语义之间错误共享。
   // NUL 是不可能出现在固定 owner 名中的稳定分隔符，hash 输入因此没有拼接歧义。
-  return createHash("sha256")
-    .update(owner)
-    .update(Buffer.from([0]))
-    .update(raw)
-    .digest("hex")
+  return hasher(owner, raw).digest("hex")
 }
 
 export function packKind(owner: OwnerKind): PackKind {
@@ -190,8 +189,7 @@ function slotKey(index: number): Buffer {
 // binary key 固定 32 bytes，避免 SQLite text 编码/大小写差异改变同一 entry 的身份。
 export function entryKey(owner: OwnerKind, fields: Record<string, Json>) {
   // fields 已由 jsonObject 递归验证并排序；这里直接编码，避免每个 owner 再完整遍历一次大 metadata/output。
-  const raw = Buffer.from(JSON.stringify(fields))
-  return Buffer.from(digest(owner, raw), "hex")
+  return hasher(owner, JSON.stringify(fields)).digest()
 }
 
 // pack 内同 key 只保存一份 fields；多个 owner 仍各自持有 cold_ref/ref_count，展开时按 owner 数递减。
@@ -271,16 +269,18 @@ function parsePackEnvelope(owner: OwnerKind, raw: Uint8Array, hash: string): Pac
   return { version: value.version, owner, entries }
 }
 
-// 压缩适配器固定产生标准 zstd frame，数据库不保存 Bun/Node 平台标记，保证跨平台可展开。
+// 首次冻结及行归档使用标准 zstd，维护字段包使用 Brotli；持久 codec 不带平台标记。
 // 17级在当前包规模下兼顾耗时与密度，编码工作由显式维护承担。
 // codec 不可用是环境错误，不能回退为 gzip；静默混用格式会让 codec 列失去完整性约束。
 // 同步 API 只在维护批次或单 owner freeze 内调用，前端请求不会在每次上下文构建时重新压缩。
-export function compress(raw: Uint8Array, threads = 0) {
+export function compress(raw: Uint8Array, threads = 0, checksum = false, codec: "zstd" | "brotli" = "zstd", level = COMPRESSION_LEVEL) {
   try {
+    if (codec === "brotli") return brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 } })
     // 统一适配器让 Bun 和 Node 都能表达原生线程预算，帧仍由标准 zstd 解码器读取。
     return nodeZstdCompressSync(raw, {
       params: {
-        [zlibConstants.ZSTD_c_compressionLevel]: COMPRESSION_LEVEL,
+        [zlibConstants.ZSTD_c_compressionLevel]: level,
+        [zlibConstants.ZSTD_c_checksumFlag]: Number(checksum),
         // 普通包由 JS 池分摊；独占作业才借用池预算，避免两层并行相乘。
         [zlibConstants.ZSTD_c_nbWorkers]: threads,
         // 按源大小分配作业，避免原生默认大块只供给少数线程；0沿用普通包的库默认值。
@@ -288,15 +288,18 @@ export function compress(raw: Uint8Array, threads = 0) {
       },
     })
   } catch (cause) {
-    throw new CodecUnavailableError({ message: `zstd compression unavailable: ${String(cause)}` })
+    throw new CodecUnavailableError({ message: `${codec} compression unavailable: ${String(cause)}` })
   }
 }
 
 // 解压异常统一转成 corruption，业务读取必须 hard-fail，不能把热 projection 的空字符串发给模型。
 // Bun 与 Node 都读取同一 frame；该 seam 是跨平台差异的唯一 owner，调用方不判断当前运行时。
 // raw size 与 digest 在 decode 中另行核验，因此成功返回 bytes 不代表 payload 已经可信。
-export function decompress(payload: Uint8Array) {
+export function decompress(payload: Uint8Array, codec = "zstd") {
+  if (codec !== "zstd" && codec !== "brotli")
+    throw new CorruptionError({ message: `Unknown cold codec: ${codec}` })
   try {
+    if (codec === "brotli") return brotliDecompressSync(payload)
     if (typeof Bun !== "undefined") {
       const raw = Bun.zstdDecompressSync(payload)
       // 共享解压结果的字节视图，避免大摘要在进入校验前又完整复制一次。
@@ -304,7 +307,7 @@ export function decompress(payload: Uint8Array) {
     }
     return nodeZstdDecompressSync(payload)
   } catch (cause) {
-    throw new CorruptionError({ message: `zstd payload cannot be decompressed: ${String(cause)}` })
+    throw new CorruptionError({ message: `${codec} payload cannot be decompressed: ${String(cause)}` })
   }
 }
 
@@ -1113,7 +1116,7 @@ export type ColdDecodeResult = {
 }
 
 export function decodeEnvelopePayload(owner: OwnerKind, payload: ColdPayloadWire) {
-  if (payload.kind !== owner || payload.codec !== "zstd") {
+  if (payload.kind !== owner || !["zstd", "brotli"].includes(payload.codec)) {
     throw new CorruptionError({ message: "Cold payload kind or codec is invalid", hash: payload.hash })
   }
   return parseEnvelope(owner, checkedRaw(owner, payload), payload.hash)
@@ -1132,7 +1135,7 @@ export function decodePayload(
   owner: OwnerKind,
   payload: ColdPayloadWire,
 ) {
-  if (payload.kind !== packKind(owner) || payload.codec !== "zstd") {
+  if (payload.kind !== packKind(owner) || !["zstd", "brotli"].includes(payload.codec)) {
     throw new CorruptionError({ message: "Cold pack kind or codec is invalid", hash: payload.hash })
   }
   const raw = checkedRaw(packKind(owner), payload)
@@ -1167,7 +1170,7 @@ export type PackWireRow = {
   nativeStats?: (typeof SessionMessageTable.$inferSelect)["cold_stats"] | null
 }
 
-export type PackWire = { payload: Uint8Array; raw_bytes: number; compressed_bytes: number }
+export type PackWire = { codec?: string; payload: Uint8Array; raw_bytes: number; compressed_bytes: number }
 
 // worker 端按源包驻留的 entry 缓存：scan 写入，encode 按键取用，字段正文不离开 worker。
 export type PackEntryCache = Map<string, Record<string, Json>>
@@ -1187,12 +1190,10 @@ function scanPack(
   cachePut: (entries: PackEntryCache) => void,
 ): PackScanResult {
   const decoded = decodePayload(input.owner, {
+    codec: "zstd",
+    ...input.pack,
     hash: input.hash,
     kind: packKind(input.owner),
-    codec: "zstd",
-    payload: input.pack.payload,
-    raw_bytes: input.pack.raw_bytes,
-    compressed_bytes: input.pack.compressed_bytes,
   })
   const lookupToKey = new Map<string, string>()
   // 定位键随包版本而变，后续去重统一使用字段摘要，避免把 slot 当成跨包身份。
@@ -1272,6 +1273,7 @@ function scanPack(
 
 export type PackedChunk = {
   hash: string
+  codec: "zstd" | "brotli"
   // 主线程以 raw 核对同地址已有内容；不同线程参数生成的压缩帧可以不同。
   raw: Uint8Array
   payload: Uint8Array
@@ -1297,30 +1299,68 @@ function encodePackChunks(
       }),
       // 同源 chunks 顺序编码，原生预算在各包之间复用。
       threads,
+      "brotli",
     ),
   )
   return { packs }
 }
 
-function encodePack(owner: OwnerKind, entries: PackEntry[], threads = 0): PackedChunk {
+function encodePack(owner: OwnerKind, entries: PackEntry[], threads = 0, codec: PackedChunk["codec"] = "zstd"): PackedChunk {
   // 首次冷冻与重打包共享内容身份和 slot 分配，线程只改变执行位置。
   const value = packEnvelope(owner, entries)
   return {
     // 内容地址在压缩之前生成，压缩级别和线程数不进入身份计算。
     hash: value.hash,
+    codec,
     raw: value.raw,
-    payload: compress(value.raw, threads),
+    payload: compress(value.raw, threads, false, codec),
     slots: [...value.keys].map(([key, slot]) => [key, slot.toString("hex")] as const),
   }
 }
 
-function checkedRaw(
+type PartRow = typeof PartTable.$inferSelect
+type ArchivedPart = readonly [PartRow["id"], PartRow["message_id"], PartRow["session_id"], number, number, PartRow["data"], string | null, string | null, PartRow["cold_stats"]]
+type ArchivedEvent = readonly [string, string, number, string, Record<string, unknown>]
+export type ArchiveInput = { kind: "part"; rows: readonly ArchivedPart[] } | { kind: "event"; rows: readonly ArchivedEvent[] }
+type ArchiveFrame = ArchiveInput & { version: 1 }
+
+const isArchiveEnvelope = Schema.is(Schema.declare((value): value is ArchiveFrame => {
+  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.rows)) return false
+  const fields = value.kind === "part" ? [Predicate.isString, Predicate.isString, Predicate.isString, Number.isFinite, Number.isFinite, isRecord,
+    (value: unknown) => value === null || Predicate.isString(value),
+    (value: unknown) => value === null || (Predicate.isString(value) && /^(?:[0-9a-f]{2})*$/i.test(value)), () => true]
+    : value.kind === "event" ? [Predicate.isString, Predicate.isString, Number.isSafeInteger, Predicate.isString, isRecord] : undefined
+  return fields !== undefined && value.rows.every(row => Array.isArray(row) && row.length === fields.length &&
+    fields.every((check, index) => check(row[index])))
+}))
+
+export function encodeArchive(input: ArchiveInput) {
+  const raw = Buffer.from(JSON.stringify({ version: 1, kind: input.kind, rows: input.rows }))
+  return { raw_bytes: raw.length, payload: compress(raw, 0, true, "zstd", 20) }
+}
+
+export function decodeArchive<K extends ArchiveInput["kind"]>(payload: Uint8Array, rawBytes: number, kind: K): { raw: Buffer; value: Extract<ArchiveFrame, { kind: K }> }
+export function decodeArchive(payload: Uint8Array, rawBytes: number, kind: ArchiveInput["kind"]) {
+  const raw = decompress(payload)
+  if (raw.length !== rawBytes) throw new CorruptionError({ message: "Archive size does not match" })
+  let value: unknown
+  try {
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw))
+  } catch (cause) {
+    throw new CorruptionError({ message: `Archive is not UTF-8 JSON: ${String(cause)}` })
+  }
+  if (!isArchiveEnvelope(value) || value.kind !== kind)
+    throw new CorruptionError({ message: "Archive envelope or row tuple is invalid" })
+  return { raw, value }
+}
+
+export function checkedRaw(
   kind: StorageKind,
-  input: { hash: string; payload: Uint8Array; raw_bytes: number; compressed_bytes: number },
+  input: PackWire & { hash: string },
 ) {
   if (input.payload.byteLength !== input.compressed_bytes)
     throw new CorruptionError({ message: "Cold compressed size does not match", hash: input.hash })
-  const raw = decompress(input.payload)
+  const raw = decompress(input.payload, input.codec)
   // hash 的 owner 前缀阻止不同业务种类误用相同字节。
   const identity = digest(kind, raw)
   // pack 的两种已发布地址分别为 hex 和 base64url，单 owner 与摘要继续使用 hex。
@@ -1335,14 +1375,10 @@ function checkedRaw(
 }
 
 function recodeFrame(
-  input: {
+  input: PackWire & {
     kind: StorageKind
     hash: string
-    payload: Uint8Array
-    raw_bytes: number
-    compressed_bytes: number
   },
-  threads = 0,
 ) {
   const raw = checkedRaw(input.kind, input)
   // 重压缩保持原始 canonical 字节，各种已发布 envelope 使用各自的校验器。
@@ -1352,7 +1388,7 @@ function recodeFrame(
   // 旧单owner格式使用原解析器，帧重编码不会顺带升级其包结构。
   else parseEnvelope(input.kind, raw, input.hash)
   // 重新编码原始字节，保留历史 envelope 版本和其中所有字段。
-  return compress(raw, threads)
+  return compress(raw, 0, false, "brotli")
 }
 
 declare const OPENCODE_COMPILED: boolean | undefined
@@ -1374,6 +1410,7 @@ const PACK_POOL_SIZE = Math.min(12, Math.max(2, Math.ceil(os.cpus().length * 0.7
 const PACK_WORKER_ID = "opencode-cold-codec"
 
 type PackCallMap = {
+  archive: [ArchiveInput, ReturnType<typeof encodeArchive>]
   // 首次冻结还没有旧包，直接发送已抽取的字段并接收完整待提交包。
   pack: [{ owner: OwnerKind; entries: Array<{ key: Uint8Array; fields: Record<string, Json> }> }, PackedChunk]
   // 解码后的正文驻留所属线程，只把规划需要的身份与大小送回主线程。
@@ -1590,6 +1627,12 @@ if (workerData === PACK_WORKER_ID && parentPort) {
         port.postMessage({ id, result }, [result.raw.buffer, result.payload.buffer])
         return
       }
+      if (op === "archive") {
+        const encoded = encodeArchive(input)
+        const result = { ...encoded, payload: replyBytes(encoded.payload) }
+        port.postMessage({ id, result }, [result.payload.buffer])
+        return
+      }
       if (op === "scan") {
         // 使用请求号作缓存键，同一个 hash 被再次扫描也不会覆盖前一次字段。
         const result = scanPack(input, (entries) => cache.set(id, entries))
@@ -1618,15 +1661,15 @@ if (workerData === PACK_WORKER_ID && parentPort) {
         return
       }
       // 同步编码完成后才回传，线程预算保持在该 RPC 的生命周期内。
-      const result = replyBytes(recodeFrame(input, message.threads))
+      const result = replyBytes(recodeFrame(input))
       port.postMessage({ id, result }, [result.buffer])
     } catch (error) {
       // 存储提交依赖成功回复；编码错误通过同一个请求号交回维护流程。
       port.postMessage({
         id,
         error: error instanceof Error ? error.message : String(error),
-        tag: error instanceof CorruptionError ? "corruption" : error instanceof CodecUnavailableError ? "codec" : undefined,
-        hash: error instanceof CorruptionError ? error.hash : undefined,
+        ...(error instanceof CorruptionError ? { tag: "corruption", hash: error.hash }
+          : error instanceof CodecUnavailableError ? { tag: "codec" } : {}),
       })
     }
   })

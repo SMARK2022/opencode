@@ -7,7 +7,7 @@ import type { Prompt } from "./prompt"
 import type { SessionInput } from "./input"
 import type { Snapshot } from "../snapshot"
 import { PermissionV1 } from "../v1/permission"
-import { ProjectV2 } from "../project"
+import type { ProjectV2 } from "../project"
 import type { SessionSchema } from "./schema"
 import type { MessageID, PartID, SessionV1 } from "../v1/session"
 import { WorkspaceV2 } from "../workspace"
@@ -60,7 +60,7 @@ export const ColdStorageTable = sqliteTable(
   {
     hash: text().primaryKey(),
     kind: text().$type<"message" | "part" | "session_message" | "message-pack" | "part-pack" | "session-message-pack" | "session-summary">().notNull(),
-    codec: text().$type<"zstd">().notNull(),
+    codec: text().$type<"zstd" | "brotli">().notNull(),
     payload: blob({ mode: "buffer" }).notNull(),
     // 摘要统计与不可变 payload 同行，列表读取不必恢复完整 patch；旧记录按需补齐。
     summary_stats: text({ mode: "json" }).$type<unknown>(),
@@ -71,6 +71,36 @@ export const ColdStorageTable = sqliteTable(
   },
   (table) => [index("cold_storage_ref_count_idx").on(table.ref_count)],
 )
+
+// SQLite 专用结构由新库和升级共用，后续演进保留此版本以便旧库按序升级。
+export const sessionArchiveV1 = Object.freeze([
+  `CREATE TABLE event_block (b INTEGER PRIMARY KEY, sid TEXT NOT NULL REFERENCES event_sequence(aggregate_id) ON DELETE CASCADE,
+    first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL, first_id TEXT NOT NULL, last_id TEXT NOT NULL,
+    raw_bytes INTEGER NOT NULL, payload BLOB NOT NULL, UNIQUE(sid, first_seq))`,
+  `CREATE TABLE event_loc (id TEXT PRIMARY KEY, b INTEGER NOT NULL) WITHOUT ROWID`,
+  `CREATE TABLE event_user (sid TEXT NOT NULL REFERENCES event_sequence(aggregate_id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(sid, message_id, seq)) WITHOUT ROWID`,
+  `CREATE TABLE part_block (b INTEGER PRIMARY KEY, sid TEXT NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    first_id TEXT NOT NULL, last_id TEXT NOT NULL, raw_bytes INTEGER NOT NULL, payload BLOB NOT NULL)`,
+  `CREATE INDEX part_block_session_idx ON part_block(sid)`,
+  `CREATE TABLE part_loc (id TEXT PRIMARY KEY, b INTEGER NOT NULL, parent INTEGER NOT NULL) WITHOUT ROWID`,
+  `CREATE TABLE part_link (message_id TEXT NOT NULL REFERENCES message(id) ON DELETE CASCADE,
+    b INTEGER NOT NULL, parent INTEGER NOT NULL, PRIMARY KEY(message_id, b)) WITHOUT ROWID`,
+  `CREATE TABLE block_ref (hash TEXT NOT NULL REFERENCES cold_storage(hash) ON DELETE RESTRICT,
+    b INTEGER NOT NULL REFERENCES part_block(b) ON DELETE CASCADE, n INTEGER NOT NULL, PRIMARY KEY(hash, b)) WITHOUT ROWID`,
+  `CREATE INDEX block_ref_block_idx ON block_ref(b)`,
+  `CREATE TRIGGER retire_event_block AFTER DELETE ON event_block BEGIN
+    DELETE FROM event_loc WHERE b = old.b AND id BETWEEN old.first_id AND old.last_id;
+  END`,
+  `CREATE TRIGGER retire_part_block AFTER DELETE ON part_block BEGIN
+    DELETE FROM part_loc WHERE b = old.b AND id BETWEEN old.first_id AND old.last_id;
+    DELETE FROM part_link WHERE b = old.b AND message_id IN (SELECT id FROM message WHERE session_id = old.sid);
+  END`,
+  `CREATE TRIGGER retire_part_link AFTER DELETE ON part_link BEGIN
+    DELETE FROM part_loc WHERE b = old.b AND parent = old.parent AND id BETWEEN
+      (SELECT first_id FROM part_block WHERE b = old.b) AND (SELECT last_id FROM part_block WHERE b = old.b);
+  END`,
+])
 
 type V1MessageData = Omit<SessionV1.Info, "id" | "sessionID">
 type V1PartData = Omit<SessionV1.Part, "id" | "sessionID" | "messageID">
