@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Scope } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 
 class Value extends Context.Service<Value, { readonly value: string }>()("test/LayerNodeValue") {}
@@ -35,6 +35,30 @@ describe("layer node", () => {
   test("builds a dependency graph", async () => {
     const program = Effect.map(Greeting, (item) => item.value).pipe(Effect.provide(build(LayerNode.group([greeting]))))
     expect(await Effect.runPromise(program)).toBe("hello production")
+  })
+
+  test("shares a composed node's resources only within its owning scope", async () => {
+    const open = new Set<object>()
+    const resource = Layer.fromBuild((_memo, scope) =>
+      Effect.gen(function* () {
+        const item = Value.of({ value: "resource" })
+        open.add(item)
+        yield* Scope.addFinalizer(scope, Effect.sync(() => open.delete(item)))
+        return Context.make(Value, item)
+      }),
+    )
+    const dependency = make({ service: Value, layer: resource, deps: [] })
+    const shared = make({ service: Greeting, layer: greetingLayer, deps: [dependency] })
+    const layer = LayerNode.compile(LayerNode.group([shared, shared]), [], "shared")
+    const run = Effect.map(Greeting, () => [...open]).pipe(Effect.provide(layer))
+
+    const first = await Effect.runPromise(run)
+    expect(first).toHaveLength(1)
+    expect(open.size).toBe(0)
+    const second = await Effect.runPromise(run)
+    expect(second).toHaveLength(1)
+    expect(second[0]).not.toBe(first[0])
+    expect(open.size).toBe(0)
   })
 
   test("exposes roots but hides transitive dependencies", () => {
