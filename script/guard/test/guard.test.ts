@@ -539,6 +539,88 @@ describe("改动规模：按提交计，不读基线", () => {
     return f
   }
 
+  const line = (length: number) => `export const s = "${"x".repeat(length - 19)}"`
+
+  test("新增行均长：TS 和 TSX 分别向上取整，按暂存内容检查，规模理由不放行", async () => {
+    await using fx = await fixture({})
+    await fx.run("--write-baseline")
+    const ts = "script/long.ts"
+    const tsx = "packages/core/test/long.test.tsx"
+    await fx.write(ts, line(48).replace("xxxx", "\u2028@@ "))
+    await fx.write(tsx, line(43))
+    await fx.write("script/unicode.ts", line(47).replace("xx", "x𠮷"))
+    await fx.write("script/blank.tsx", `${line(84)}\n\n`)
+    // 将 NUL 放在足够长的文本前缀之后，让 Git 生成包含 NUL 的文本补丁。
+    const prefix = `//${"x".repeat(45)}\n`.repeat(175)
+    await fx.write("script/z.ts", prefix + line(48).replace("xx", "\0\0"))
+    for (const file of ["doc.md", "types.d.ts", "generated/a.ts", "generated-effect/b.tsx", "c.gen.ts"])
+      await fx.write(file, line(90))
+    fx.git("add", "-A")
+    await fx.write(ts, line(20))
+    const message = await msg(fx, "feat\n\nGuard-Allow-Large: 大改动")
+    const result = await fx.run("--staged", "--message", message)
+    expect(result.json.violations).toMatchObject([
+      { rule: "added-line-length", file: tsx, count: 43, allowed: 42 },
+      { rule: "added-line-length", file: ts, count: 48, allowed: 47 },
+      { rule: "added-line-length", file: "script/z.ts", allowed: 47 },
+    ])
+    expect(result.code).toBe(1)
+  })
+
+  test("新增行均长：按旧路径读完整文件，合并各段增删并允许等于上限", async () => {
+    const old = [line(60), "//" + "a".repeat(48), "//" + "b".repeat(53), "", ""].join("\n")
+    const moved = "script/文件 moved.ts"
+    const multi = "script/multi.ts"
+    const longer = "script/over.ts"
+    const compact = "script/compact.ts"
+    const replace = "script/replace.ts"
+    await using fx = await fixture({
+      "a.md": "target",
+      "script/before.ts": old,
+      [multi]: `${line(100)}\n\n//${"m".repeat(38)}\n`,
+      [longer]: old,
+      [compact]: "export const a = 12345678\nexport const b = 12345678\n",
+      [replace]: line(100) + "\n\nexport {}\n",
+    })
+    fx.git("add", "a.md", "script")
+    await fx.run("--write-baseline")
+    const blob = fx.git("rev-parse", "HEAD:a.md").stdout.toString().trim()
+    fx.git("mv", "script/before.ts", moved)
+    await fx.write(moved, old + "//" + "y".repeat(46))
+    await fx.write(multi, `${line(110)}\n\n//${"n".repeat(51)}\n`)
+    await fx.write(longer, old + "//" + "y".repeat(47))
+    await fx.write(compact, "export const a = 12345678; export const b = 12345678")
+    await fx.write(replace, line(115) + "\n\nexport {}\n")
+    fx.git("add", "script")
+    fx.git("update-index", "--cacheinfo", `120000,${blob},a.md`)
+    const result = await fx.run("--staged", "--message", await msg(fx, "fix"))
+    expect(result.json.violations).toMatchObject([
+      { file: compact, rule: "added-line-length", allowed: 47 },
+      { file: multi, rule: "added-line-length", count: 81.5, allowed: 81 },
+      { file: longer, rule: "added-line-length", allowed: 48 },
+    ])
+  })
+
+  test("新增行均长：逐提交检查，后续缩短和规模放行都不能抵消前次超限", async () => {
+    await using fx = await fixture({})
+    await fx.run("--write-baseline")
+    const file = "script/value.ts"
+    const commit = async (content: string) => {
+      await fx.write(file, content)
+      fx.git("add", file)
+      fx.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "feat\n\nGuard-Allow-Large: 批处理")
+      return fx.git("rev-parse", "HEAD").stdout.toString().trim()
+    }
+    const base = await commit(line(20))
+    const first = await commit(line(48))
+    await commit(line(20))
+    const r = await fx.run("--commit", "HEAD", "--changed-since", base, "--allow-large")
+    expect(r.json.violations).toMatchObject([
+      { rule: "added-line-length", file, key: expect.stringContaining(first.slice(0, 8)), allowed: 47 },
+    ])
+    expect(r.code).toBe(1)
+  })
+
   test("暂存区净增超过预算 → 失败；提交信息带放行标记 → 通过；没有提交信息（pre-commit）→ 跳过", async () => {
     const fx = await fixture({ "packages/core/src/a.ts": `export const a = 1\n` })
     await fx.run("--write-baseline")

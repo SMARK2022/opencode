@@ -383,6 +383,8 @@ export const CHANGE_BUDGET = 300 // 单个提交：src 非测试代码净增行�
 export const BIG_FILE_LINES = 2000 // 超过这个行数的文件……
 export const BIG_FILE_GROWTH = 100 // ……单个提交里最多净增这么多行
 export const TINY_MODULE_LINES = 40 // 新文件少于这么多有效行且只有一个导入方 → 合并回去
+export const LINE_LENGTH_BASE = { ts: 40.51, tsx: 36.35 }
+export const LINE_LENGTH_FACTOR = 1.15
 export const OTHER_RULES: Record<string, { level: Level; fix: string }> = {
   "guard-change": {
     level: "error",
@@ -395,6 +397,10 @@ export const OTHER_RULES: Record<string, { level: Level; fix: string }> = {
   "file-lines": {
     level: "error",
     fix: `文件已超过 ${BIG_FILE_LINES} 行，单个提交里最多再净增 ${BIG_FILE_GROWTH} 行。新逻辑抽成内聚的模块；确有必要时写 \`${ALLOW_LARGE_TRAILER}: 理由\` 交给人确认。`,
+  },
+  "added-line-length": {
+    level: "error",
+    fix: "新增行平均长度超限。精简过密的表达式，避免合并多行代码来规避行数预算。",
   },
   "tiny-module": {
     level: "error",

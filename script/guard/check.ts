@@ -53,7 +53,7 @@ import {
 import { graph, type Edge } from "./graph"
 import { syntax } from "./syntax"
 import { measure } from "./shape"
-import { renderMarkdown } from "./report"
+import { renderMarkdown, SIZE_KEYS } from "./report"
 import { rangeSize, stagedSize, worktreeSize, type SizeHit } from "./size"
 import { lint } from "./lint"
 import { identifyMatch, type Finding, type Hit } from "./identity"
@@ -781,8 +781,9 @@ const sortCounts = (c: Counts) =>
 
 // ── 输出 ──
 // 改动规模类规则的 key 已经说明位置（提交或文件），不带行号
-const where = (v: Violation) =>
-  ["change-size", "file-lines", "tiny-module"].includes(v.rule) ? v.key : `${v.key}:${v.lines[0]}`
+function where(v: Violation) {
+  return SIZE_KEYS.has(v.rule) ? v.key : `${v.key}:${v.lines[0]}`
+}
 function printConsole(r: CheckResult) {
   for (const n of r.notes) console.log(`ℹ ${n}`)
   const groups = Map.groupBy(r.violations, (v) => v.rule)

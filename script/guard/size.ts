@@ -1,14 +1,23 @@
-// 改动规模规则：change-size（单个提交净增）、file-lines（大文件单次增长）、tiny-module（只有一个导入方的小新文件）。
+// 改动规模：提交净增、大文件增长、新增行均长与小模块拆分。
 // 与存量规则不同，它们不读基线，只看“这一次改了什么”，所以按提交计算，不与上游比较。
 import path from "node:path"
 import { existsSync, readFileSync } from "node:fs"
-import { collectImports, git, isSrcFile, pjoin, posix } from "./lib"
-import { ALLOW_LARGE_TRAILER, BIG_FILE_GROWTH, BIG_FILE_LINES, CHANGE_BUDGET, TINY_MODULE_LINES } from "./rules"
+import { collectImports, commitSources, git, isSrcFile, pjoin, posix } from "./lib"
+import {
+  ALLOW_LARGE_TRAILER,
+  BIG_FILE_GROWTH,
+  BIG_FILE_LINES,
+  CHANGE_BUDGET,
+  LINE_LENGTH_BASE,
+  LINE_LENGTH_FACTOR,
+  TINY_MODULE_LINES,
+} from "./rules"
 
 export type SizeHit = { rule: string; key: string; file: string; count: number; allowed: number; warn?: boolean }
 
 // 一次“改动”：暂存区、范围内的一个提交，或工作区里的一组文件
-type Change = { label: string; message?: string; numstat: string; lineCount: (file: string) => number }
+type Change = { label: string; message?: string; rows: Row[]; lineCount: (file: string) => number }
+type Row = { file: string; old: string; net: number; added: number; index: number }
 // 读取改动后的树：暂存区（:path）、某个提交（sha:path）或工作区
 type Tree = { read: (file: string) => string | undefined; grep: (word: string) => string[] }
 
@@ -20,20 +29,76 @@ const lines = (text: string | undefined) => (text === undefined ? 0 : text.split
 
 // `git diff --numstat -z -M`：重命名记为一行（旧路径、新路径），否则改名会被算成整文件新增
 function parseNumstat(out: string) {
-  const rows: { file: string; net: number }[] = []
+  const rows: Row[] = []
   const t = out.split("\0")
-  for (let i = 0; i < t.length; i++) {
+  for (let i = 0, index = 0; i < t.length; i++, index++) {
     if (!t[i]) continue
-    const [add, del, file] = t[i].split("\t")
-    const target = file === "" ? t[(i += 2)] : file
+    const [add, del, ...name] = t[i].split("\t")
+    const file = name.join("\t")
+    const old = file || t[++i]
+    const target = file || t[++i]
     if (add === "-" || !target) continue
-    rows.push({ file: posix(target), net: Number(add) - Number(del) })
+    rows.push({ file: posix(target), old, net: Number(add) - Number(del), added: Number(add), index })
+  }
+  return rows
+}
+
+function average(rows: string[]) {
+  if (!rows.length) return 0
+  return rows.reduce((sum, row) => sum + Array.from(row).length, 0) / rows.length
+}
+
+function measure(repo: string, base: string, out: SizeHit[], commit?: string) {
+  const diff = Bun.spawnSync([
+    "git",
+    "-C",
+    repo,
+    "diff",
+    "-M",
+    "--numstat",
+    "-z",
+    "--patch",
+    "-U0",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--submodule=short",
+    ...(commit ? [base, commit] : ["--cached", base]),
+  ])
+  if (diff.exitCode !== 0) throw new Error(diff.stderr.toString())
+  const raw = diff.stdout.toString()
+  const boundary = raw.indexOf("\0\0")
+  const rows = parseNumstat(raw.slice(0, boundary))
+  const files = rows.filter(
+    ({ file, added }) => added && /\.tsx?$/.test(file) && !file.endsWith(".d.ts") && !GENERATED.test(file),
+  )
+  if (!files.length) return rows
+  const previous = commitSources(repo, base).read(files.map((row) => row.old))
+
+  // 类型切换时 Git 为同一条统计输出删除、新增两段补丁。用完整文件头归并，路径仍取自 -z。
+  const parts = raw.slice(boundary + 2).split(/\r?\n(?=diff --git )/)
+  const groups = [...Map.groupBy(parts, (part) => part.slice(0, part.indexOf("\n"))).values()]
+  for (const { file, old, added, net, index } of files) {
+    const body = groups[index].flatMap((part) => part.split(/\r?\n@@ [^\n]*/).slice(1))
+    const changes = body.flatMap((hunk) => hunk.split(/\r?\n/))
+    const additions = changes.filter((line) => line.startsWith("+"))
+    const deletions = changes.filter((line) => line.startsWith("-"))
+    if (additions.length !== added || deletions.length !== added - net) throw new Error(`Git 补丁与行数不符：${file}`)
+    const count = average(additions.map((s) => s.slice(1)))
+    const deleted = average(deletions.map((s) => s.slice(1)))
+    const original = previous.get(old)
+    const before = original ? average(original.replace(/\r?\n$/, "").split(/\r?\n/)) : 0
+    const project = file.endsWith(".tsx") ? LINE_LENGTH_BASE.tsx : LINE_LENGTH_BASE.ts
+    const allowed = Math.ceil(Math.max(project, before, deleted) * LINE_LENGTH_FACTOR)
+    if (count <= allowed) continue
+    const key = `${file}（${commit ? commit.slice(0, 8) : "暂存区"}）`
+    out.push({ rule: "added-line-length", file, key, count, allowed })
   }
   return rows
 }
 
 function judge(change: Change, opts: Options, out: SizeHit[], notes: string[]) {
-  const rows = parseNumstat(change.numstat).filter((r) => counted(r.file))
+  const rows = change.rows.filter((r) => counted(r.file))
   const net = rows.reduce((s, r) => s + r.net, 0)
   const found: SizeHit[] = []
   if (net > CHANGE_BUDGET) {
@@ -98,7 +163,8 @@ export function stagedSize(repo: string, message: string, opts: Options) {
     read: (f) => (git(repo, "cat-file", "-e", `:${f}`).ok ? git(repo, "show", `:${f}`).out : undefined),
     grep: (w) => grepOut(git(repo, "grep", "--cached", "-l", "-F", "-e", w, "--", "packages").out),
   }
-  judge({ label: "暂存区", message, numstat: git(repo, "diff", "--cached", "--numstat", "-z", "-M", head).out, lineCount: (f) => lines(tree.read(f)) }, opts, out, notes)
+  const rows = measure(repo, head, out)
+  judge({ label: "暂存区", message, rows, lineCount: (f) => lines(tree.read(f)) }, opts, out, notes)
   tinyModules(grepOut(git(repo, "diff", "--cached", "--name-only", "-M", "--diff-filter=A", head).out), tree, out)
   return { hits: out, notes }
 }
@@ -113,7 +179,7 @@ export function rangeSize(repo: string, since: string, sha: string, opts: Option
     judge({
       label: `${c.slice(0, 8)} ${subject.slice(0, 50)}`,
       message: git(repo, "log", "-1", "--format=%B", c).out,
-      numstat: git(repo, "diff", "--numstat", "-z", "-M", parent, c).out,
+      rows: measure(repo, parent, out, c),
       lineCount: (f) => lines(git(repo, "show", `${c}:${f}`).out),
     }, opts, out, notes)
   }
@@ -133,7 +199,8 @@ export function worktreeSize(repo: string, files: string[]) {
   const untracked = new Set(grepOut(git(repo, "ls-files", "--others", "--exclude-standard", "--", ...files).out))
   const numstat = git(repo, "diff", "--numstat", "-z", "-M", "HEAD", "--", ...files).out +
     [...untracked].map((f) => `${lines(read(f))}\t0\t${f}\0`).join("")
-  judge({ label: "本会话改动", numstat, lineCount: (f) => lines(read(f)) }, { warnOnly: true }, out, notes)
+  const rows = parseNumstat(numstat)
+  judge({ label: "本会话改动", rows, lineCount: (f) => lines(read(f)) }, { warnOnly: true }, out, notes)
   const added = [...untracked, ...grepOut(git(repo, "diff", "--name-only", "-M", "--diff-filter=A", "HEAD", "--", ...files).out)]
   const tree: Tree = { read, grep: (w) => grepOut(git(repo, "grep", "--untracked", "-l", "-F", "-e", w, "--", "packages").out) }
   tinyModules(added, tree, out)

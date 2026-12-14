@@ -15,7 +15,7 @@ const flag = (args: string[], name: string) => (args.includes(name) ? args[args.
 // 复杂度类规则记录的是超额量，不是"处数"，不计入存量总数
 export const SIZE_RULES = new Set(["cc-excess", "depth-excess"])
 // 改动规模类规则：位置就是 key（提交或文件），不带行号
-const SIZE_KEYS = new Set(["change-size", "file-lines", "tiny-module"])
+export const SIZE_KEYS = new Set(["change-size", "file-lines", "tiny-module", "added-line-length"])
 const ruleInfo = (rule: string) =>
   BOUNDARY_RULES[rule] ??
   SHAPE_RULES[rule] ??
@@ -34,10 +34,12 @@ export function renderMarkdown(r: CheckResult) {
   for (const n of r.notes) out.push(`\n> ${n}`)
   if (r.violations.length) {
     out.push(`\n| 级别 | 规则 | 位置 | 计数 / 允许 |\n|---|---|---|---|`)
-    for (const v of [...errors, ...warns].slice(0, 60))
+    for (const v of [...errors, ...warns].slice(0, 60)) {
+      const location = SIZE_KEYS.has(v.rule) ? v.key : `${v.key}:${v.lines[0]}`
       out.push(
-        `| ${v.level === "error" ? "错误" : "提示"} | \`${v.rule}\` | \`${(SIZE_KEYS.has(v.rule) ? v.key : `${v.key}:${v.lines[0]}`).replaceAll("|", "\\|")}\` | ${v.count} / ${v.allowed} |`,
+        `| ${v.level === "error" ? "错误" : "提示"} | \`${v.rule}\` | \`${location.replaceAll("|", "\\|")}\` | ${v.count} / ${v.allowed} |`,
       )
+    }
     if (r.violations.length > 60) out.push(`\n…另有 ${r.violations.length - 60} 条，见 artifact 中的 guard.json。`)
     out.push(`\n<details><summary>修复方向</summary>\n`)
     for (const rule of new Set(r.violations.map((v) => v.rule))) out.push(`- \`${rule}\`：${ruleInfo(rule).fix}`)
