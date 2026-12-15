@@ -359,7 +359,8 @@ function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv
     forceKillAfter: TERMINATION_GRACE_MS,
   })
   // 捕获寿命只在WinPS叶子选择；共享参数、环境和权限顺序保持原样。
-  return process.platform === "win32" && Shell.ps(shell) ? WindowsShellOutput.mark(result) : result
+  if (process.platform === "win32" && Shell.ps(shell)) WindowsShellOutput.mark(result, invocation.script)
+  return result
 }
 
 // 只检查解析出的命令头，不能把 echo 参数或路径里的 grep 当成执行工具。

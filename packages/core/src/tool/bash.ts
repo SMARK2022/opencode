@@ -352,7 +352,9 @@ const layer = Layer.effectDiscard(
                 forceKillAfter: Duration.millis(500),
               })
               // 标记最终交给AppProcess的对象，普通命令与非Windows继续原EOF合同。
-              if (process.platform === "win32" && Shell.ps(shell)) WindowsShellOutput.mark(command)
+              if (process.platform === "win32" && Shell.ps(shell)) {
+                WindowsShellOutput.mark(command, invocation.script)
+              }
               const timeout = input.timeout ?? DEFAULT_TIMEOUT_MS
               let ended = false
               const finish = Effect.fnUntraced(function* (result?: AppProcess.RunResult, interrupted = false) {

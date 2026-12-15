@@ -88,16 +88,16 @@ const toErrno = (value: number) => {
 
 // ---------- 命令标记 ----------
 
-const markedCommands = new WeakSet<StandardCommand>()
+const captureScript = Symbol("captureScript")
 
 // 只有 ShellTool 能选择前台调用寿命；共享 spawner 的其他消费者继续等待真正 EOF。
 // 标记附着于本次 command 对象，不进入 env 或脚本，也不会被后台子进程继承。
-export function mark(command: StandardCommand) {
-  markedCommands.add(command)
+export function mark(command: StandardCommand, script?: string) {
+  Object.defineProperty(command, captureScript, { value: script })
   return command
 }
 
-export const has = (command: StandardCommand) => markedCommands.has(command)
+export const has = (command: StandardCommand) => Object.hasOwn(command, captureScript)
 
 // open：前台进程存活，正常读取；draining：前台已退出，只排空已产生的字节；
 // closing：取消并释放全部资源。close 可从任意阶段进入 closing。
@@ -340,6 +340,7 @@ type StreamName = "stdout" | "stderr"
 const WireCommand = Schema.Struct({
   file: Schema.String.check(Schema.isMinLength(1)),
   args: Schema.Array(Schema.String),
+  script: Schema.optional(Schema.String),
   cwd: Schema.optional(Schema.String),
   env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   killSignal: Schema.optional(Schema.Literals(["SIGTERM", "SIGKILL", "SIGINT"])),
@@ -426,7 +427,10 @@ function remoteReadable(grant: (seq: number) => void) {
   }
 }
 
-export function openRemote(command: StandardCommand, opts: { cwd?: string; env?: NodeJS.ProcessEnv }): RemoteSession {
+export function openRemote(
+  command: StandardCommand & { [captureScript]?: string },
+  opts: { cwd?: string; env?: NodeJS.ProcessEnv },
+): RemoteSession {
   const executionID = crypto.randomUUID()
   const options = command.options
   // V1使用毫秒数字、V2使用Duration；wire边界统一取毫秒，不修改原command或共享KillOptions合同。
@@ -443,6 +447,7 @@ export function openRemote(command: StandardCommand, opts: { cwd?: string; env?:
   const wire: WireCommand = {
     file: command.command,
     args: [...command.args],
+    script: command[captureScript],
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
     ...(commandEnv ? { env: commandEnv } : {}),
     ...(killSignal ? { killSignal } : {}),
@@ -731,7 +736,7 @@ export async function runHost(): Promise<number> {
         ChildProcess.make(wire.file, wire.args, {
           cwd: wire.cwd,
           env: wire.env,
-          stdin: "ignore",
+          stdin: wire.script === undefined ? "ignore" : "pipe",
           detached: false,
           ...(wire.killSignal ? { killSignal: wire.killSignal } : {}),
           ...(wire.forceKillAfter !== undefined ? { forceKillAfter: wire.forceKillAfter } : {}),
@@ -748,6 +753,8 @@ export async function runHost(): Promise<number> {
       const forwarding = yield* Effect.forkScoped(
         Effect.all([forward(handle.stdout, "stdout"), forward(handle.stderr, "stderr")], { concurrency: "unbounded" }),
       )
+      // 写入 stdin 时并发转发双流，避免管道互相阻塞；PowerShell 读到 EOF 后才解析完整脚本。
+      if (wire.script !== undefined) yield* Stream.run(Stream.make(Buffer.from(wire.script, "utf16le")), handle.stdin)
       const exit = yield* Effect.exit(handle.exitCode)
       const payload =
         exit._tag === "Success"

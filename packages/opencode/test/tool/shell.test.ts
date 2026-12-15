@@ -3668,6 +3668,29 @@ describe("tool.shell execution notice policy", () => {
 
 describe.skipIf(process.platform !== "win32")("tool.shell native script fidelity", () => {
   for (const item of ps) {
+    it.live(
+      `runs long PowerShell commands without expanding literal text [${item.label}]`,
+      () =>
+        withShell(
+          item,
+          runIn(
+            projectRoot,
+            Effect.gen(function* () {
+              const command = [
+                `$value = '中文 "quoted" $HOME'`,
+                "#".repeat(15_139),
+                "Write-Output $value",
+                "exit 9",
+              ].join("\n")
+              const result = yield* run({ command })
+              expect(result.output).toContain('中文 "quoted" $HOME')
+              expect(result.metadata.exit).toBe(9)
+            }),
+          ),
+        ),
+      30_000,
+    )
+
     // 每次run都新建宿主与Shell；状态案例独立，时间保护也按单次调用生效。
     // 保留原场景与30秒界限，避免累计平台启动成本挤占后续案例的执行时间。
     const cases = [

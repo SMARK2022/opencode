@@ -77,13 +77,21 @@ const flatten = (command: ChildProcess.Command) => {
   }
 }
 
+export function describeArgs(command: ChildProcess.StandardCommand) {
+  const args = command.args
+  if (WindowsShellOutput.has(command) && args.at(-2) === "-EncodedCommand") {
+    return `${args.slice(0, -1).join(" ")} <${args[args.length - 1].length} chars>`
+  }
+  return args.join(" ")
+}
+
 const toPlatformError = (
   method: string,
   err: NodeJS.ErrnoException,
   command: ChildProcess.Command,
 ): PlatformError.PlatformError => {
   const cmd = flatten(command)
-    .commands.map((x) => `${x.command} ${x.args.join(" ")}`)
+    .commands.map((x) => `${x.command} ${describeArgs(x)}`)
     .join(" | ")
   return PlatformError.systemError({
     _tag: toTag(err),
@@ -478,7 +486,7 @@ export const make = Effect.gen(function* () {
               {
                 cwd: dir,
                 env: env(command.options),
-                stdio: capture ? ["ignore", ...capture.descriptors] : stdios(sin, sout, serr, extra),
+                stdio: capture ? [input(sin.stream), ...capture.descriptors] : stdios(sin, sout, serr, extra),
                 detached: command.options.detached ?? process.platform !== "win32",
                 shell: command.options.shell,
                 // cmd自行解析/c脚本；Node的反斜杠转义会破坏其中路径和嵌套引号。
@@ -594,7 +602,7 @@ export const make = Effect.gen(function* () {
             }),
           })
         }
-        case "PipedCommand": {
+        default: {
           const flat = flatten(command)
           const [head, ...tail] = flat.commands
           let handle = spawnCommand(head)

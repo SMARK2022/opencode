@@ -494,6 +494,29 @@ describe("BashTool", () => {
   )
 
   if (process.platform === "win32") {
+    it.live("delivers a long PowerShell script with its original approval and native status", () =>
+      Effect.acquireUseRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.gen(function* () {
+          const command = [
+            "$text = @'", "汉𠮷".repeat(22_000), "'@",
+            "Write-Output $text.Length", "[Console]::Error.Write('错误')", "cmd /d /c exit 7",
+          ].join("\r\n")
+          for (const shell of [Bun.which("pwsh"), Bun.which("powershell")]) {
+            if (!shell) continue
+            reset()
+            const result = yield* withTool(tmp.path, (registry) => settleTool(registry, call({ command, compress_output: false })), LayerNode.compile(AppProcess.node), shell)
+            const text = result.output?.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("")
+            expect(text).toContain("66000")
+            expect(text).toContain("错误")
+            expect(result.output?.structured).toMatchObject({ exit: 7 })
+            expect(assertions).toMatchObject([{ action: "bash", resources: [command], save: [command] }])
+          }
+        }),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ), 30_000,
+    )
+
     it.live("preserves PowerShell UTF-8, quotes, inherited env and exit through the real Core leaf", () =>
       Effect.acquireUseRelease(
         Effect.promise(() => tmpdir()),

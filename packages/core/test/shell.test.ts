@@ -117,6 +117,21 @@ true`
     expect(env).toEqual({ PATH: "configured-path", JAVA_TOOL_OPTIONS: "-Xmx1g", RUBYOPT: "-w", PYTHONUTF8: "0" })
   })
 
+  test("keeps the Windows PowerShell launch within the command line limit", () => {
+    // 同长路径的编码调用恰好占满 32767 个单元；路径中的空格会再引入一对引号。
+    const boundary = "#".repeat(11_761)
+    const plain = Shell.cmd("/abcde/pwsh", boundary, "win32")
+    const quoted = Shell.cmd("/abc d/pwsh", boundary, "win32")
+    expect([plain.script, quoted.script?.includes(boundary)]).toEqual([undefined, true])
+
+    const command = "Write-Output '中文 𠮷 $HOME'\r\n#".padEnd(15_139, "x")
+    for (const shell of ["pwsh", "powershell"]) {
+      const invocation = Shell.cmd(shell, command, "win32")
+      expect([shell, ...invocation.args].join(" ").length).toBeLessThan(32_767)
+      expect(invocation.script).toContain(command)
+    }
+  })
+
   test("preserves native Python scripts through the real transport without speculative quoting", () => {
     // 旧改写的正反输入都保留为原生脚本，传输不得插入Legacy绑定或吞掉反斜杠。
     for (const command of [
@@ -130,8 +145,7 @@ true`
         const invocation = Shell.cmd(shell, command, platform)
         const body = invocation.args.at(-1)
         if (!body) throw new Error("expected native command transport")
-        // 只在PowerShell解开UTF-16传输，其余shell仍接收单个原文参数；不运行解释器。
-        const script = shell === "pwsh" ? Buffer.from(body, "base64").toString("utf16le") : body
+        const script = invocation.script ?? (shell === "pwsh" ? Buffer.from(body, "base64").toString("utf16le") : body)
         expect(script).toContain(command)
         expect(script).not.toContain("$PSNativeCommandArgumentPassing = 'Legacy'")
       }

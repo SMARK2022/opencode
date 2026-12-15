@@ -183,8 +183,7 @@ export function cmd(file: string, command: string, platform: string = process.pl
     // cmd /s会剥去最外层引号；包装整个脚本才能保留可执行路径与参数原有引号。
     return { command: file, args: name(file) === "cmd" ? ["/d", "/s", "/c", `"${command}"`] : ["-c", command], shell: false }
   }
-  // Windows PowerShell仍走既有UTF-16传输及UTF-8输出，不重复解释脚本文本。
-  // UTF-16LE base64 只传输脚本文本；Console 与管道生产端使用无 BOM 的 UTF-8。
+  // 脚本以 UTF-16LE 传输；Console 与管道生产端使用无 BOM 的 UTF-8。
   const script = [
     "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)",
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
@@ -205,10 +204,18 @@ export function cmd(file: string, command: string, platform: string = process.pl
     // stderr 必须保持原生字节，避免 PowerShell 按控制台编码提前解释 CP936。
     "} 3>&1 4>&1 5>&1 6>&1",
   ].join("\n")
+  // 显式文本格式降低 PowerShell 信息流被序列化为 CLIXML 的概率。
+  const flags = ["-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text"]
+  // CreateProcessW 计入路径引号、末参数前的空格和 NUL。Base64 每三个字节占四个单元。
+  const prefix = [file, ...flags, "-EncodedCommand"].join(" ").length + (/[ \t]/.test(file) ? 2 : 0)
+  const encoded = 4 * Math.ceil((script.length * 2) / 3)
+  if (prefix + encoded + 2 > 32_767) {
+    const reader = "& ([ScriptBlock]::Create([IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::Unicode).ReadToEnd()))"
+    return { command: file, args: [...flags, "-Command", reader], script, shell: false }
+  }
   return {
     command: file,
-    // 显式文本格式降低 PowerShell 信息流被序列化为 CLIXML 的概率。
-    args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    args: [...flags, "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
     // 显式 argv 不能再经 shell 包装，否则引号和中文会被第二次解释。
     shell: false,
   }

@@ -85,7 +85,8 @@ export const requireExitIn =
 
 const describeCommand = (command: ChildProcess.Command): string => {
   if (command._tag === "StandardCommand") {
-    return command.args.length ? `${command.command} ${command.args.join(" ")}` : command.command
+    if (command.args.length === 0) return command.command
+    return `${command.command} ${CrossSpawnSpawner.describeArgs(command)}`
   }
   return `${describeCommand(command.left)} | ${describeCommand(command.right)}`
 }

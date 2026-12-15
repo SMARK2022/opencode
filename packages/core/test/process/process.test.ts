@@ -7,6 +7,8 @@ import { Effect, Exit, Fiber, Stream } from "effect"
 import { ChildProcess } from "effect/unstable/process"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AppProcess } from "@opencode-ai/core/process"
+import { Shell } from "@opencode-ai/core/shell"
+import { WindowsShellOutput } from "@opencode-ai/core/windows-shell-output"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(LayerNode.compile(AppProcess.node))
@@ -28,6 +30,38 @@ const waitForFile = (file: string) =>
 
 describe("AppProcess", () => {
   describe("run", () => {
+    it.live(
+      "summarizes internal PowerShell payloads in capture failures",
+      () =>
+        Effect.acquireUseRelease(
+          Effect.promise(() =>
+            fs.mkdtemp(path.join(tmpdir(), "opencode-process-shell-")),
+          ),
+          (dir) =>
+            Effect.gen(function* () {
+              const svc = yield* AppProcess.Service
+              const file = path.join(dir, "pwsh.exe")
+              yield* Effect.promise(() => fs.writeFile(file, "not an executable"))
+              const args = Shell.cmd("pwsh", "Write-Output 42", "win32").args
+              const command = WindowsShellOutput.mark(
+                ChildProcess.make(file, args, { stdin: "ignore" }),
+              )
+              const error = yield* Effect.flip(svc.run(command))
+              expect(error.message.includes(args[args.length - 1])).toBe(false)
+              expect(error.message).toContain(file)
+              expect(error.message).toContain("-EncodedCommand <1360 chars>")
+              expect(error.message).toMatch(
+                /shell capture host (?:lost|failed at execute).*executionID=.*hostPID=/,
+              )
+            }),
+          (dir) =>
+            Effect.promise(() =>
+              fs.rm(dir, { recursive: true, force: true }),
+            ),
+        ),
+      15_000,
+    )
+
     it.effect(
       "captures stdout and exit code zero",
       Effect.gen(function* () {
