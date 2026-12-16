@@ -32,45 +32,77 @@ self.onmessage = ({ data }: MessageEvent<Command>) => {
 }
 
 function record(command: StartCommand) {
-  let native: NativePvRecorder | undefined
-  let handle: bigint | undefined
-  let started = false
-  let failure: unknown
-  try {
-    // require 发生在 Worker，TUI 线程不再触碰 `.node`，且缺失时不会回退到第二套 reader。
-    const recorder: NativePvRecorder = createRequire(import.meta.url)(command.native)
-    native = recorder
-    const initialized = recorder.init(command.frameLength, -1, command.bufferedFrames) // init 失败时尚未取得可释放的 handle。
-    if (initialized.status !== 0) throw new Error(`PvRecorder initialize failed with status ${initialized.status}`)
-    handle = initialized.handle // handle 是后续 stop/delete 的唯一 native 资源标识。
-    const startStatus = recorder.start(handle) // start 失败只 delete，不能先调用 stop。
-    if (startStatus !== 0) throw new Error(`PvRecorder start failed with status ${startStatus}`)
-    started = true // 该状态只记录 stop ownership，不参与 frame 判断。
-    self.postMessage({ type: "started" }) // 主线程收到 readiness 后才暴露 recorder handle。
-    const control = new Int32Array(command.control) // 共享原子位是唯一 stop 接受边界。
-    while (Atomics.load(control, 0) === 0) {
-      // 同步 read 在 Worker 内阻塞，不再阻塞 TUI event loop。
-      // 每帧独立 backing store，既适配 native 写回，也允许 postMessage 后转移所有权。
-      const frame = new Int16Array(new ArrayBuffer(command.frameLength * Int16Array.BYTES_PER_ELEMENT))
-      const readStatus = recorder.read(handle, frame) // read 错误保留为 primary failure。
-      if (readStatus !== 0) throw new Error(`PvRecorder read failed with status ${readStatus}`)
-      // 阻塞 read 结束后重新检查，禁止发送 stop 之后才完成的帧。
-      if (Atomics.load(control, 0) !== 0) break
-      self.postMessage({ type: "frame", frame }, [frame.buffer]) // 转移 backing store 后不再复用该帧。
+  const control = new Int32Array(command.control)
+  const stopped = () => Atomics.load(control, 0) !== 0
+  let ready = false
+  let delay = 0
+
+  function read(recorder: NativePvRecorder, handle: bigint) {
+    while (!stopped()) {
+      const frame = new Int16Array(command.frameLength)
+      const status = recorder.read(handle, frame)
+      // 同步读取期间发出的停止优先于设备失效，末帧不越过停止边界。
+      if (stopped()) return
+      if (status === 3 || status === 7) return
+      if (status !== 0) throw new Error(`PvRecorder read failed with status ${status}`)
+      delay = 0
+      self.postMessage({ type: "frame", frame }, [frame.buffer])
     }
-  // #558：read 错误保留为 primary failure——后续 cleanup 不得覆盖。
-  } catch (error) {
-    failure = error
   }
-  // Worker 是 native handle 唯一 owner；cleanup 各尝试一次，且不得覆盖 primary failure。
+
+  // 只有已启动过的录音才等待默认输入恢复。打开设备时 4、8 分别表示后端和运行时错误。
+  function available(stage: string, status: number) {
+    if (status === 0) return true
+    if (ready && (status === 4 || status === 8)) return false
+    throw new Error(`PvRecorder ${stage} failed with status ${status}`)
+  }
+
+  function capture(recorder: NativePvRecorder) {
+    const device = recorder.init(command.frameLength, -1, command.bufferedFrames)
+    if (!available("initialize", device.status)) return
+    let started = false
+    try {
+      if (stopped()) return
+      started = available("start", recorder.start(device.handle))
+      if (!started) return
+      if (!ready) self.postMessage({ type: "started" })
+      ready = true
+      read(recorder, device.handle)
+    } finally {
+      if (started) release(recorder, device.handle, "stop")
+      release(recorder, device.handle, "delete")
+    }
+  }
+
+  let recorder: NativePvRecorder | undefined
+  async function next() {
+    try {
+      if (!stopped()) {
+        const native: NativePvRecorder = recorder ?? createRequire(import.meta.url)(command.native)
+        recorder = native
+        capture(native)
+      }
+      if (stopped()) {
+        self.postMessage({ type: "stopped" })
+        self.close()
+        return
+      }
+      if (!delay) self.postMessage({ type: "reconnecting" })
+      await Atomics.waitAsync(control, 0, 0, delay).value
+      delay = Math.min(delay ? delay * 2 : 250, 2_000)
+      void next()
+    } catch (error) {
+      self.postMessage({ type: "error", message: error instanceof Error ? error.message : String(error) })
+      self.close()
+    }
+  }
+  void next()
+}
+
+function release(recorder: NativePvRecorder, handle: bigint, action: "stop" | "delete") {
   try {
-    if (native && handle !== undefined && started) native.stop(handle) // normal/read failure 均只尝试一次 stop。
-  } catch {}
-  try {
-    if (native && handle !== undefined) native.delete(handle) // delete failure 不覆盖 earlier failure。
-  } catch {}
-  if (failure) self.postMessage({ type: "error", message: failure instanceof Error ? failure.message : String(failure) })
-  // terminal 排在 cleanup 与全部 accepted frame 之后。
-  else self.postMessage({ type: "stopped" })
-  self.close()
+    recorder[action](handle)
+  } catch {
+    console.warn(`PvRecorder ${action} failed during cleanup`)
+  }
 }

@@ -1,9 +1,10 @@
 /** @jsxImportSource @opentui/solid */
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
+import { PromptVoiceRecorder } from "../../../src/prompt-voice-recorder"
 import { engine } from "@opentui/core"
 import { testRender, useRenderer } from "@opentui/solid"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
-import { onCleanup } from "solid-js"
+import { createSignal, onCleanup } from "solid-js"
 import type { QuestionRequest } from "@opencode-ai/sdk/v2"
 import { tmpdir } from "../../fixture/fixture"
 import { TestTuiContexts } from "../../fixture/tui-environment"
@@ -39,16 +40,23 @@ function request(multiple = false): QuestionRequest {
 // 该 helper 通过真实组件和 keymap 触发操作，最终只观察 SDK transport，不调用组件私有函数。
 async function expectQuestionRequest(
   info: QuestionRequest,
-  action: (app: Awaited<ReturnType<typeof testRender>>) => Promise<void>,
+  action: (app: Awaited<ReturnType<typeof testRender>>, refresh: (value: QuestionRequest) => void) => Promise<void>,
   expected: { operation: "reply" | "reject"; answers?: string[][] },
 ) {
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, "{}")
   const events = createEventSource()
+  const [current, refresh] = createSignal(info)
   // 同时记录路径、viewer workspace 和 Request body，防止只验证 URL 而遗漏 answers 合同。
   const requests: { path: string; workspace: string | null; body: unknown }[] = []
+  let failed = false
   const calls = createFetch(async (url, request, init) => {
-    if (!url.pathname.startsWith("/question/session/")) return
+    if (url.pathname === "/tui/voice/transcribe") {
+      if (failed) return json({ text: "recovered" })
+      failed = true
+      return Response.json({ message: "offline" }, { status: 502 })
+    }
+    if (!url.pathname.startsWith("/question/session/")) return undefined
     // 生成 SDK 将 body 放在 Request 上；clone 读取后仍保留原请求给后续 transport 使用。
     const text = request ? await request.clone().text() : typeof init?.body === "string" ? init.body : ""
     requests.push({
@@ -72,7 +80,7 @@ async function expectQuestionRequest(
             <RouteProvider initialRoute={{ type: "session", sessionID: info.sessionID }}>
               <TuiConfigProvider config={config}>
                 <SDKProvider url="http://test" directory={directory} testTransport={{ fetch: calls.fetch, events: events.source }}>
-                  <ThemeProvider mode="dark"><DialogProvider><QuestionPrompt request={info} /></DialogProvider></ThemeProvider>
+                  <ThemeProvider mode="dark"><DialogProvider><QuestionPrompt request={current()} /></DialogProvider></ThemeProvider>
                 </SDKProvider>
               </TuiConfigProvider>
             </RouteProvider>
@@ -90,11 +98,11 @@ async function expectQuestionRequest(
       await Bun.sleep(10)
     }
     expect(app.captureCharFrame()).toContain("Alpha")
-    await action(app)
+    await action(app, refresh)
     await wait(() => requests.length === 1)
     // 三者必须同时成立：Session/request 身份正确、无 viewer workspace 回退、操作 payload 完整。
     expect(requests[0]).toEqual({
-      path: `/question/session/${info.sessionID}/${info.id}/${expected.operation}`,
+      path: `/question/session/${info.sessionID}/${current().id}/${expected.operation}`,
       workspace: null,
       body: expected.answers ? { answers: expected.answers } : undefined,
     })
@@ -104,6 +112,54 @@ async function expectQuestionRequest(
     try { app.renderer.destroy() } finally { engine.detach() }
   }
 }
+
+test.each(["retry", "change"])("keeps voice retry local to a question: %s", async (action) => {
+  await using tmp = await tmpdir()
+  const file = tmp.path + "/answer.wav"
+  await Bun.write(file, "RIFF....WAVE")
+  const info = request()
+  const recorder = spyOn(PromptVoiceRecorder, "startPromptVoiceRecorder").mockResolvedValue({
+    file, stop: async () => {}, abort: async () => { await Bun.file(file).delete() },
+  })
+  try {
+    await expectQuestionRequest(info, async (app, refresh) => {
+      const show = async (label: string) => {
+        for (const start = performance.now(); performance.now() - start < 2000;) {
+          await app.renderOnce()
+          const lines = app.captureCharFrame().split("\n")
+          const y = lines.findIndex((line) => line.includes(label))
+          if (y >= 0) return { x: lines[y].indexOf(label), y }
+          await new Promise<void>((resolve) => setImmediate(resolve))
+        }
+        throw new Error(`Missing ${label}\n${app.captureCharFrame()}`)
+      }
+      const toggle = () => app.mockInput.pressKey(process.platform === "darwin" ? "F8" : "v", { meta: process.platform !== "darwin" })
+      app.mockInput.pressKey("2")
+      await show("Type your own answer")
+      toggle()
+      await show("Rec 00:")
+      toggle()
+      const button = await show("Retry")
+      if (action === "change") {
+        refresh({ ...info, id: "que_next" })
+        await show("voice")
+        expect(await Bun.file(file).exists()).toBe(false)
+        await app.mockInput.typeText("bravo")
+        await show("bravo")
+        app.mockInput.pressEnter()
+        return
+      }
+      refresh({ ...info })
+      await app.renderOnce()
+      await app.mockMouse.click(button.x + 1, button.y)
+      await show("recovered")
+      await show("voice")
+      app.mockInput.pressEnter()
+    }, { operation: "reply", answers: [[action === "change" ? "bravo" : "recovered"]] })
+  } finally {
+    recorder.mockRestore()
+  }
+})
 
 test("single-pick replies with the request Session identity", async () => {
   // 数字键直接选择会绕过 Confirm，因此单独锁定这条立即 reply 分支。

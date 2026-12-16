@@ -2,6 +2,7 @@ import { TextareaRenderable, TextAttributes } from "@opentui/core"
 import { useTheme } from "../context/theme"
 import { useDialog, type DialogContext } from "./dialog"
 import { Show, createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { VoiceRetry } from "../component/voice-retry"
 import { Spinner } from "../component/spinner"
 import { useTuiConfig } from "../config"
 import { useSDK } from "../context/sdk"
@@ -43,8 +44,10 @@ export function DialogPrompt(props: DialogPromptProps) {
     type: "idle",
   })
   const voiceInputBusy = () => voiceInputStatus().type !== "idle"
+  const retrying = () => voiceInputStatus().type === "retry"
   const voiceShortcut = useCommandShortcut("prompt.voice.toggle")
   const voiceShortcutFallback = process.platform === "darwin" ? "f8" : "alt+v"
+  const voiceKey = () => voiceShortcut() || voiceShortcutFallback
   // #384：录音计时器需周期刷新——createRefreshClock 在 recording 状态下每秒触发重渲染
   const now = createRefreshClock(() => voiceInputStatus().type === "recording")
 
@@ -187,26 +190,34 @@ export function DialogPrompt(props: DialogPromptProps) {
       </box>
       <box paddingBottom={1} gap={1} flexDirection="row">
         <Show when={!props.busy} fallback={<text fg={theme.textMuted}>processing…</text>}>
-          <Show when={submitShortcut()}>
-            <text fg={theme.text}>
-              {submitShortcut()} <span style={{ fg: theme.textMuted }}>submit</span>
-            </text>
+          <Show when={retrying()}>
+            <VoiceRetry
+              controller={voiceInput}
+              target={textareaTarget()}
+              shortcut={voiceKey()}
+            />
           </Show>
-          {/* 文案固定为短动词 Generate；快捷键仍来自用户 keybind，而不是写死 Ctrl+G。 */}
-          <Show when={props.onGenerate && generateShortcut()}>
-            <text fg={theme.text}>
-              {generateShortcut()} <span style={{ fg: theme.textMuted }}>Generate</span>
-            </text>
+          <Show when={!retrying()}>
+            <Show when={submitShortcut()}>
+              <text fg={theme.text}>
+                {submitShortcut()} <span style={{ fg: theme.textMuted }}>submit</span>
+              </text>
+            </Show>
+            {/* 文案固定为短动词 Generate；快捷键仍来自用户 keybind，而不是写死 Ctrl+G。 */}
+            <Show when={props.onGenerate && generateShortcut()}>
+              <text fg={theme.text}>
+                {generateShortcut()} <span style={{ fg: theme.textMuted }}>Generate</span>
+              </text>
+            </Show>
           </Show>
-          {/* [local-smark] 录音状态栏 + 快捷键提示；对话框宽度固定，不复用 voiceHintVisible 的 140 列宽度门 */}
-          <Show when={voiceInputBusy()}>
+          <Show when={voiceInputBusy() && !retrying()}>
             <box flexDirection="row" gap={1}>
               <Show when={voiceInputStatus().type === "recording"} fallback={<Spinner color={theme.accent} />}>
                 <text fg={theme.error}>●</text>
               </Show>
               <text fg={theme.accent}>
                 {/* #505：compact 与主 Prompt 统一 short profile；生命周期/快捷键仍由本面板 footer 承载。 */}
-                {PromptVoiceInput.voiceInputStatusText(voiceInputStatus(), voiceShortcut() || voiceShortcutFallback, now(), {
+                {PromptVoiceInput.voiceInputStatusText(voiceInputStatus(), voiceKey(), now(), {
                   compact: true,
                 })}
               </text>

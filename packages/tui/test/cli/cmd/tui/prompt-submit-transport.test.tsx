@@ -482,6 +482,53 @@ test("home TUI /goal creates session posts objective and navigates", async () =>
   )
 })
 
+test("offers one row to retry voice and discard on a second failure", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(path.join(tmp.path, "kv.json"), "{}")
+  const file = path.join(tmp.path, "voice.wav")
+  await Bun.write(file, "RIFF....WAVE")
+  const recorder = spyOn(PromptVoiceRecorder, "startPromptVoiceRecorder").mockResolvedValue({
+    file, stop: async () => {}, abort: async () => { await fs.rm(file) },
+  })
+  const retry = Promise.withResolvers<Response>()
+  const failed = () => Response.json({ message: "offline" }, { status: 502 })
+  let first = true
+  try {
+    await withPrompt((url) => {
+      if (url.pathname !== "/tui/voice/transcribe") return undefined
+      if (!first) return retry.promise
+      first = false
+      return failed()
+    }, async (_prompt, _route, app) => {
+      const visible = async (label: string, shown = true) => {
+        for (const start = performance.now(); performance.now() - start < 2000;) {
+          await app.renderOnce()
+          if (app.captureCharFrame().includes(label) === shown) return
+          await new Promise<void>((resolve) => setImmediate(resolve))
+        }
+        throw new Error(`Expected ${label}: ${shown}\n${app.captureCharFrame()}`)
+      }
+      const toggle = () => app.mockInput.pressKey(process.platform === "darwin" ? "F8" : "v", { meta: process.platform !== "darwin" })
+      toggle()
+      await visible("Rec 00:")
+      toggle()
+      await visible("Discard")
+      expect(app.captureCharFrame()).toMatch(/Retry +Discard/)
+      app.mockInput.pressEnter()
+      await visible("Transcribing...")
+      retry.resolve(failed())
+      await visible("Discard")
+      app.mockInput.pressArrow("right")
+      app.mockInput.pressEnter()
+      await visible("Discard", false)
+      await visible("Saving...", false)
+      expect(await Bun.file(file).exists()).toBe(false)
+    }, tmp.path, { width: 100, promptWidth: 50 })
+  } finally {
+    recorder.mockRestore()
+  }
+})
+
 // #491：三态单行矩阵——160 列终端内限制真实 Prompt 为 75 列，锁定“终端宽但 Prompt 窄”的偏差。
 // IDE registry 腿经 env 播种确定化（不依赖宿主 IDE 会话）；voice 腿经真实 controller + 挂起
 // HTTP 提交覆盖 Transcribing 帧，compact 文案矩阵由 prompt-voice-input 单测覆盖。

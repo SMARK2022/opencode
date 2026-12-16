@@ -10,6 +10,7 @@ import { useTuiConfig } from "../../config"
 import { useBindings, useOpencodeModeStack, useCommandShortcut } from "../../keymap"
 import { PromptVoiceInput } from "../../prompt-voice-input"
 import { PromptVoiceRecorder } from "../../prompt-voice-recorder"
+import { VoiceRetry } from "../../component/voice-retry"
 import { Spinner } from "../../component/spinner"
 import { createRefreshClock } from "../../util/signal"
 import { useToast } from "../../ui/toast"
@@ -48,6 +49,7 @@ export function QuestionPrompt(props: { request: QuestionRequest }) {
   const voiceInputBusy = () => voiceInputStatus().type !== "idle"
   const voiceShortcut = useCommandShortcut("prompt.voice.toggle")
   const voiceShortcutFallback = process.platform === "darwin" ? "f8" : "alt+v"
+  const voiceKey = () => voiceShortcut() || voiceShortcutFallback
   // #384：录音计时器需周期刷新——createRefreshClock 在 recording 状态下每秒触发重渲染
   const now = createRefreshClock(() => voiceInputStatus().type === "recording")
 
@@ -77,16 +79,21 @@ export function QuestionPrompt(props: { request: QuestionRequest }) {
     void voiceInput.abort()
   })
 
-  // editing→false 时中断录音/转写：用户按 ESC 或选择其他选项退出编辑模式后，
-  // textarea 已销毁，继续转写只会得到无法插入的文本并浪费麦克风资源。
-  // defer: true 避免挂载时 editing 初始值 false 触发无意义的 abort。
+  // 切换请求或回答标签时编辑框可能仍挂载，旧录音不能提交给新的问题。
   createEffect(
     on(
-      () => store.editing,
-      (editing) => {
-        if (!editing) void voiceInput.abort()
+      [
+        () => props.request.sessionID,
+        () => props.request.id,
+        () => store.tab,
+        () => store.editing,
+      ],
+      (target, previous) => {
+        if (!previous) return
+        if (target.some((value, i) => value !== previous[i])) {
+          void voiceInput.abort()
+        }
       },
-      { defer: true },
     ),
   )
 
@@ -562,7 +569,18 @@ export function QuestionPrompt(props: { request: QuestionRequest }) {
         paddingBottom={1}
         justifyContent="space-between"
       >
-        <box flexDirection="row" gap={2}>
+        <Show when={voiceInputStatus().type === "retry"}>
+          <VoiceRetry
+            controller={voiceInput}
+            target={textarea}
+            shortcut={voiceKey()}
+          />
+        </Show>
+        <box
+          flexDirection="row"
+          gap={2}
+          visible={voiceInputStatus().type !== "retry"}
+        >
           <Show when={!single()}>
             <text fg={theme.text}>
               {"⇆"} <span style={{ fg: theme.textMuted }}>tab</span>
@@ -588,7 +606,7 @@ export function QuestionPrompt(props: { request: QuestionRequest }) {
               </Show>
               <text fg={theme.accent}>
                 {/* #505：compact 与主 Prompt 统一 short profile；select/submit/esc 等外围控件保持面板本地布局。 */}
-                {PromptVoiceInput.voiceInputStatusText(voiceInputStatus(), voiceShortcut() || voiceShortcutFallback, now(), {
+                {PromptVoiceInput.voiceInputStatusText(voiceInputStatus(), voiceKey(), now(), {
                   compact: true,
                 })}
               </text>

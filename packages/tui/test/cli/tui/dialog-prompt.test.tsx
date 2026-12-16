@@ -2,7 +2,8 @@
 import { TextareaRenderable } from "@opentui/core"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { testRender, useRenderer } from "@opentui/solid"
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
+import { PromptVoiceRecorder } from "../../../src/prompt-voice-recorder"
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
 import { onCleanup, onMount } from "solid-js"
@@ -75,7 +76,13 @@ async function mountPrompt(input: {
       return null
     }
     // 复用真实 SDK Provider，仅在传输边界隔离网络；Dialog 的语音依赖仍由正常 context 提供。
-    const calls = createFetch()
+    let failed = false
+    const calls = createFetch((url) => {
+      if (url.pathname !== "/tui/voice/transcribe") return undefined
+      if (failed) return Response.json({ text: "recovered" })
+      failed = true
+      return Response.json({ message: "offline" }, { status: 502 })
+    })
     const events = createEventSource()
     // 显式绑定 owner 清理，异步订阅即使没有及时注销也不会保留跨测试的事件回调。
     onCleanup(() => events.dispose())
@@ -123,6 +130,47 @@ async function mountPrompt(input: {
     },
   }
 }
+
+test("keeps the draft while voice options collapse and reopen", async () => {
+  await using tmp = await tmpdir()
+  const file = path.join(tmp.path, "voice.wav")
+  await Bun.write(file, "RIFF....WAVE")
+  const recorder = spyOn(PromptVoiceRecorder, "startPromptVoiceRecorder").mockResolvedValue({
+    file, stop: async () => {}, abort: async () => { await Bun.file(file).delete() },
+  })
+  const confirmed: string[] = []
+  const prompt = await mountPrompt({
+    root: tmp.path, keybinds: { prompt_voice_toggle: "alt+x" }, onConfirm: (value) => confirmed.push(value),
+  })
+  const app = prompt.app
+  try {
+    const toggle = () => app.mockInput.pressKey("x", { meta: true })
+    const show = async (token: string) => {
+      for (const start = performance.now(); performance.now() - start < 2000;) {
+        await app.renderOnce()
+        if (app.captureCharFrame().includes(token)) return
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+      throw new Error(`Missing ${token}\n${app.captureCharFrame()}`)
+    }
+    await show("draft")
+    toggle()
+    await show("Rec 00:")
+    toggle()
+    await show("Discard")
+    app.mockInput.pressKey("ESCAPE")
+    await show("options")
+    toggle()
+    await show("Discard")
+    app.mockInput.pressEnter()
+    await show("recovered")
+    expect(app.captureCharFrame()).toContain("draft")
+    expect(confirmed).toEqual([])
+  } finally {
+    recorder.mockRestore()
+    await prompt.cleanup()
+  }
+})
 
 test("dialog prompt submit wins when return is also input newline", async () => {
   await using tmp = await tmpdir()

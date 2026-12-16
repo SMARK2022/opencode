@@ -20,6 +20,7 @@ import { tint, useTheme } from "../../context/theme"
 import { EmptyBorder, SplitBorder } from "../../ui/border"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { useClipboard } from "../../context/clipboard"
+import { VoiceRetry } from "../voice-retry"
 import { Spinner } from "../spinner"
 import { useSDK } from "../../context/sdk"
 import { useRoute } from "../../context/route"
@@ -178,6 +179,7 @@ export function Prompt(props: PromptProps) {
   const voiceShortcut = useCommandShortcut("prompt.voice.toggle")
   // 正常情况下 shortcut 来自 TuiConfig；fallback 只用于配置缺失/解析异常时保持 footer 和平台默认一致。
   const voiceShortcutFallback = process.platform === "darwin" ? "f8" : "alt+v"
+  const voiceKey = () => voiceShortcut() || voiceShortcutFallback
   const renderer = useRenderer()
   const exit = useExit()
   const dimensions = useTerminalDimensions()
@@ -388,7 +390,7 @@ export function Prompt(props: PromptProps) {
   const voiceInputStatusText = createMemo(() =>
     // shortcut 来自 keymap；兜底值只影响展示，不注册额外 keybind。
     // #491/#505：compact 与 DialogPrompt / QuestionPrompt 统一 short profile；默认长文案留给兼容 consumer。
-    PromptVoiceInput.voiceInputStatusText(voiceInputStatus(), voiceShortcut() || voiceShortcutFallback, now(), { compact: true }),
+    PromptVoiceInput.voiceInputStatusText(voiceInputStatus(), voiceKey(), now(), { compact: true }),
   )
   const voiceInput = PromptVoiceInput.createVoiceInputController({
     // 录音上传到当前共享连接，凭据与转录目标由 daemon 统一选择。
@@ -1065,14 +1067,15 @@ export function Prompt(props: PromptProps) {
     }
   })
 
+  const voiceTarget = () => {
+    if (props.disabled || dialog.stack.length) return undefined
+    if (auto()?.visible) return undefined
+    return inputTarget()
+  }
   useBindings(() => {
     return {
       target: inputTarget,
-      enabled:
-        inputTarget() !== undefined &&
-        !props.disabled &&
-        !auto()?.visible &&
-        !dialog.stack.length,
+      enabled: !!voiceTarget(),
       // [local-smark] 流式期间也允许发起/停止/取消录音：录音不写 prompt，转写文本落盘前由 submitInner 的
       // voiceInputBusy 提交保护拦截，不会与 assistant 输出竞争 prompt；仅保留对话框/autocomplete/disabled 通用约束。
       commands: [
@@ -1771,6 +1774,13 @@ export function Prompt(props: PromptProps) {
         {/* #491：单行外框契约——retry 态由内层 flex 收缩接管，其余状态保持左右分布。 */}
         <box width="100%" height={1} minWidth={0} flexDirection="row" alignItems="center" justifyContent="space-between" gap={1} overflow="hidden">
           <Switch>
+            <Match when={voiceInputStatus().type === "retry"}>
+              <VoiceRetry
+                controller={voiceInput}
+                target={voiceTarget()}
+                shortcut={voiceKey()}
+              />
+            </Match>
             <Match when={voiceInputBusy()}>
               {/* 语音状态和停止快捷键不参与收缩，文件身份与普通 chrome 先让出宽度。 */}
               <box height={1} paddingLeft={3} flexShrink={0} flexDirection="row" alignItems="center" gap={1}>

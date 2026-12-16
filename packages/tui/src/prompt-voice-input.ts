@@ -31,8 +31,10 @@ export type VoiceInputStatus =
   | { type: "idle" }
   | { type: "starting" }
   | { type: "recording"; startedAt: number }
+  | { type: "reconnecting" }
   | { type: "stopping" }
   | { type: "transcribing" }
+  | { type: "retry" }
 
 export type VoiceRecorderHandle = {
   file: string
@@ -41,7 +43,7 @@ export type VoiceRecorderHandle = {
 }
 
 export function createVoiceInputController(input: {
-  startRecorder: () => Promise<VoiceRecorderHandle>
+  startRecorder: (onReconnect: (waiting: boolean, recordedMs: number) => void) => Promise<VoiceRecorderHandle>
   // signal 让外部 controller 可以中断长时间挂起的转写（如空音频导致浏览器 hang）。
   transcribe: (file: string, signal: AbortSignal) => Promise<string>
   insertText: (text: string) => void
@@ -61,13 +63,62 @@ export function createVoiceInputController(input: {
     input.onStatus?.(next)
   }
 
-  const fail = async (error: unknown) => {
-    // 只有 recording 状态才拥有已启动的 native recorder；starting 的迟到 handle 会在启动分支自行清理。
-    if (status.type === "recording") await recorder?.abort()
+  const finish = async (active: VoiceRecorderHandle, current: number) => {
+    try {
+      await active.abort()
+    } catch {
+      console.warn("Voice recording cleanup failed")
+    }
+    if (generation !== current) return
     recorder = undefined
     setStatus({ type: "idle" })
-    // 错误统一在 controller 边界转成 message，避免 TUI toast 需要理解 unknown/Error 差异。
+  }
+
+  const request = async (file: string) => {
+    transcribeAbort = new AbortController()
+    const signal = AbortSignal.any([transcribeAbort.signal, AbortSignal.timeout(VOICE_TRANSCRIBE_TIMEOUT_MS)])
+    setStatus({ type: "transcribing" })
+    const text = await input.transcribe(file, signal).catch((error) => {
+      signal.throwIfAborted()
+      throw error
+    })
+    signal.throwIfAborted()
+    return text
+  }
+
+  const report = (error: unknown) => {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      input.onError?.("语音转录超时（120 秒）")
+      return
+    }
     input.onError?.(error instanceof Error ? error.message : String(error))
+  }
+
+  const submit = async (active: VoiceRecorderHandle) => {
+    const current = generation
+    let keep = false
+    try {
+      if (status.type !== "retry") {
+        setStatus({ type: "stopping" })
+        await active.stop()
+        if (generation !== current) return
+      }
+      const text = await request(active.file)
+      if (generation !== current) return
+      transcribeAbort = undefined
+      if (text.trim()) input.insertText(text)
+    } catch (error) {
+      if (generation !== current) return
+      // 只有提交失败才保留已写完的 WAV；保存和插入错误都不能重新发送。
+      if (transcribeAbort) {
+        transcribeAbort = undefined
+        keep = true
+        setStatus({ type: "retry" })
+      }
+      report(error)
+    } finally {
+      if (!keep) await finish(active, current)
+    }
   }
 
   // 先解除本轮共享引用，再等待清理；stop/上传中的局部句柄由原调用 finally 收尾。
@@ -75,7 +126,7 @@ export function createVoiceInputController(input: {
   const cancel = async () => {
     const current = ++generation
     const active = recorder
-    const closeHere = status.type === "recording"
+    const closeHere = status.type === "recording" || status.type === "reconnecting" || status.type === "retry"
     const abort = transcribeAbort
     recorder = undefined
     transcribeAbort = undefined
@@ -90,46 +141,13 @@ export function createVoiceInputController(input: {
 
   return {
     status: () => status,
-    abort: async () => {
-      // abort 是取消语义，不调用 stop/transcribe，避免把用户明确取消的录音上传给外部服务。
-      await cancel()
+    abort: cancel,
+    retry: async () => {
+      if (status.type === "retry" && recorder) await submit(recorder)
     },
     toggle: async () => {
-      if (status.type === "recording") {
-        // stop 固定本轮句柄；finally 只清理该录音，generation 保护后继录音状态。
-        const active = recorder
-        const stopGeneration = generation
-        try {
-          if (!active) throw new Error("Voice recorder is not active")
-          setStatus({ type: "stopping" })
-          // active.stop() 负责把 WAV 写完整；成功后才允许进入外部转写阶段。
-          await active.stop()
-          if (stopGeneration !== generation) return
-          setStatus({ type: "transcribing" })
-          // 为本轮转写创建独立 AbortController，让 cancel/abort 能真正中断外部进程。
-          transcribeAbort = new AbortController()
-          const signal = AbortSignal.any([transcribeAbort.signal, AbortSignal.timeout(VOICE_TRANSCRIBE_TIMEOUT_MS)])
-          const text = await input.transcribe(active.file, signal).catch((error) => {
-            signal.throwIfAborted()
-            throw error
-          })
-          signal.throwIfAborted()
-          if (stopGeneration !== generation) return
-          // 静音返回空文字仍是成功，输入框只插入实际识别出的内容。
-          if (text.trim()) input.insertText(text)
-        } catch (error) {
-          if (stopGeneration !== generation) return
-          input.onError?.(error instanceof Error && error.name === "TimeoutError"
-            ? "语音转录超时（120 秒）" : error instanceof Error ? error.message : String(error))
-        } finally {
-          // stop 后也通过 abort 做最终清理：录音实现可能已停止，但临时 WAV 必须删除，避免转写后残留音频。
-          await active?.abort().catch(() => {})
-          if (stopGeneration === generation) {
-            recorder = undefined
-            transcribeAbort = undefined
-            setStatus({ type: "idle" })
-          }
-        }
+      if (status.type === "recording" || status.type === "reconnecting") {
+        if (recorder) await submit(recorder)
         return
       }
       // transcribing 表示转写正在运行（可能 hang）；用户再次按快捷键时直接取消，让 TUI 恢复可操作。
@@ -143,7 +161,14 @@ export function createVoiceInputController(input: {
       const startGeneration = ++generation
       try {
         setStatus({ type: "starting" })
-        const started = await input.startRecorder()
+        let capture: VoiceInputStatus | undefined
+        const started = await input.startRecorder((waiting, recordedMs) => {
+          if (startGeneration !== generation) return
+          capture = waiting
+            ? { type: "reconnecting" }
+            : { type: "recording", startedAt: (input.now?.() ?? Date.now()) - recordedMs }
+          if (status.type === "recording" || status.type === "reconnecting") setStatus(capture)
+        })
         const stillStarting = (status as VoiceInputStatus).type === "starting"
         if (startGeneration !== generation || !stillStarting) {
           // 启动期间用户可能已 abort 或切换上下文；迟到的 recorder 不能接管 UI，只能释放自己的 native/临时文件资源。
@@ -151,10 +176,11 @@ export function createVoiceInputController(input: {
           return
         }
         recorder = started
-        setStatus({ type: "recording", startedAt: input.now?.() ?? Date.now() })
+        setStatus(capture ?? { type: "recording", startedAt: input.now?.() ?? Date.now() })
       } catch (error) {
         if (startGeneration !== generation) return
-        await fail(error)
+        setStatus({ type: "idle" })
+        input.onError?.(error instanceof Error ? error.message : String(error))
       }
     },
   }
@@ -172,6 +198,7 @@ export function voiceInputStatusText(status: VoiceInputStatus, shortcut: string,
   // recording 必须显示停止快捷键，用户不需要记住开始录音时按了哪个绑定。
   if (status.type === "recording") return `${options.compact ? "Rec" : "Recording"} ${formatClock(now - status.startedAt)} · ${shortcut} stop`
   // #491：compact 的 Rec 前缀省出 6 列给录音时钟，兜底快捷键提示仍不可省略。
+  if (status.type === "reconnecting") return `Reconnecting... · ${shortcut} stop`
   if (status.type === "stopping") return options.compact ? "Saving..." : "Saving voice..."
   // #491：transcribing 压缩文案预示即将注入，完整文案保留在 dialog/question 等宽裕场景。
   if (status.type === "transcribing") return options.compact ? "Transcribing..." : "Transcribing voice..."

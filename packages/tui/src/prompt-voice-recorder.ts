@@ -15,6 +15,7 @@ declare const OPENCODE_VOICE_WORKER_PATH: string | undefined
 
 type VoiceWorkerMessage =
   | { type: "started" }
+  | { type: "reconnecting" }
   | { type: "frame"; frame: Int16Array }
   | { type: "stopped" }
   | { type: "error"; message: string } // 只允许 Worker 宣布一个终态；主线程据此决定是否落盘。
@@ -35,7 +36,9 @@ const VOICE_RECORDER_STALE_FILE_MS = 24 * 60 * 60 * 1_000
 let cleanupExtractedPvRecorderCachePromise: Promise<void> | undefined
 let cleanupPromptVoiceFilesPromise: Promise<void> | undefined
 
-export async function startPromptVoiceRecorder(): Promise<VoiceRecorderHandle> {
+export async function startPromptVoiceRecorder(
+  onReconnect?: (waiting: boolean, recordedMs: number) => void,
+): Promise<VoiceRecorderHandle> {
   const dir = path.join(Global.Path.tmp, "voice")
   await fs.mkdir(dir, { recursive: true })
   // 清理只在用户实际触发语音时启动，避免普通 TUI 启动路径扫描临时目录。
@@ -47,6 +50,7 @@ export async function startPromptVoiceRecorder(): Promise<VoiceRecorderHandle> {
   const worker = new Worker(voiceWorkerPath()) // 主线程只管理消息和 WAV，不同步调用 native。
   const control = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT) // 单个 atomic cell 足以表达 stop boundary。
   const frames: Int16Array[] = [] // frame 消息按 Worker message order 进入，terminal 前全部可落盘。
+  let reconnecting = false
   const started = Promise.withResolvers<void>()
   const terminal = Promise.withResolvers<Error | undefined>()
   let closePromise: Promise<void> | undefined
@@ -57,8 +61,17 @@ export async function startPromptVoiceRecorder(): Promise<VoiceRecorderHandle> {
   }
   worker.onmessage = (event: MessageEvent<VoiceWorkerMessage>) => {
     const message = event.data
+    if (message.type === "reconnecting") {
+      reconnecting = true
+      onReconnect?.(true, 0)
+      return
+    }
     if (message.type === "frame") {
-      frames.push(message.frame) // 只接收经过 Int16Array 校验的跨线程 payload。
+      frames.push(message.frame)
+      if (reconnecting) {
+        reconnecting = false
+        onReconnect?.(false, frames.length * VOICE_RECORDER_FRAME_LENGTH * 1000 / VOICE_RECORDER_SAMPLE_RATE)
+      }
       return
     }
     if (message.type === "started") {
@@ -92,9 +105,9 @@ export async function startPromptVoiceRecorder(): Promise<VoiceRecorderHandle> {
 
   const close = async (writeFile: boolean) => {
     closePromise ??= (async () => {
-      // #558：stop flag 是 Worker 接受 frame 的唯一边界；terminal 之前的消息有序入队，之后才可以写 WAV。
-      // #558：原子位发布是异步的——terminal.promise 保证 Worker 侧 cleanup 完成后才写 WAV。
-      Atomics.store(new Int32Array(control), 0, 1) // 发布 stop 后，Worker 仍会完成当前 read 但不会发送该帧。
+      const flag = new Int32Array(control)
+      Atomics.store(flag, 0, 1)
+      Atomics.notify(flag, 0)
       const recordingError = await terminal.promise
       try {
         if (writeFile && recordingError) throw recordingError
@@ -102,8 +115,10 @@ export async function startPromptVoiceRecorder(): Promise<VoiceRecorderHandle> {
         worker.terminate()
       }
       if (!writeFile) return
-      // 只有 stop 路径写 WAV；abort 路径绝不把取消中的隐私语音落盘。
-      await writeWav(file, flattenFrames(frames))
+      if (!frames.length) throw new Error("No audio recorded")
+      const pcm = flattenFrames(frames)
+      frames.length = 0
+      await writeWav(file, pcm)
     })()
     await closePromise
   }

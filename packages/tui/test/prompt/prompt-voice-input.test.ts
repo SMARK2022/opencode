@@ -269,8 +269,10 @@ describe("prompt voice input", () => {
         expect(duration).toBeLessThan(125_000)
       }
       expect(errors).toEqual([["语音转录超时（120 秒）"], ["语音转录超时（120 秒）"]])
-      // 超时提示不能代替资源收尾；两轮都必须删除自己的录音且不向 prompt 交付任何文字。
       expect(inserted).toEqual([])
+      expect(cleaned).toEqual([])
+      expect(controllers.map((controller) => controller.status().type)).toEqual(["retry", "retry"])
+      await Promise.all(controllers.map((controller) => controller.abort()))
       expect(cleaned).toEqual([0, 1])
       expect(controllers.map((controller) => controller.status().type)).toEqual(["idle", "idle"])
     } finally {
@@ -540,7 +542,8 @@ describe("prompt voice input", () => {
 
     expect(inserted).toEqual(scenario === "default" ? [] : ["text from voice.wav"])
     expect(errors).toEqual(scenario === "default" ? ["Voice input requires a user-configured ChatGPT MCP"] : [])
-    expect(states).toEqual(["starting", "recording", "stopping", "transcribing", "idle"])
+    expect(states).toEqual(["starting", "recording", "stopping", "transcribing", scenario === "default" ? "retry" : "idle"])
+    if (scenario === "default") await controller.abort()
     expect(aborted).toBe(true)
   })
 
@@ -563,11 +566,39 @@ describe("prompt voice input", () => {
     expect(controller.status()).toEqual({ type: "idle" })
   })
 
-  // 转写失败时 prompt 必须保持原样，不能插入部分文本或空字符串。
-  // 即使转写器失败，临时录音文件仍需要通过 abort 清理。
-  // stopped 证明 controller 先完成录音保存，再进入外部转写错误路径。
-  // 这个用例保护网络失败、ChatGPT 掉线和 JSON 协议漂移等实际场景。
-  test("cleans up recorder and leaves the prompt unchanged when transcription fails", async () => {
+  test("retries from the beginning of the saved WAV after repeated failures", async () => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "recorded.wav")
+    const bodies: string[] = []
+    const inserted: string[] = []
+    const controller = createVoiceInputController({
+      startRecorder: async () => ({
+        file,
+        stop: async () => { await Bun.write(file, "RIFF....WAVE123") },
+        abort: async () => { await Bun.file(file).delete() },
+      }),
+      transcribe: (path, signal) => PromptVoiceInput.submitVoice(path, signal, {
+        url: "http://localhost",
+        fetch: async (_, init) => {
+          bodies.push(await new Response(init?.body).text())
+          if (bodies.length < 3) return Response.json({ message: "offline" }, { status: 502 })
+          return Response.json({ text: "recovered" })
+        },
+      }),
+      insertText: (text) => inserted.push(text),
+    })
+    await controller.toggle()
+    await controller.toggle()
+    expect(await Bun.file(file).exists()).toBe(true)
+    await controller.retry()
+    expect(controller.status().type).toBe("retry")
+    await controller.retry()
+    expect(bodies).toEqual(["RIFF....WAVE123", "RIFF....WAVE123", "RIFF....WAVE123"])
+    expect(inserted).toEqual(["recovered"])
+    expect(await Bun.file(file).exists()).toBe(false)
+  })
+
+  test("keeps the failed recording until discarded without changing the prompt", async () => {
     const inserted: string[] = []
     let stopped = false
     let aborted = false
@@ -593,6 +624,8 @@ describe("prompt voice input", () => {
     await controller.toggle()
 
     expect(stopped).toBe(true)
+    expect(aborted).toBe(false)
+    await controller.abort()
     expect(aborted).toBe(true)
     expect(inserted).toEqual([])
     expect(errors).toEqual(["network down"])

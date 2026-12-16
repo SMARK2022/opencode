@@ -38,6 +38,8 @@ test("generates the same recorder resources for legacy and native build roots", 
 // #558：fake Worker 保持与真实 Worker 相同的 SharedArrayBuffer stop 契约；
 // 帧值 7777 证明 WAV 内容来自 Worker 消息而非主线程构造。
 class FakeVoiceWorker {
+  static current: FakeVoiceWorker
+  static empty = false
   static terminalError: string | undefined
   static startupError: string | undefined
   static terminateCount = 0
@@ -47,6 +49,7 @@ class FakeVoiceWorker {
 
   postMessage(message: { type: string; control?: SharedArrayBuffer }) {
     if (message.type !== "start" || !message.control) return
+    FakeVoiceWorker.current = this
     const control = new Int32Array(message.control) // fake沿生产原子停止边界，不创建线程。
     queueMicrotask(() => {
       if (FakeVoiceWorker.startupError) {
@@ -54,7 +57,7 @@ class FakeVoiceWorker {
         return
       }
       this.onmessage?.(new MessageEvent("message", { data: { type: "started" } })) // ready先于帧投递。
-      this.onmessage?.(new MessageEvent("message", { data: { type: "frame", frame: new Int16Array(4).fill(7_777) } })) // 固定PCM证明实际WAV路径。
+      if (!FakeVoiceWorker.empty) this.onmessage?.(new MessageEvent("message", { data: { type: "frame", frame: new Int16Array(4).fill(7_777) } }))
       if (FakeVoiceWorker.terminalError) this.onmessage?.(new MessageEvent("message", { data: { type: "error", message: FakeVoiceWorker.terminalError } })) // 错误终态不能变成成功停止。
     })
     if (FakeVoiceWorker.terminalError) return
@@ -77,6 +80,7 @@ describe("prompt voice recorder", () => {
   beforeEach(async () => {
     // 每例只扫描自己创建的目录，旧WAV清理不能碰全局缓存或其它会话的录音。
     Global.Path.tmp = await fs.mkdtemp(path.join(tmpRoot, "voice-recorder-test-"))
+    FakeVoiceWorker.empty = false
     FakeVoiceWorker.terminalError = undefined
     FakeVoiceWorker.startupError = undefined
     FakeVoiceWorker.terminateCount = 0
@@ -116,6 +120,38 @@ describe("prompt voice recorder", () => {
 
     expect(result.terminal).toBe("stopped")
     expect(result.frames).toEqual([])
+  })
+
+  test.each([3, 7])("continues on the new default after a read interruption (%i)", async (status) => {
+    await using tmp = await tmpdir()
+    const result = await runNativeWorker(tmp.path, `
+      let device = 0, first = true
+      module.exports = {
+        init(_, index) {
+          if (index !== -1) throw Error('not default')
+          if (++device === 2) return {status: 8}
+          return {status: 0, handle: BigInt(device)}
+        },
+        start() { return 0 }, stop() { return 0 }, delete() {},
+        read(handle, frame) {
+          if (handle === 1n && !first) return ${status}
+          first = false
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8)
+          frame.fill(handle === 1n ? 101 : 202)
+          return 0
+        }
+      }
+    `, { stopOnStarted: false, stopOnSample: 202 })
+    expect(result.frames.slice(0, 2)).toEqual([101, 202])
+    expect(result.terminal).toBe("stopped")
+  })
+
+  test("stops without a late read error when the microphone disconnects during stop", async () => {
+    await using tmp = await tmpdir()
+    const result = await runNativeWorker(tmp.path, fakeNativeSource({
+      log: path.join(tmp.path, "native.log"), readDelay: 50, readStatus: 3,
+    }))
+    expect(result.terminal).toBe("stopped")
   })
 
   // #558（INV-B4）：init/start/read 各自取得不同的清理权——cleanup 动作序列按阶段收敛。
@@ -178,6 +214,41 @@ describe("prompt voice recorder", () => {
     } finally {
       await recorder.abort()
       await fs.rm(fresh, { force: true })
+    }
+  })
+
+  test.each(["resume", "stop", "empty"])("keeps accepted audio across reconnect: %s", async (action) => {
+    const { startPromptVoiceRecorder } = await import("../../src/prompt-voice-recorder")
+    const { createVoiceInputController, voiceInputStatusText } = await import("../../src/prompt-voice-input")
+    const errors: string[] = []
+    const audio: number[] = []
+    let now = 0
+    FakeVoiceWorker.empty = action === "empty"
+    const controller = createVoiceInputController({
+      startRecorder: startPromptVoiceRecorder,
+      now: () => now,
+      transcribe: async (file) => {
+        const wav = await Bun.file(file).arrayBuffer()
+        audio.push(...new Int16Array(wav, 44))
+        return ""
+      },
+      insertText: () => {},
+      onError: (message) => errors.push(message),
+    })
+    try {
+      await controller.toggle()
+      FakeVoiceWorker.current.onmessage?.(new MessageEvent("message", { data: { type: "reconnecting" } }))
+      now = 30_000
+      expect(voiceInputStatusText(controller.status(), "alt+v", now)).toBe("Reconnecting... · alt+v stop")
+      if (action === "resume") {
+        FakeVoiceWorker.current.onmessage?.(new MessageEvent("message", { data: { type: "frame", frame: Int16Array.of(42) } }))
+        expect(voiceInputStatusText(controller.status(), "alt+v", now)).toBe("Recording 00:00 · alt+v stop")
+      }
+      await controller.toggle()
+      if (action === "empty") return expect(errors).toEqual(["No audio recorded"])
+      expect(audio).toEqual(action === "resume" ? [7777, 7777, 7777, 7777, 42] : [7777, 7777, 7777, 7777])
+    } finally {
+      await controller.abort()
     }
   })
 
@@ -311,7 +382,7 @@ function busyWait(ms: number) {
 async function runNativeWorker(
   dir: string,
   source: string,
-  options: { stopOnStarted?: boolean; stopOnFrame?: boolean; stallMain?: number } = { stopOnStarted: true },
+  options: { stopOnStarted?: boolean; stopOnFrame?: boolean; stopOnSample?: number; stallMain?: number } = { stopOnStarted: true },
 ) {
   const native = path.join(dir, "fake-pvrecorder.cjs")
   await Bun.write(native, source)
@@ -326,7 +397,7 @@ async function runNativeWorker(
     }
     if (data.type === "frame" && data.frame) {
       frames.push(data.frame[0] ?? 0)
-      if (options.stopOnFrame) Atomics.store(new Int32Array(control), 0, 1)
+      if (options.stopOnFrame || data.frame[0] === options.stopOnSample) Atomics.store(new Int32Array(control), 0, 1)
     }
     if (data.type === "stopped") done.resolve({ terminal: "stopped" })
     if (data.type === "error") done.resolve({ terminal: "error", message: data.message })
