@@ -1767,6 +1767,27 @@ test("fetch response readers compose as async methods over one response", async 
   expect(result).toMatchObject({ ok: true, value: [true, [{ id: 7 }, '{"id":7}', [7]]] })
 })
 
+test("search-only tools stay callable without inlining even when prioritized", async () => {
+  const note = Tool.make({
+    description: "Read a note",
+    input: Schema.Struct({}),
+    run: () => Effect.succeed("hello"),
+  })
+  const runtime = CodeMode.make({
+    tools: { host: { note, notes: note } },
+    discovery: { priority: ["host.note"], searchOnly: ["host.note"] },
+  })
+  const instructions = runtime.instructions()
+  expect(instructions).toContain("The catalog is partial.")
+  expect(instructions).toContain("host (2 tools, 1 shown)")
+  expect(instructions).toContain("tools.host.notes(")
+  expect(instructions).not.toContain("tools.host.note(")
+  const result = await Effect.runPromise(
+    runtime.execute('return [search({query:"tools.host.note"}).items[0].path, await tools.host.note({})]'),
+  )
+  expect(result).toMatchObject({ ok: true, value: ["tools.host.note", "hello"] })
+})
+
 // 优先路径只影响展示；预算放不下或路径不存在时不能制造能力，search 必须仍完整。
 test("discovery priority competes within budget and never restores absent tools", async () => {
   const tool = (description: string) =>

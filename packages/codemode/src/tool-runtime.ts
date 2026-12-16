@@ -571,6 +571,7 @@ export const prepare = <R>(
   tools: HostTools<R>,
   catalogBudget = defaultCatalogBudget,
   priority: ReadonlyArray<string> = [],
+  searchOnly: ReadonlyArray<string> = [],
 ): DiscoveryPlan => {
   if (!Number.isSafeInteger(catalogBudget) || catalogBudget < 0) {
     throw new RangeError("discovery.catalogBudget must be a non-negative safe integer")
@@ -590,6 +591,7 @@ export const prepare = <R>(
 
   // 核心路径先选，其余按签名长度与路径稳定排序；过长条目跳过而不阻塞后续工具。
   const preferred = new Set(priority)
+  const deferred = new Set(searchOnly)
   // 此排序只选内联项；search 仍按自身相关性排序，分页顺序不随目录预算改变。
   const queue = [...described].sort(
     (left, right) =>
@@ -602,6 +604,7 @@ export const prepare = <R>(
   let used = ordered.reduce((total, [namespace, group]) => total +
     estimateTokens(`- ${namespace} (${group.length} tool${group.length === 1 ? "" : "s"}, none shown)`), 0)
   for (const tool of queue) {
+    if (deferred.has(tool.path)) continue
     const cost = estimateTokens(catalogLine(tool))
     if (used + cost > catalogBudget) continue
     picked.add(tool)

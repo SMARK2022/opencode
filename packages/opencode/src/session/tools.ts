@@ -28,7 +28,7 @@ import { EffectBridge } from "@/effect/bridge"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { isRecord } from "@/util/record"
-import { describeCatalog, fetchHTTP, makeExecutionBudget, type CatalogEntry } from "@/tool/code-mode" // 人工等待只暂停父执行预算。
+import { describeCatalog, fetchHTTP, isNotebookTool, makeExecutionBudget, type CatalogEntry } from "@/tool/code-mode" // 人工等待只暂停父执行预算。
 
 type ToolTimingInput = {
   source: "local" | "mcp"
@@ -645,9 +645,15 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         ...(entry && { mcpStructured: true }),
       }
     }))
+  // 同名自定义工具可以覆盖 execute，只有原生入口能使用内部目录。
+  const hasExecute = Boolean(eligible.execute?.runtimeParameters)
+  const executeOnly = new Set(
+    catalog
+      .filter((entry) => (mode.enabled && !mode.keepTools) || (hasExecute && isNotebookTool(entry)))
+      .map((entry) => entry.id),
+  )
   for (const item of Object.values(eligible)) {
-    // 目录先保留完整内部能力；这里只隐藏可嵌套工具的直接入口，不影响控制工具。
-    if (mode.enabled && !mode.keepTools && catalog.some((entry) => entry.id === item.id)) continue
+    if (executeOnly.has(item.id)) continue
     const schema = ProviderTransform.schema(input.model, ToolJsonSchema.fromTool(item))
     // Provider 只负责参数呈现；直接与嵌套入口都继续复用工具原来的运行时校验。
     tools[item.id] = tool({
@@ -663,7 +669,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // 上游将稳定说明放工具定义，动态目录放当轮指令；V1保持原provider-turn边界。
   return {
     tools,
-    instructions: eligible.execute && catalog.length > 0
+    instructions: hasExecute && catalog.length > 0
       ? [
           // 直接入口是否存在由本轮模式决定，不能向 Execute-only 推荐隐藏的工具。
           mode.keepTools

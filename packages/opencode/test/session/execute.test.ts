@@ -530,9 +530,19 @@ it.instance("execute catalog reaches final system and OAuth instructions with up
     const plugin = yield* Plugin.Service
     const flags = yield* RuntimeFlags.Service
     const model = { ...provider.model, api: { ...provider.model.api, id: "gpt-6-astra" } }
+    const notebooks = ["summary", "source", "edit", "run", "output", "env"].map((name) => `vscode_notebook_${name}`)
     // 用真实registry生成目录，再走两种provider共同的最终请求准备，避免仅证明TXT存在。
-    for (const enabled of [true, false]) {
-      const fixture = yield* resolveTools(model, { execute: enabled })
+    for (const scenario of [
+      { execute: true, available: 6 },
+      { execute: true, available: 1 },
+      { execute: true, available: 0 },
+      { execute: false, available: 6 },
+    ]) {
+      const enabled = scenario.execute
+      const fixture = yield* resolveTools(model, {
+        execute: enabled,
+        ...Object.fromEntries(notebooks.slice(scenario.available).map((name) => [name, false])),
+      })
       if (fixture.user.role !== "user") throw new Error("Expected user fixture")
       for (const oauth of [false, true]) {
         const prepared = yield* LLMRequestPrep.prepare({
@@ -561,11 +571,16 @@ it.instance("execute catalog reaches final system and OAuth instructions with up
         expect(system.includes("Prefer execute when you can chain dependent tool calls")).toBe(enabled)
         expect(prepared.messages.filter((message) => message.role === "system")).toHaveLength(oauth ? 0 : 1)
         expect(system.match(/^# Code Mode$/gm) ?? []).toHaveLength(enabled ? 1 : 0)
+        expect(notebooks.filter((name) => prepared.tools[name])).toEqual(enabled ? [] : notebooks)
+        expect(system).not.toContain("tools.$opencode.vscode_notebook_")
+        const discover = enabled && scenario.available > 0
+        expect(system.match(/VS Code notebooks \(\.ipynb\).*search\(\{ query: "vscode_notebook" \}\)/g) ?? []).toHaveLength(
+          discover ? 1 : 0,
+        )
         if (!enabled) {
           expect(prepared.tools.execute).toBeUndefined()
           continue
         }
-        // execute是附加入口；默认开启时V1直接工具仍必须进入最终provider请求。
         expect(prepared.tools.read).toBeDefined()
         expect(prepared.tools.bash).toBeDefined()
         expect(prepared.tools.execute.description).toContain("Await work whose completion matters")
@@ -574,7 +589,7 @@ it.instance("execute catalog reaches final system and OAuth instructions with up
         expect(system).toContain(
           "Use these paths inside `execute`. Other tools shown in the conversation can be called directly.",
         )
-        expect(system).toContain("The catalog is complete.")
+        expect(system).toContain(discover ? "The catalog is partial." : "The catalog is complete.")
         expect(system).toContain("tools.$opencode.read(input: { filePath: string;")
         expect(system).toContain(
           "Read files; keep image results block-local: " +
@@ -586,7 +601,7 @@ it.instance("execute catalog reaches final system and OAuth instructions with up
         expect(prepared.tools.execute.description).toContain('search({ query: "..." })')
         expect(prepared.tools.execute.description).toContain("Globals: tools, search, console, sleep(ms)")
         expect(prepared.tools.execute.description).toContain("catalog's exact paths and argument shapes")
-        expect(system).not.toContain("search(input:")
+        expect(system.includes("search(input:")).toBe(discover)
       }
     }
   }),

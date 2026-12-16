@@ -31,6 +31,8 @@ export type DiscoveryOptions = {
   readonly catalogBudget?: number
   // 宿主提供已筛选的规范路径；库不按工具名字推断核心身份。
   readonly priority?: ReadonlyArray<string>
+  // 仅省略内联签名，完整目录和搜索结果仍保留这些路径。
+  readonly searchOnly?: ReadonlyArray<string>
 }
 
 type ToolTree<R = never> = {
@@ -182,7 +184,12 @@ export const make = <const Tools extends Record<string, unknown> = {}>(
   ToolRuntime.assertValidTools(tools)
   const limits = resolveExecutionLimits(options.limits)
   // 仅当前目录参与优先选择；重建 runtime 时重新计算，不缓存旧能力。
-  const prepared = ToolRuntime.prepare(tools, options.discovery?.catalogBudget, options.discovery?.priority)
+  const prepared = ToolRuntime.prepare(
+    tools,
+    options.discovery?.catalogBudget,
+    options.discovery?.priority,
+    options.discovery?.searchOnly,
+  )
 
   return {
     catalog: () => prepared.catalog,
