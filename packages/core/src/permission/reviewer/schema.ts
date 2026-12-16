@@ -1,8 +1,7 @@
 import { Schema } from "effect"
 import { PermissionPrecheck } from "../precheck"
 
-// #198：风险等级——low/medium/high/critical，critical 在 invalidReviewContract 中强制 deny
-// #198：critical 表示不可逆损害——删除根文件系统、凭证外泄等，reviewer 不得放行
+// 风险等级只记录动作风险，授权裁决由 outcome/user_authorization 独立表达。
 // #198：high 表示严重但可恢复——force push、recursive delete 非保护目录，需高授权
 // #198：medium 表示有限影响——写入操作、配置变更，需明确授权
 // #198：low 表示只读或无副作用——安全命令，可自动放行

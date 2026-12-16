@@ -3220,10 +3220,11 @@ function partRelation(scope: PartScope) {
     scope.messageIDs && sql`a.b in (select b from part_link where message_id in ${memberList(scope.messageIDs)})`,
     scope.hashes && sql`a.b in (select b from block_ref where hash in ${memberList(scope.hashes)})`,
   ) ?? sql`1`
-  // 身份和父级从索引目录投影，让外层查询在解压前约束候选块。
+  // 按块连接，避免同一帧按消息重复解压。
+  const join = scope.hashes || scope.messageIDs ? sql`cross join` : undefined
   return sql`(select part.* from part ${scope.messageIDs !== undefined ? sql`indexed by part_message_id_id_idx` : sql``}
     where ${partWhere(scope)} union all
-    ${partRows(scope.hashes ? sql`cross join` : undefined)} where ${blocks})`
+    ${partRows(join)} where ${blocks})`
 }
 function partReader(db: TxOrDb) {
   const members = db.select({ id: sql<string>`l.id` }).from(sql`json_each(${sql.placeholder("ids")}) j

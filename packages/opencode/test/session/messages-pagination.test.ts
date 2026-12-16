@@ -178,11 +178,12 @@ for (const frozen of [false, true]) it.instance(`preserves archived reviewer evi
     const assistantID = yield* addAssistant(sessionID, userID)
     const assistant = yield* MessageV2.get({ sessionID, messageID: assistantID })
     yield* session.updateMessage({ ...assistant.info, time: { created: 1, completed: 2 } })
-    for (const tool of ["question", "bash"] as const) {
+    for (const tool of ["question", "bash", "read"] as const) {
       yield* session.updatePart({ id: PartID.ascending(), sessionID, messageID: assistantID,
-        type: "tool", tool, callID: tool, state: { status: "completed", input: { command: "deploy" },
+        type: "tool", tool, callID: tool, state: { status: "completed", input: { questions: [{ question: "Proceed?" }] },
           output: "review-output-".repeat(512), title: "t", time: { start: 0, end: 1 },
           metadata: tool === "question" ? { answers: [["continue"]] }
+            : tool === "read" ? { autoReview: { status: "fallback_user" } }
             : { autoReview: { status: "denied", result: { rationale: "Target too broad" } } } } })
     }
     if (frozen) for (const part of yield* MessageV2.parts(assistantID)) {
@@ -196,12 +197,11 @@ for (const frozen of [false, true]) it.instance(`preserves archived reviewer evi
     const coldOwners = ColdMaintain.status(database.sync).coldOwners
     expect((yield* MessageV2.promptWindowProof(sessionID)).messages.every((row, index) => row.key === proof.messages[index]?.key)).toBe(frozen)
     const evidence = yield* MessageV2.reviewerEvidence(sessionID)
-    expect(evidence.user.map(row => row.text)).toEqual(["Review this change"])
-    expect(evidence.tools.map(row => [row.tool, row.input, row.answers, row.autoReviewStatus, row.autoReviewRationale])).toEqual([
-      ["question", '{"command":"deploy"}', '[["continue"]]', undefined, undefined],
-      ["bash", '{"command":"deploy"}', undefined, "denied", "Target too broad"],
+    expect(evidence.entries).toEqual([
+      { kind: "user", text: "Review this change" },
+      { kind: "qa", question: "Proceed?", answer: "continue" },
     ])
-    expect([evidence.userOmitted, evidence.decisionsOmitted]).toEqual([false, false])
+    expect(evidence.userOmitted).toBe(false)
     expect(ColdMaintain.status(database.sync).coldOwners).toBe(coldOwners)
     const [part] = yield* MessageV2.parts(assistantID)
     if (part?.type !== "tool" || part.state.status !== "completed") throw new Error("Expected completed Tool")

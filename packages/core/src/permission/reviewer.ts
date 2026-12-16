@@ -83,7 +83,8 @@ const layer = Layer.effect(Service, Effect.gen(function* () {
           ? Effect.fail(error)
           : resolve(undefined)),
       )
-      const history = yield* sessions.context(session.id)
+      // 只恢复窗口及一条截断探针，授权快照另按证据类型取数。
+      const history = yield* sessions.context(session.id, 121)
       const snapshot = yield* reviewerSnapshot(database, session.id)
       const policy = options.policy_path ? yield* fs.readFileString(path.resolve(location.directory, options.policy_path)) : ""
       const tenant = [PermissionReviewerPrompt.DEFAULT_TENANT_POLICY, policy, options.policy].filter(Boolean).join("\n\n")
@@ -409,16 +410,18 @@ function reviewerSnapshot(database: Database.Interface, sessionID: SessionSchema
           ? question.question.slice(0, 300) + "…" : question.question, answer } satisfies PermissionReviewerPrompt.ReviewerSnapshotEntry }] : []
       })
     })
-    // 完成的审查决定可能先于工具完成落盘；不能把running裁决或冷structured当成不存在。
+    // 原生 error 始终在热行，只有 completed 的 structured 可能已冷藏。
     const decisions: { seq: number; entry: PermissionReviewerPrompt.ReviewerSnapshotEntryDecision }[] = []
     let decisionBefore: number | undefined
     while (decisions.length <= 60) {
       const rows = db.select().from(SessionMessageTable).where(and(eq(SessionMessageTable.session_id, sessionID),
         eq(SessionMessageTable.type, "assistant"), visible, decisionBefore === undefined ? undefined : lt(SessionMessageTable.seq, decisionBefore),
         sql`exists (select 1 from json_each(${SessionMessageTable.data}, '$.content') p where json_extract(p.value, '$.type') = 'tool'
-          and json_extract(p.value, '$.name') <> 'question' and (${SessionMessageTable.cold_ref} is not null
-            or json_extract(p.value, '$.state.structured.autoReview.status') in ('allowed', 'denied', 'fallback_user')
-            or json_extract(p.value, '$.state.error.message') like 'The user rejected permission%'))`,
+          and json_extract(p.value, '$.name') <> 'question' and (
+            (json_extract(p.value, '$.state.status') = 'completed' and (${SessionMessageTable.cold_ref} is not null
+              or json_extract(p.value, '$.state.structured.autoReview.status') = 'fallback_user'))
+            or (json_extract(p.value, '$.state.status') = 'error'
+              and instr(json_extract(p.value, '$.state.error.message'), 'The user rejected permission') = 1)))`,
       )).orderBy(desc(SessionMessageTable.seq)).limit(64).all()
       if (!rows.length) break
       for (const row of read(rows)) {
@@ -427,12 +430,9 @@ function reviewerSnapshot(database: Database.Interface, sessionID: SessionSchema
           if (part.type !== "tool" || part.name === "question" || part.state.status === "pending") continue
           const review: unknown = part.state.structured.autoReview
           const status = review && typeof review === "object" && "status" in review ? review.status : undefined
-          const result = review && typeof review === "object" && "result" in review ? review.result : undefined
-          const reason = result && typeof result === "object" && "rationale" in result && typeof result.rationale === "string" ? result.rationale : undefined
+          // auto-review 输出不是用户授权，不能作为下一轮授权证据回灌并放大一次漂移。
           const label = part.state.status === "error" && part.state.error.message.startsWith("The user rejected permission") ? `[PERMISSION: USER-REJECTED] ${part.name}`
-            : part.state.status === "completed" && status === "fallback_user" ? `[PERMISSION: USER-ALLOWED-AFTER-ASK] ${part.name}`
-            : status === "denied" ? `[AUTO-REVIEW: DENIED] ${part.name}${reason ? ` — ${reason}` : ""}`
-            : status === "allowed" ? `[AUTO-REVIEW: ALLOWED] ${part.name}` : undefined
+            : part.state.status === "completed" && status === "fallback_user" ? `[PERMISSION: USER-ALLOWED-AFTER-ASK] ${part.name}` : undefined
           if (label) decisions.push({ seq: row.seq, entry: { kind: "decision", label } })
           if (decisions.length > 60) break
         }

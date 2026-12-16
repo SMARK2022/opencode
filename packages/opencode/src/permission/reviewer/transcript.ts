@@ -8,8 +8,6 @@ const ENTRY_LIMIT = 40
 const PART_CHAR_LIMIT = 4000
 // #206：单条消息渲染上限 1000 字符——比 PART_CHAR_LIMIT 更小，防止单条消息占满 reviewer 上下文预算
 const ENTRY_CHAR_LIMIT = 1000
-// 问题措辞限300字符以锚定语义，用户答案在独立快照中不作条内截断。
-const QA_QUESTION_LIMIT = 300
 // #206：渲染后的条目附带 truncated 标记——selectEntries 和 fromMessages 用它判断 entryTruncated
 type RenderedEntry = PermissionReviewerPrompt.TranscriptEntry & { truncated: boolean }
 
@@ -97,13 +95,6 @@ function truncateWithFlag(text: string, limit = PART_CHAR_LIMIT) {
   return { text: text.slice(0, limit) + `\n<truncated chars="${text.length - limit}" />`, truncated: true }
 }
 
-// 两代共用Core纯数据合同，授权全文和用户答案均独立于滚动窗口。
-export type ReviewerSnapshotEntryUser = PermissionReviewerPrompt.ReviewerSnapshotEntryUser
-export type ReviewerSnapshotEntryUserDup = PermissionReviewerPrompt.ReviewerSnapshotEntryUserDup
-export type ReviewerSnapshotEntryQA = PermissionReviewerPrompt.ReviewerSnapshotEntryQA
-export type ReviewerSnapshotEntryDecision = PermissionReviewerPrompt.ReviewerSnapshotEntryDecision
-export type ReviewerSnapshotEntry = PermissionReviewerPrompt.ReviewerSnapshotEntry
-
 export type ReviewerSnapshot = PermissionReviewerPrompt.ReviewerSnapshot
 export type ReviewerTranscript = PermissionReviewerPrompt.ReviewerTranscript
 
@@ -111,78 +102,24 @@ export function fromEvidence(input: {
   snapshot: MessageV2.ReviewerEvidence
   window: readonly WithParts[]
 }): ReviewerTranscript {
-  const merged = [
-    ...input.snapshot.user.map((row) => ({ time: row.time, entry: { kind: "user", text: row.text } satisfies ReviewerSnapshotEntry })),
-    ...input.snapshot.tools.flatMap(qaEntries),
-    ...input.snapshot.tools.flatMap(decisionEntries),
-  ].sort((left, right) => left.time - right.time)
-  // 首个精确文本为全文锚点，重复GOAL块仅输出指向该锚点的标记以稳定缓存前缀。
-  const anchorByText = new Map<string, number>()
-  const entries: ReviewerSnapshotEntry[] = []
-  for (const { entry } of merged) {
-    if (entry.kind !== "user") {
-      entries.push(entry)
-      continue
-    }
-    const anchor = anchorByText.get(entry.text)
-    if (anchor !== undefined) {
-      entries.push({ kind: "userDup", ofIndex: anchor, chars: entry.text.length })
-      continue
-    }
-    entries.push(entry)
-    // ofIndex 是锚点在最终 entries 中的 1-based 位置，渲染标记据此指向 uK。
-    anchorByText.set(entry.text, entries.length)
-  }
+  const { snapshot } = input
+  const anchors = new Map<string, number>()
+  const entries = snapshot.entries.map<PermissionReviewerPrompt.ReviewerSnapshotEntry>((entry, index) => {
+    if (entry.kind !== "user") return entry
+    const anchor = anchors.get(entry.text)
+    if (anchor !== undefined) return { kind: "userDup", ofIndex: anchor, chars: entry.text.length }
+    anchors.set(entry.text, index + 1)
+    return entry
+  })
   return {
     snapshot: {
+      ...snapshot,
       entries,
-      userOmitted: input.snapshot.userOmitted,
-      decisionsOmitted: input.snapshot.decisionsOmitted,
-      emptyUserEvidence: input.snapshot.user.length === 0 && input.snapshot.tools.length === 0,
+      decisionsOmitted: false,
+      emptyUserEvidence: !snapshot.goal && entries.length === 0,
     },
     window: fromMessages(input.window),
   }
-}
-
-// 问题仅锚定语义，metadata中的真实用户答案全文保留；坏JSON沿source跳过单行。
-function qaEntries(row: MessageV2.ReviewerEvidenceTool): { time: number; entry: ReviewerSnapshotEntry }[] {
-  if (row.tool !== "question" || row.stateStatus !== "completed") return []
-  try {
-    const questions = (JSON.parse(row.input ?? "{}") as { questions?: { question?: unknown }[] }).questions ?? []
-    const answers = (JSON.parse(row.answers ?? "[]") as unknown[][]) ?? []
-    return questions.flatMap((item, index) => {
-      if (typeof item?.question !== "string" || !item.question.trim()) return []
-      const answer = (Array.isArray(answers[index]) ? answers[index] : [])
-        .filter((option): option is string => typeof option === "string")
-        .join(", ")
-      if (!answer) return []
-      const question = item.question.length > QA_QUESTION_LIMIT ? item.question.slice(0, QA_QUESTION_LIMIT) + "…" : item.question
-      return [{ time: row.time, entry: { kind: "qa", question, answer } satisfies ReviewerSnapshotEntry }]
-    })
-  } catch {
-    return []
-  }
-}
-
-// 用户拒绝签名与 permission/index.ts 的 RejectedError 文案前缀共享：新旧文案
-// 在历史 part 上共存（文案迭代不迁移存量数据），稳定前缀是两者的公共部分。
-const USER_REJECTED_SIGNATURE = "The user rejected permission"
-
-// 只投影真实reviewer决定或人工应答，普通completed和基础设施失败不构成授权。
-function decisionEntries(row: MessageV2.ReviewerEvidenceTool): { time: number; entry: ReviewerSnapshotEntry }[] {
-  if (row.tool === "question") return []
-  const label = decisionLabel(row)
-  return label ? [{ time: row.time, entry: { kind: "decision", label } as ReviewerSnapshotEntry }] : []
-}
-
-function decisionLabel(row: MessageV2.ReviewerEvidenceTool) {
-  if (row.error?.startsWith(USER_REJECTED_SIGNATURE)) return `[PERMISSION: USER-REJECTED] ${row.tool}`
-  if (row.stateStatus === "completed" && row.autoReviewStatus === "fallback_user")
-    return `[PERMISSION: USER-ALLOWED-AFTER-ASK] ${row.tool}`
-  if (row.autoReviewStatus === "denied")
-    return `[AUTO-REVIEW: DENIED] ${row.tool}${row.autoReviewRationale ? ` — ${row.autoReviewRationale}` : ""}`
-  if (row.autoReviewStatus === "allowed") return `[AUTO-REVIEW: ALLOWED] ${row.tool}`
-  return undefined
 }
 
 export * as PermissionReviewerTranscript from "./transcript"

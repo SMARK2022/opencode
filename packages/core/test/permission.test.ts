@@ -594,12 +594,13 @@ describe("PermissionV2", () => {
               input: { questions: [{ question: "q".repeat(500), header: "choice", options: [{ label: "yes", description: "authorize" }] }] },
               structured: { answers: [["USER_ANSWER_FULL_" + "a".repeat(2500)]] } } },
             { type: "tool", id: "early-denial", name: "bash", time: { created: 47 }, state: { status: "running", input: {}, content: [], structured: { autoReview: { status: "denied", result: { rationale: "prior bounded denial" } } } } },
-            { type: "tool", id: "cold-allow", name: "read", time: { created: 47 }, state: { status: "completed", input: {}, content: [], structured: { autoReview: { status: "allowed" } } } }] },
+            { type: "tool", id: "cold-allow", name: "read", time: { created: 47 }, state: { status: "completed", input: {}, content: [], structured: { autoReview: { status: "allowed" } } } },
+            { type: "tool", id: "manual", name: "edit", time: { created: 47 }, state: { status: "completed", input: {}, content: [], structured: { autoReview: { status: "fallback_user" } } } }] },
       },
       { id: SessionMessage.ID.make("msg_evidence_synthetic"), session_id: SessionV2.ID.make("ses_test"), type: "synthetic" as const, seq: 48, data: { sessionID: SessionV2.ID.make("ses_test"), time: { created: 48 }, text: "SYNTHETIC AUTHORIZATION" } },
     ]
     yield* evidence.db.insert(SessionMessageTable).values(evidenceRows).run().pipe(Effect.orDie)
-    // 真正冷藏完成QA和允许决定，running拒绝仍热；取证后两种事实都须进入同一快照。
+    // 冷藏后只保留问答和人工决定。
     const evidenceID = SessionMessage.ID.make("msg_evidence_assistant")
     yield* Database.withSync(evidence, db => {
       expect(ColdStorage.freezeOwner(db, { type: "session_message", id: evidenceID, olderThanMs: 0, now: Date.now() + 1 }).type).toBe("frozen")
@@ -624,7 +625,7 @@ describe("PermissionV2", () => {
     const children = yield* reviewDb.select().from(SessionTable).where(eq(SessionTable.parent_id, automatic.sessionID)).all().pipe(Effect.orDie)
     expect(children).toHaveLength(1)
     const child = children[0]
-    if (!child) return yield* Effect.die("Expected a durable reviewer child")
+    if (!child) throw new Error("Expected a durable reviewer child")
     const audit = yield* sessions.context(SessionV2.ID.make(child.id))
     expect(audit.some((message) => message.type === "synthetic" && message.text.includes(String(progress[0]?.reviewID)) && message.text.includes("FIRST AUTHORIZATION"))).toBe(true)
     // 审查助手明确引用真实请求，不能由同一child中消息的到达顺序推断。
@@ -642,8 +643,9 @@ describe("PermissionV2", () => {
     expect(reviewBody).toContain("FIRST_CONTEXT_")
     expect(reviewBody).toContain("[u1] [USER] FIRST_CONTEXT_" + "x".repeat(2500) + "FIRST AUTHORIZATION")
     expect(reviewBody).toContain("[USER-ANSWER] Q: " + "q".repeat(300) + "… A: USER_ANSWER_FULL_" + "a".repeat(2500))
-    expect(reviewBody).toContain("[AUTO-REVIEW: DENIED] bash — prior bounded denial")
-    expect(reviewBody).toContain("[AUTO-REVIEW: ALLOWED] read")
+    expect(reviewBody).toContain("[PERMISSION: USER-ALLOWED-AFTER-ASK] edit")
+    expect(reviewBody).not.toContain("[AUTO-REVIEW: DENIED]")
+    expect(reviewBody).not.toContain("[AUTO-REVIEW: ALLOWED]")
     expect(reviewBody).not.toContain("Host notice: some earlier permission decisions are unavailable")
     expect(reviewModels[0]).toMatchObject({ variant: "low" })
     expect(reviewRequests[0]?.model.route.defaults.http?.body).toMatchObject({ reasoning_effort: "low" })
@@ -753,7 +755,7 @@ describe("PermissionV2", () => {
     malformed = false
     assessment = { ...assessment, outcome: "allow", risk_level: "critical" }
     reviewSettings = new Config.Info({ approvals_reviewer: "auto_review", auto_review: new ConfigAutoReview.Info({ strict: true }) })
-    expect(yield* service.ask({ ...edit, metadata: { diff: "critical" } })).toMatchObject({ effect: "deny" })
+    expect(yield* service.ask({ ...edit, metadata: { diff: "critical" } })).toMatchObject({ effect: "allow" })
     assessment = { ...assessment, risk_level: "low" }
     // 完全相同的工具门禁也必须重复审查，空字符串写入同样携带有效负载。
     const external = { ...edit, action: "external_directory", resources: ["/outside/*"], metadata: { action_kind: "tool", tool: "write", operation: "write", content: "" } }
@@ -1068,7 +1070,7 @@ describe("PermissionV2", () => {
     const children = yield* database.db.select().from(SessionTable).where(eq(SessionTable.parent_id, SessionV2.ID.make("ses_test"))).all().pipe(Effect.orDie)
     expect(children).toHaveLength(1)
     const child = children[0]
-    if (!child) return yield* Effect.die("Expected reviewer child")
+    if (!child) throw new Error("Expected reviewer child")
     const childID = SessionV2.ID.make(child.id)
     const jsonAudit = yield* sessions.context(childID)
     expect(jsonAudit.flatMap((message) => message.type === "assistant" ? message.content : []).find((part) => part.type === "tool")).toMatchObject({
@@ -1110,8 +1112,8 @@ describe("PermissionV2", () => {
     expect(yield* run([text("Based on my analysis:\n" + JSON.stringify(prose))])).toMatchObject({ effect: "allow" })
     expect(reviewRequests).toHaveLength(1)
     expect((yield* sessions.context(childID)).flatMap(message => message.type === "assistant" ? message.content : []).filter(part => part.type === "tool").at(-1)).toMatchObject({ state: { structured: { ...prose, source: "json_fallback" } } })
-    // 语义守卫继续拒绝critical，首对象不符契约时也不能搜索后面的allow。
-    expect(yield* run([text("Decision:\n" + JSON.stringify({ ...accepted, risk_level: "critical" }))])).toMatchObject({ effect: "deny" })
+    // 风险标签不覆盖授权裁决；首对象不符契约时仍不能搜索后面的allow。
+    expect(yield* run([text("Decision:\n" + JSON.stringify({ ...accepted, risk_level: "critical" }))])).toMatchObject({ effect: "allow" })
     expect(reviewRequests).toHaveLength(1)
     expect(yield* run(Array.from({ length: 3 }, () => text('Preface {"unrelated":true}\n' + JSON.stringify(accepted))))).toMatchObject({ effect: "deny" })
     expect(reviewRequests).toHaveLength(3)

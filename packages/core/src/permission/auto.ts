@@ -119,9 +119,9 @@ export function evaluate(
           return { action: "deny", reason: reviewerFailureMessage(error), source: "reviewer", reviewID } satisfies Decision
         },
         onSuccess: (reviewed) => {
-          // #198：硬护栏——矛盾模型输出转为 deny，防止 malformed allow 削弱确定性 precheck 或租户策略
+          // 输出合约只验证授权语义；风险标签留给下游分类器，不覆盖 reviewer outcome。
           const invalid = invalidReviewContract(reviewed)
-          // #198：合约校验失败时 deny——空 rationale、critical+allow、非低风险+allow+unknown authorization 均为矛盾输出
+          // 空 rationale 或缺失授权的 allow 无法审计，仍按矛盾输出拒绝。
           if (invalid) return { action: "deny", reason: invalid, source: "reviewer", reviewID: reviewed.reviewID } satisfies Decision
           // #198：合约校验通过时透传 reviewer 决策——allow/deny 和风险等级由模型基于 transcript 和策略判定
           return {
@@ -159,18 +159,13 @@ function reviewerFailureMessage(error: unknown) {
   return `auto reviewer failed closed: ${errorMessage(error)}`
 }
 
-// #198：合约校验——重复 prompt 的 outcome 策略但不尝试评分每个答案，仅捕获将 reviewer 变成安全降级的矛盾
+// 合约校验只捕获授权矛盾，不把风险分类变成第二个 outcome 决策器。
 function invalidReviewContract(reviewed: ReviewDecision) {
-  // #198：空 rationale 拒绝——模型必须解释决策依据，无理由的 allow 无法审计
   if (!reviewed.reason.trim()) return "auto reviewer returned an empty rationale; failing closed"
-  // #198：critical 风险 + allow 矛盾——critical 表示不可逆损害，模型不应在无防护下放行
-  if (reviewed.action === "allow" && reviewed.risk_level === "critical") {
-    return "auto reviewer returned allow for critical risk; failing closed"
+  if (reviewed.action === "allow" && reviewed.user_authorization === "unknown") {
+    return "auto reviewer allowed a request without user authorization evidence; failing closed"
   }
-  // #198：非低风险 + allow + unknown authorization 矛盾——非低风险需明确授权证据，无授权时 deny
-  if (reviewed.action === "allow" && reviewed.risk_level !== "low" && reviewed.user_authorization === "unknown") {
-    return "auto reviewer allowed a non-low-risk request without user authorization evidence; failing closed"
-  }
+  return undefined
 }
 
 export * as PermissionAuto from "./auto"

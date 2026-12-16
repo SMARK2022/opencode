@@ -652,7 +652,7 @@ describe("permission auto routing", () => {
     ).resolves.toMatchObject({ action: "ask", source: "reviewer_unavailable" })
   })
 
-  // #198：验证合约校验——critical+allow 和非低风险+allow+unknown authorization 均转为 deny
+  // reviewer 服务失败仍按配置处理；模型返回的风险标签不覆盖授权裁决。
   // #264：fallback=deny 时 reviewer 失败仍为 terminal fail-closed
   // #264：该用例与默认路径用例共享同一 reviewer 失败形态，仅配置不同——隔离配置维度的影响
   test("reviewer failures fail closed when fallback deny is configured", async () => {
@@ -693,31 +693,29 @@ describe("permission auto routing", () => {
   ).resolves.toMatchObject({ action: "deny", source: "reviewer" })
   })
 
-  test("reviewer contract contradictions fail closed", async () => {
-    await expect(
-      bash("git add .", {
-        review: () =>
-          Effect.succeed({
-            action: "allow",
-            reason: "critical but allowed",
-            reviewID: "review_bad",
-            risk_level: "critical",
-            user_authorization: "high",
-          }),
-      }),
-    ).resolves.toMatchObject({ action: "deny", source: "reviewer" })
+  test("reviewer contract validates authorization without overriding outcome from risk", async () => {
+    const authorized = await bash("git add .", {
+      review: () =>
+        Effect.succeed({
+          action: "allow",
+          reason: "critical but allowed",
+          reviewID: "review_bad",
+          risk_level: "critical",
+          user_authorization: "high",
+        }),
+    })
+    expect(authorized).toMatchObject({ action: "allow", source: "reviewer" })
 
-    await expect(
-      bash("git add .", {
-        review: () =>
-          Effect.succeed({
-            action: "allow",
-            reason: "missing authorization",
-            reviewID: "review_bad_auth",
-            risk_level: "medium",
-            user_authorization: "unknown",
-          }),
-      }),
-    ).resolves.toMatchObject({ action: "deny", source: "reviewer" })
+    const missing = await bash("git add .", {
+      review: () =>
+        Effect.succeed({
+          action: "allow",
+          reason: "missing authorization",
+          reviewID: "review_bad_auth",
+          risk_level: "medium",
+          user_authorization: "unknown",
+        }),
+    })
+    expect(missing).toMatchObject({ action: "deny", source: "reviewer" })
   })
 })

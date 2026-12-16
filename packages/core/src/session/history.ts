@@ -31,6 +31,7 @@ const messageRows = Effect.fnUntraced(function* (
   compaction: { readonly seq: number } | undefined,
   baselineSeq?: number,
   restore = true,
+  limit?: number,
 ) {
   const rows = yield* db
     .select()
@@ -38,6 +39,9 @@ const messageRows = Effect.fnUntraced(function* (
     .where(
       and(
         eq(SessionMessageTable.session_id, sessionID),
+        limit === undefined ? undefined : sql`not coalesce((json_extract(${SessionMessageTable.data}, '$.metadata.hidden.reason') = 'permission-reviewer-protocol-retry'
+          and json_type(${SessionMessageTable.data}, '$.metadata.hidden.time') = 'integer'
+          and json_extract(${SessionMessageTable.data}, '$.metadata.hidden.time') >= 0), 0)`,
         compaction
           ? or(
               gte(SessionMessageTable.seq, compaction.seq),
@@ -51,9 +55,11 @@ const messageRows = Effect.fnUntraced(function* (
           : or(ne(SessionMessageTable.type, "system"), gt(SessionMessageTable.seq, baselineSeq)),
       ),
     )
-    .orderBy(asc(SessionMessageTable.seq))
+    .orderBy(limit === undefined ? asc(SessionMessageTable.seq) : desc(SessionMessageTable.seq))
+    .limit(limit ?? -1)
     .all()
     .pipe(Effect.orDie)
+  if (limit !== undefined) rows.reverse()
   // 已选定compaction/epoch范围；合法隐藏行不为普通模型上下文预热。
   const visible = rows.filter(row => !hidden(row.data.metadata?.hidden))
   // runner先核对raw前缀，只有变化后缀才恢复冷payload；其他消费者保持原读取路径。
@@ -71,7 +77,7 @@ const decodeMessageRow = (row: typeof SessionMessageTable.$inferSelect) =>
     ),
   )
 
-export const load = Effect.fn("SessionHistory.load")(function* (db: DatabaseService, sessionID: SessionSchema.ID) {
+export const load = Effect.fn("SessionHistory.load")(function* (db: DatabaseService, sessionID: SessionSchema.ID, limit?: number) {
   const [epoch, compaction] = yield* Effect.all(
     [
       db
@@ -85,7 +91,7 @@ export const load = Effect.fn("SessionHistory.load")(function* (db: DatabaseServ
     { concurrency: "unbounded" },
   )
   // 普通模型历史排除失败协议轮次；原始message/messages读取仍可检查它们。
-  return (yield* Effect.forEach(yield* messageRows(db, sessionID, compaction, epoch?.baselineSeq), decodeMessageRow)).filter((message) => !hidden(message.metadata?.hidden))
+  return (yield* Effect.forEach(yield* messageRows(db, sessionID, compaction, epoch?.baselineSeq, true, limit), decodeMessageRow)).filter((message) => !hidden(message.metadata?.hidden))
 })
 
 export const loadForRunner = Effect.fn("SessionHistory.loadForRunner")(function* (

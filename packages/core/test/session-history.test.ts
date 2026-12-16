@@ -181,6 +181,10 @@ describe("SessionV2.history", () => {
       expect((yield* session.messages({ sessionID: created.id, limit: 1, cursor: { id: ids[2], direction: "next" } })).map(message => message.id)).toEqual([ids[0]])
       expect((yield* session.messages({ sessionID: created.id, limit: 1, cursor: { id: ids[0], direction: "previous" } })).map(message => message.id)).toEqual([ids[2]])
       expect((yield* session.messages({ sessionID: created.id, order: "asc", limit: 2 })).map(message => message.id)).toEqual([ids[0], ids[2]])
+      const latest = yield* store.context(created.id, 1)
+      const recent = yield* store.context(created.id, 2)
+      expect(latest.map(row => row.id)).toEqual([ids[2]])
+      expect(recent.map(row => row.id)).toEqual([ids[0], ids[2]])
       expect(yield* session.message({ sessionID: created.id, messageID: ids[3] })).toBeUndefined()
       expect(yield* session.message({ sessionID: created.id, messageID: ids[2] })).toMatchObject({ id: ids[2] })
       // raw Store仍服务审计/结构恢复；公开读取既不删除记录，也不重写元数据。

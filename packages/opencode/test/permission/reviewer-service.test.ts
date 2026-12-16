@@ -19,6 +19,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
 import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
+import { SessionGoalTable } from "@opencode-ai/core/session/goal.sql"
 import { PartTable } from "@opencode-ai/core/session/sql"
 import { eq } from "drizzle-orm"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
@@ -89,9 +90,8 @@ const emptyReviewerDb = (model: Session.Info["model"]) => {
     get: () => Effect.succeed({ id: SessionID.make("session_parent"), model }),
     limit: () => ({ get: () => Effect.succeed(undefined) }),
   }
-  // 这些用例验证审批流的收尾；空历史夹具仍须执行事务体，并区分有无 LIMIT 的两种取证查询。
-  const rows = { orderBy: () => ({ all: () => [], limit: () => ({ all: () => [] }) }) }
-  const sync = { select: () => ({ from: () => ({ where: () => rows, innerJoin: () => ({ where: () => rows }) }) }) }
+  const rows = { get: () => undefined, orderBy: () => ({ limit: () => ({ all: () => [] }) }) }
+  const sync = { select: () => ({ from: () => ({ where: () => rows }) }) }
   const db = {
     $client: { reserve: Effect.void },
     select: () => ({ from: () => ({ where: () => chain }) }),
@@ -1913,13 +1913,12 @@ describe("permission reviewer evidence", () => {
       yield* sessions.updateMessage({ ...hidden.info, hidden: { time: Date.now(), reason: "undo" } })
 
       const result = yield* MessageV2.reviewerEvidence(chat.id)
-      expect(result.user.map((row) => row.text)).toEqual([first, middle, latest])
-      // >2000 字符的中段消息必须完整返回：旧投影的条内截断在快照段不存在。
-      expect(result.user[1].text.length).toBe(middle.length)
+      expect(result.entries).toEqual([first, middle, latest].map(text => ({ kind: "user", text })))
+      expect(result.userOmitted).toBe(false)
     }),
   )
 
-  evidence.instance("locates question answers and permission decision tool rows", () =>
+  evidence.instance("keeps only answered questions alongside user text across cold storage", () =>
     Effect.gen(function* () {
       const sessions = yield* Session.Service
       const chat = yield* sessions.create({ title: "evidence-decisions" })
@@ -1954,15 +1953,16 @@ describe("permission reviewer evidence", () => {
       })
       const time = { start: 0, end: 1 }
 
+      const answer = "答".repeat(1500)
+      yield* addUser(sessions, chat.id, 0, "first")
       yield* addAssistantWithTool(1, {
         tool: "question",
         callID: "call_q",
-        state: completedState(
-          "question",
-          { questions: [{ question: "选哪个？" }] },
-          { answers: [["方案B"]] },
-        ),
+        state: completedState("question", {
+          questions: [{ question: "问".repeat(500) }, { question: "未回答" }, { question: "选择" }],
+        }, { answers: [[answer], [], ["A", "B"]] }),
       })
+      yield* addUser(sessions, chat.id, 2, "latest")
       yield* addAssistantWithTool(2, {
         tool: "bash",
         callID: "call_allowed",
@@ -2018,23 +2018,20 @@ describe("permission reviewer evidence", () => {
         sessionID: chat.id,
         messageID: hiddenMessageID,
         type: "tool",
-        tool: "bash",
+        tool: "question",
         callID: "call_hidden",
-        state: { status: "error", input: {}, error: "The user rejected permission for this specific tool call. Do not retry the same call or re-ask immediately; switch to a safer alternative or continue other authorized work. If the task is blocked, explain what was rejected and ask the user once.", time },
+        state: completedState("question", { questions: [{ question: "hidden" }] }, { answers: [["hidden"]] }),
         hidden: { time: Date.now(), reason: "undo" },
       })
 
       const result = yield* MessageV2.reviewerEvidence(chat.id)
-      expect(result.tools.map((row) => ({ tool: row.tool, autoReviewStatus: row.autoReviewStatus, error: row.error }))).toEqual([
-        { tool: "question", autoReviewStatus: undefined, error: undefined },
-        { tool: "bash", autoReviewStatus: "allowed", error: undefined },
-        { tool: "bash", autoReviewStatus: undefined, error: "The user rejected permission for this specific tool call. Do not retry the same call or re-ask immediately; switch to a safer alternative or continue other authorized work. If the task is blocked, explain what was rejected and ask the user once." },
-        { tool: "bash", autoReviewStatus: "denied", error: undefined },
-        { tool: "bash", autoReviewStatus: "fallback_user", error: undefined },
+      expect(result.entries).toEqual([
+        { kind: "user", text: "first" },
+        { kind: "qa", question: "问".repeat(300) + "…", answer },
+        { kind: "qa", question: "选择", answer: "A, B" },
+        { kind: "user", text: "latest" },
       ])
-      expect(result.tools[0].input).toContain("选哪个？")
-      expect(result.tools[0].answers).toContain("方案B")
-      expect(result.tools[3].autoReviewRationale).toBe("目标过宽")
+      expect(result.userOmitted).toBe(false)
       // 同一证据集冷藏后仍逐字相同，inspect不能顺带清除持久cold_ref。
       const database = yield* Database.Service
       // 用审批服务持有的同一读取器核对归档前后两次结果，防止底层查询正确而服务接线漏掉证据。
@@ -2050,70 +2047,57 @@ describe("permission reviewer evidence", () => {
       expect(yield* readEvidence(chat.id)).toEqual(result)
       expect(yield* Database.withSync(database, db => db.select({ id: PartTable.id, ref: PartTable.cold_ref })
         .from(PartTable).where(eq(PartTable.session_id, chat.id)).all())).toEqual(refs)
+
+      // 39 条更新的文本只给同一次 question 的最后一对有效问答留一个位置。
+      for (let i = 0; i < 38; i++) yield* addUser(sessions, chat.id, 100 + i, `newer ${i}`)
+      const tail = yield* readEvidence(chat.id)
+      expect(tail.entries).toHaveLength(40)
+      expect(tail.entries[0]).toEqual({ kind: "qa", question: "选择", answer: "A, B" })
+      expect(tail.userOmitted).toBe(true)
     }),
   )
 
-  // 尾锚预算：最近的 24k 字符恒显示，超顶逐出最旧中部并显式标记；
-  // 首条 user（原始授权）豁免逐出。决定行独立 60 条配额，与快照字符预算互不占额。
-  evidence.instance("evicts oldest-middle user texts beyond the tail-anchored budget and caps decision rows", () =>
+  evidence.instance("caps combined evidence at 40 across equal-time pages without counting the goal or continuation", () =>
     Effect.gen(function* () {
       const sessions = yield* Session.Service
-      const chat = yield* sessions.create({ title: "evidence-budget" })
-      yield* addUser(sessions, chat.id, 0, "第一条授权消息")
-      const texts: string[] = []
-      for (let i = 1; i <= 29; i++) {
-        const text = `消息${i}：` + "x".repeat(990)
-        texts.push(text)
-        yield* addUser(sessions, chat.id, i * 10, text)
-      }
-      for (let i = 0; i < 65; i++) {
-        const messageID = MessageID.ascending()
-        yield* sessions.updateMessage({
-          id: messageID,
-          sessionID: chat.id,
-          role: "assistant",
-          parentID: MessageID.ascending(),
-          mode: "build",
-          agent: "build",
-          path: { cwd: chat.directory, root: chat.directory },
-          cost: 0,
-          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-          modelID: ModelV2.ID.make("gpt-5"),
-          providerID: OPENAI_PROVIDER_ID,
-          time: { created: 1000 + i },
-        })
-        yield* sessions.updatePart({
-          id: PartID.ascending(),
-          sessionID: chat.id,
-          messageID,
-          type: "tool",
-          tool: "bash",
-          callID: `call_${i}`,
-          state: {
-            status: "completed",
-            input: { command: `cmd${i}` },
-            output: "ok",
-            title: "t",
-            metadata: { autoReview: { status: "allowed" } },
-            time: { start: 0, end: 1 },
-          },
-        })
-      }
-
+      const database = yield* Database.Service
+      const chat = yield* sessions.create({ title: "evidence-window" })
+      const goal = "current goal"
+      yield* Database.withSync(database, db => db.insert(SessionGoalTable).values({
+        session_id: chat.id, id: "goal_current", objective: goal, status: "active",
+      }).run())
+      for (let i = 0; i < 42; i++) yield* addUser(sessions, chat.id, 1, String(i))
+      const last = yield* addUser(sessions, chat.id, 2, "latest")
+      yield* sessions.updatePart({
+        id: PartID.ascending(), messageID: last, sessionID: chat.id, type: "text",
+        text: "old continuation", synthetic: true, metadata: { goal_continuation: true },
+      })
       const result = yield* MessageV2.reviewerEvidence(chat.id)
-      // 首条豁免逐出且位于最前；最新 24k（消息 29 往回的 24 条约 1000 字符）恒显示。
-      expect(result.user[0].text).toBe("第一条授权消息")
-      expect(result.user.some((row) => row.text === texts[28])).toBe(true)
-      // 最旧中部（消息 1 附近）被逐出；尾部锚定保证最近内容完整。
-      expect(result.user.some((row) => row.text === texts[0])).toBe(false)
+      expect(result.goal).toBe(goal)
+      expect(result.entries).toEqual([
+        ...Array.from({ length: 39 }, (_, i) => ({ kind: "user" as const, text: String(i + 3) })),
+        { kind: "user", text: "latest" },
+      ])
       expect(result.userOmitted).toBe(true)
-      const totalChars = result.user.reduce((sum, row) => sum + row.text.length, 0)
-      expect(totalChars).toBeLessThanOrEqual(24000 + "第一条授权消息".length)
-      // 决定行独立 60 条：65 条种子保最新 60（cmd5..cmd64），最旧 5 条逐出并标记。
-      expect(result.tools.length).toBe(60)
-      expect(result.decisionsOmitted).toBe(true)
-      expect(result.tools.some((row) => row.input && /"cmd[0-4]"/.test(row.input))).toBe(false)
-      expect(result.tools.some((row) => row.input?.includes("cmd64"))).toBe(true)
+    }),
+  )
+
+  evidence.instance("keeps the active goal outside the 24000 character limit", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const database = yield* Database.Service
+      const chat = yield* sessions.create({ title: "evidence-budget" })
+      const text = "x".repeat(24000)
+      yield* addUser(sessions, chat.id, 1, "oldest")
+      yield* addUser(sessions, chat.id, 2, text)
+      yield* Database.withSync(database, db => db.insert(SessionGoalTable).values({
+        session_id: chat.id, id: "goal_budget", objective: "objective", status: "active",
+      }).run())
+      expect(yield* MessageV2.reviewerEvidence(chat.id)).toMatchObject({
+        goal: "objective",
+        entries: [{ kind: "user", text }],
+        userOmitted: true,
+      })
     }),
   )
 })
