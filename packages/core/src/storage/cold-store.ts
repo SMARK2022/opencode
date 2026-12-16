@@ -58,6 +58,7 @@ import {
   decodePayload,
   decodeColdPayloads,
   type ColdDecodeJob,
+  type ColdDecodeResult,
   type PackWireRow,
   type PackWire,
   type PackScanResult,
@@ -1591,13 +1592,14 @@ export function inspectMessageAndPartRows(
     messages: (typeof MessageTable.$inferSelect)[]
     partMessages: (typeof MessageTable.$inferSelect)[]
     includeHidden: boolean
+    window?: ReadWindow
   },
 ) {
   return Effect.gen(function* () {
     const snapshot = yield* Database.withSync(database, () => database.sync.transaction((tx) => {
       const ids = input.partMessages.map((row) => row.id)
       const parts: (typeof PartTable.$inferSelect)[] = []
-      visitPartRows(tx, { messageIDs: ids }, rows => rows.forEach(row => parts.push(row)))
+      visitPartRows(tx, { messageIDs: ids }, rows => rows.forEach(row => parts.push(row)), input.window)
       parts.sort((a, b) => Buffer.compare(Buffer.from(a.message_id), Buffer.from(b.message_id)) || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)))
       const visible = input.includeHidden ? parts : parts.filter((row) => !row.data.hidden)
       const messages = input.messages.map((row) => ({ ...row, cold_key: row.cold_key ? Buffer.from(row.cold_key) : null }))
@@ -1608,7 +1610,7 @@ export function inspectMessageAndPartRows(
       return { messages, parts: visible, jobs }
     }, { behavior: "deferred" }))
     // 热消息无解码任务，保持同步清理路径；同栈中断的 finalizer 不能为一个空结果挂起。
-    const decoded = snapshot.jobs.length ? yield* Effect.promise(() => decodeColdPayloads(snapshot.jobs)) : []
+    const decoded = yield* decodePage(snapshot.jobs, input.window)
     const messageLegacy = new Map<string, Envelope>()
     const partLegacy = new Map<string, Envelope>()
     const messagePacks = new Map<string, Map<string, Record<string, Json>>>()
@@ -3193,11 +3195,17 @@ export function status(db: TxOrDb): StatusReport {
 
 const physicalParts = new QueryBuilder().select().from(PartTable).as("part")
 type ArchivedOwner = { id: string; message_id: string; cold_ref: string | null; b: number }
-type PartScope = { hashes?: readonly string[]; sessionID?: string | SQLWrapper; messageIDs?: readonly string[] | SQL }
+type PartScope = {
+  hashes?: readonly string[]
+  sessionID?: string | SQLWrapper
+  messageIDs?: readonly string[] | SQL
+  partIDs?: readonly PartID[]
+}
 const partWhere = (scope: PartScope) => and(
   scope.hashes && sql`part.cold_ref in ${memberList(scope.hashes)}`,
   scope.sessionID === undefined ? undefined : sql`${sql.raw(scope.messageIDs ? "+part.session_id" : "part.session_id")} = ${scope.sessionID}`,
   scope.messageIDs && sql`part.message_id in ${memberList(scope.messageIDs)}`,
+  scope.partIDs && sql`part.id in ${memberList(scope.partIDs)}`,
 ) ?? sql`1`
 const memberList = (ids: readonly (string | number)[] | SQL) => ids instanceof SQL ? ids : sql`(select value from json_each(${JSON.stringify(ids)}))`
 const frameRows = (raw: SQL | Buffer) => sql`json_each(CAST(${raw} AS TEXT), '$.rows') j`
@@ -3217,14 +3225,16 @@ const blockInsert = (kind: "part" | "event") => sql`insert into ${sql.identifier
   ${kind === "part" ? partRows(sql`cross join`) : eventRows}`
 function partRelation(scope: PartScope) {
   const blocks = and(
+    scope.partIDs && sql`a.b in (select b from part_loc where id in ${memberList(scope.partIDs)})`,
+    scope.partIDs && scope.sessionID !== undefined ? sql`a.sid = ${scope.sessionID}` : undefined,
     scope.messageIDs && sql`a.b in (select b from part_link where message_id in ${memberList(scope.messageIDs)})`,
     scope.hashes && sql`a.b in (select b from block_ref where hash in ${memberList(scope.hashes)})`,
-  ) ?? sql`1`
+  )
   // 按块连接，避免同一帧按消息重复解压。
-  const join = scope.hashes || scope.messageIDs ? sql`cross join` : undefined
+  const join = blocks ? sql`cross join` : undefined
   return sql`(select part.* from part ${scope.messageIDs !== undefined ? sql`indexed by part_message_id_id_idx` : sql``}
     where ${partWhere(scope)} union all
-    ${partRows(join)} where ${blocks})`
+    ${partRows(join)} where ${blocks ?? sql`1`})`
 }
 function partReader(db: TxOrDb) {
   const members = db.select({ id: sql<string>`l.id` }).from(sql`json_each(${sql.placeholder("ids")}) j
@@ -3235,8 +3245,85 @@ function partReader(db: TxOrDb) {
       time_created: row[3], time_updated: row[4], data: row[5], cold_ref: row[6], cold_key: row[7] === null ? null : Buffer.from(row[7], "hex"), cold_stats: row[8] }))
   }
 }
-export function visitPartRows(db: TxOrDb, scope: { sessionIDs?: SessionID[]; messageIDs?: MessageID[]; types?: (typeof PartTable.$inferSelect)["data"]["type"][] }, consume: (rows: (typeof PartTable.$inferSelect)[]) => void) {
-  const parents = scope.messageIDs ? new Set(scope.messageIDs) : undefined
+type PartFrame = {
+  payload: Uint8Array
+  raw_bytes: number
+  rows: ReturnType<typeof decodeArchive<"part">>["value"]["rows"]
+}
+
+type DecodedField = { payload: ColdDecodeJob["payload"]; result: ColdDecodeResult }
+
+export class ReadWindow {
+  frames = new Map<number, PartFrame>()
+  fields = new Map<string, DecodedField>()
+}
+
+function decodePage(jobs: ColdDecodeJob[], window?: ReadWindow) {
+  return Effect.gen(function* () {
+    const decoded: ColdDecodeResult[] = []
+    const pending = window ? jobs.filter(({ owner, payload }) => {
+      const prev = window.fields.get(payload.hash)
+      if (!prev || prev.result.owner !== owner || prev.payload.kind !== payload.kind ||
+        prev.payload.codec !== payload.codec || prev.payload.raw_bytes !== payload.raw_bytes ||
+        prev.payload.compressed_bytes !== payload.compressed_bytes ||
+        Buffer.compare(prev.payload.payload, payload.payload) !== 0) return true
+      decoded.push(prev.result)
+      return false
+    }) : jobs
+    if (pending.length) {
+      const fresh = yield* Effect.promise(() => decodeColdPayloads(pending))
+      for (const result of fresh) decoded.push(result)
+    }
+    if (!window) return decoded
+    const values = new Map(decoded.map(result => [result.hash, result]))
+    const next = new Map<string, DecodedField>()
+    // 预算按原始字节计。恢复出的对象可能持有字段引用，不能与下一页共享。
+    let remaining = 4 * 1024 * 1024
+    for (const { payload } of jobs) {
+      const result = values.get(payload.hash)
+      if (!result || payload.raw_bytes > remaining) continue
+      remaining -= payload.raw_bytes
+      next.set(result.hash, { payload, result: structuredClone(result) })
+    }
+    window.fields = next
+    return decoded
+  })
+}
+
+type VisitScope = {
+  sessionIDs?: SessionID[]
+  messageIDs?: MessageID[]
+  types?: (typeof PartTable.$inferSelect)["data"]["type"][]
+}
+
+function selectedBlocks(tx: TxOrDb, scope: VisitScope) {
+  const sessions = scope.sessionIDs ? inArray(sql`a.sid`, scope.sessionIDs) : undefined
+  if (!scope.messageIDs) {
+    return tx.all<{ b: number }>(sql`select b from part_block a where ${sessions ?? sql`1`}`)
+      .map(row => ({ block: row.b, parents: undefined }))
+  }
+  const links = tx.all<{ b: number; message_id: MessageID }>(sql`
+    select k.b, k.message_id from part_link k cross join part_block a on a.b = k.b
+    where ${and(sessions, inArray(sql`k.message_id`, scope.messageIDs))}`)
+  return Array.from(Map.groupBy(links, row => row.b), ([block, rows]) => ({
+    block,
+    parents: new Set(rows.map(row => row.message_id)),
+  }))
+}
+
+function frameRowsForPage(stored: Omit<PartFrame, "rows">, prev?: PartFrame) {
+  if (prev && prev.raw_bytes === stored.raw_bytes && Buffer.compare(prev.payload, stored.payload) === 0) {
+    return prev.rows
+  }
+  return decodeArchive(stored.payload, stored.raw_bytes, "part").value.rows
+}
+
+export function visitPartRows(
+  db: TxOrDb,
+  scope: VisitScope,
+  consume: (rows: (typeof PartTable.$inferSelect)[]) => void,
+  window?: ReadWindow,
+) {
   const where = and(scope.sessionIDs ? inArray(PartTable.session_id, scope.sessionIDs) : undefined,
     scope.messageIDs ? inArray(PartTable.message_id, scope.messageIDs) : undefined,
     scope.types ? inArray(sql`json_extract(${PartTable.data}, '$.type')`, scope.types) : undefined)
@@ -3252,13 +3339,22 @@ export function visitPartRows(db: TxOrDb, scope: { sessionIDs?: SessionID[]; mes
       if (rows.length < DEFAULT_BATCH_SIZE) break
       after = rows[rows.length - 1].id
     }
-    for (const block of tx.all<{ b: number }>(sql`select b from part_block a where ${and(sql`1`,
-      scope.sessionIDs ? inArray(sql`a.sid`, scope.sessionIDs) : undefined,
-      scope.messageIDs ? sql`a.b in (select b from part_link where ${inArray(sql`message_id`, scope.messageIDs)})` : undefined)}`)) {
-      const stored = readBlock.all({ block: block.b })[0]
-      const rows = decodeArchive(stored.payload, stored.raw_bytes, "part").value.rows
-      consume(readParts(block.b, parents || scope.types ? rows.filter(row => (!parents || parents.has(row[1])) && (!scope.types || scope.types.includes(row[5].type))) : rows))
+    const next = new Map<number, PartFrame>()
+    // 块号可重用，提升会改变成员。只复用相邻批次中内容未变的帧。
+    let remaining = 1024 * 1024
+    for (const { block, parents } of selectedBlocks(tx, scope)) {
+      const stored = readBlock.all({ block })[0]
+      const rows = frameRowsForPage(stored, window?.frames.get(block))
+      const selected = rows.filter(row =>
+        (!parents || parents.has(row[1])) && (!scope.types || scope.types.includes(row[5].type)))
+      const retain = window && stored.raw_bytes <= remaining
+      if (retain) {
+        remaining -= stored.raw_bytes
+        next.set(block, { ...stored, rows })
+      }
+      consume(readParts(block, retain ? structuredClone(selected) : selected))
     }
+    if (window) window.frames = next
   }, { behavior: "deferred" })
 }
 type EventScope = { aggregateID?: string | SQLWrapper; after?: number; id?: string | SQLWrapper; seq?: number }

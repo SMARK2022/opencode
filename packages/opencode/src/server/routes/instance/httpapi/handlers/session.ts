@@ -20,6 +20,7 @@ import { MessageID, PartID, SessionID } from "@/session/schema"
 import type { Snapshot } from "@/snapshot"
 import { SessionPreview } from "@opencode-ai/core/session/preview"
 import { Database } from "@opencode-ai/core/database/database"
+import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Cause, Effect, Option, Schema, Scope } from "effect"
 import * as Stream from "effect/Stream"
@@ -211,19 +212,22 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       if (ctx.query.limit === undefined) {
         const through = yield* MessageV2.historyAnchor(ctx.params.sessionID)
         const pages = through
-          ? Stream.paginate(
-              undefined as { id: MessageID; time: number } | undefined,
-              (after) => Effect.gen(function* () {
-                if (after) yield* Effect.promise(() => Bun.sleep(0))
-                const page = yield* MessageV2.forwardPage({ sessionID: ctx.params.sessionID, limit: 50, after, through }).pipe(
-                  Effect.provideService(Database.Service, database),
-                  Effect.orDie,
-                )
-                const content = JSON.stringify(encodeMessages(page.items)).slice(1, -1)
-                const prefix = after && content ? "," : ""
-                return [[prefix + content], page.cursor ? Option.some(page.cursor) : Option.none()] as const
-              }),
-            )
+          ? Stream.suspend(() => {
+              const window = new ColdStorage.ReadWindow()
+              return Stream.paginate(
+                undefined as { id: MessageID; time: number } | undefined,
+                (after) => Effect.gen(function* () {
+                  if (after) yield* Effect.promise(() => Bun.sleep(0))
+                  const page = yield* MessageV2.forwardPage({ sessionID: ctx.params.sessionID, limit: 50, after, through, window }).pipe(
+                    Effect.provideService(Database.Service, database),
+                    Effect.orDie,
+                  )
+                  const content = JSON.stringify(encodeMessages(page.items)).slice(1, -1)
+                  const prefix = after && content ? "," : ""
+                  return [[prefix + content], page.cursor ? Option.some(page.cursor) : Option.none()] as const
+                }),
+              )
+            })
           : Stream.empty
         return HttpServerResponse.stream(
           Stream.make("[").pipe(Stream.concat(pages), Stream.concat(Stream.make("]")), Stream.encodeText),

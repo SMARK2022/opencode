@@ -539,6 +539,7 @@ function hydrate(
   rows: (typeof MessageTable.$inferSelect)[],
   includeHidden = false,
   messageProjection?: "viewer",
+  window?: ColdStorage.ReadWindow,
 ) {
   // #0500：hydrate 只恢复 page/get 已选定的 rows；显式 no-limit consumer 仍通过逐页调用保留完整历史合同。
   // 内存恢复由ColdStorage校验，此层不拥有引用生命周期。
@@ -552,7 +553,7 @@ function hydrate(
     // 同一 deferred 快照只复制 owner 与 payload；解压、摘要和 envelope 解析在 Worker 完成。
     const restored = yield* ColdStorage.inspectMessageAndPartRows(
       { db, sync },
-      { messages: selected, partMessages: admitted, includeHidden },
+      { messages: selected, partMessages: admitted, includeHidden, window },
     )
     const restoredMessages = new Map(restored.messages.map((row) => [row.id, row]))
     const infos = admitted.map((row) => {
@@ -990,6 +991,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   includeHidden?: boolean
   fromMessageID?: MessageID
   messageProjection?: "viewer"
+  window?: ColdStorage.ReadWindow
 }) {
   // page 继续拥有 SQL range/cursor；viewer 只是同一 page 的合法 Info 投影，不能另建分页或备用读取路径。
   // projection 只由 handler 显式传入；内部 caller（Revert/Provider/export）一律完整 hydrate。
@@ -1042,7 +1044,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   const slice = more ? rows.slice(0, input.limit) : rows
   // #98：普通列表过滤隐藏部件，审计读取保留完整内容。
   // 协议重试隐藏畸形审查轮次，和撤回、空助手修复一样保留审计记录但不进入普通历史。
-  const items = yield* hydrate(db, sync, slice, Boolean(input.includeHidden), input.messageProjection)
+  const items = yield* hydrate(db, sync, slice, Boolean(input.includeHidden), input.messageProjection, input.window)
   items.reverse()
   const tail = slice.at(-1)
   return {
@@ -1142,28 +1144,30 @@ export const targetWithAssistantChildren = Effect.fn("MessageV2.targetWithAssist
 // #493：fork 只读取 raw storage rows，不经 decoder，不会把 source prefix 持久 thaw。
 // messageID按同会话持久tuple定位exclusive前缀，显式缺失边界在创建子会话前拒绝。
 export function rawForkRows(db: ColdStorage.TxOrDb, input: { sessionID: SessionID; messageID?: MessageID }) {
-  const conditions = [eq(MessageTable.session_id, input.sessionID), sql`json_type(${MessageTable.data}, '$.hidden') is null`]
-  const anchor = input.messageID ? db.select({ id: MessageTable.id, time: MessageTable.time_created }).from(MessageTable)
-    .where(and(...conditions, eq(MessageTable.id, input.messageID))).get() : undefined
-  // 保留同Session、hidden过滤和Part join；不能以缺失边界放大为全量复制。
-  if (input.messageID && !anchor) return { messages: [], parts: [], missing: true as const }
-  if (anchor) conditions.push(sql`(${MessageTable.time_created}, ${MessageTable.id}) < (${anchor.time}, ${anchor.id})`)
-  const messages = db
-    .select({ id: MessageTable.id })
-    .from(MessageTable)
-    .where(and(...conditions))
-    .orderBy(MessageTable.time_created, MessageTable.id)
-    .all()
-  const parts = messages.length
-    ? db
-        .select({ id: PartTable.id, message_id: PartTable.message_id })
-        .from(PartTable)
-        .innerJoin(MessageTable, and(eq(MessageTable.id, PartTable.message_id), eq(MessageTable.session_id, PartTable.session_id)))
-        .where(and(...conditions, eq(PartTable.session_id, input.sessionID), sql`json_type(${PartTable.data}, '$.hidden') is null`))
-        .orderBy(MessageTable.time_created, MessageTable.id, PartTable.id)
-        .all()
-    : []
-  return { messages, parts, missing: false as const }
+  return db.transaction(tx => {
+    const conditions = [eq(MessageTable.session_id, input.sessionID), sql`json_type(${MessageTable.data}, '$.hidden') is null`]
+    const anchor = input.messageID ? tx.select({ id: MessageTable.id, time: MessageTable.time_created }).from(MessageTable)
+      .where(and(...conditions, eq(MessageTable.id, input.messageID))).get() : undefined
+    // 保留同Session、hidden过滤和Part join；不能以缺失边界放大为全量复制。
+    if (input.messageID && !anchor) return { messages: [], parts: [], missing: true as const }
+    if (anchor) conditions.push(sql`(${MessageTable.time_created}, ${MessageTable.id}) < (${anchor.time}, ${anchor.id})`)
+    const messages = tx
+      .select({ id: MessageTable.id })
+      .from(MessageTable)
+      .where(and(...conditions))
+      .orderBy(MessageTable.time_created, MessageTable.id)
+      .all()
+    const parts = messages.length
+      ? tx
+          .select({ id: PartTable.id, message_id: PartTable.message_id })
+          .from(Archive.parts({ sessionID: input.sessionID, messageIDs: messages.map(row => row.id) }))
+          .innerJoin(MessageTable, and(eq(MessageTable.id, PartTable.message_id), eq(MessageTable.session_id, PartTable.session_id)))
+          .where(and(...conditions, eq(PartTable.session_id, input.sessionID), sql`json_type(${PartTable.data}, '$.hidden') is null`))
+          .orderBy(MessageTable.time_created, MessageTable.id, PartTable.id)
+          .all()
+      : []
+    return { messages, parts, missing: false as const }
+  }, { behavior: "deferred" })
 }
 
 export const historyAnchor = Effect.fn("MessageV2.historyAnchor")(function* (sessionID: SessionID, fromPartTurn?: PartID) {
@@ -1187,6 +1191,7 @@ export const forwardPage = Effect.fn("MessageV2.forwardPage")(function* (input: 
   limit: number
   after?: Cursor
   through: Cursor
+  window?: ColdStorage.ReadWindow
 }) {
   const { db, sync } = yield* Database.Service
   const rows = yield* db.select().from(MessageTable)
@@ -1199,7 +1204,7 @@ export const forwardPage = Effect.fn("MessageV2.forwardPage")(function* (input: 
     .orderBy(MessageTable.time_created, MessageTable.id).limit(input.limit + 1).all().pipe(Effect.orDie)
   const selected = rows.slice(0, input.limit)
   // 实际读取尾行推进游标；复用原有短预约与冷读，不跨 Worker 等待持有事务。
-  const items = yield* hydrate(db, sync, selected)
+  const items = yield* hydrate(db, sync, selected, false, undefined, input.window)
   const tail = selected.at(-1)
   return { items, cursor: rows.length > input.limit && tail ? { id: tail.id, time: tail.time_created } : undefined }
 })
@@ -1210,11 +1215,12 @@ export function stream(sessionID: SessionID, opts?: { includeHidden?: boolean; f
   const size = 50
   return Effect.gen(function* () {
     const result = [] as WithParts[]
+    const window = new ColdStorage.ReadWindow()
     let before: string | undefined
     while (true) {
       // 已有 page 以 persisted time/ID 锚定边界，同时在 SQL 保留 hidden 过滤和范围外不预热。
-      const next = yield* page({ sessionID, limit: size, before, includeHidden: opts?.includeHidden, fromMessageID: opts?.fromMessageID }).pipe(
-        Effect.catchIf(NotFoundError.isInstance, () =>
+      const next = yield* page({ sessionID, limit: size, before, window, includeHidden: opts?.includeHidden, fromMessageID: opts?.fromMessageID }).pipe(
+        Effect.catchIf((error): error is NotFoundError => NotFoundError.isInstance(error), () =>
           Effect.succeed({ items: [] as WithParts[], more: false, cursor: undefined }),
         ),
       )
@@ -1365,12 +1371,7 @@ export function stepFinishParts(messageID: MessageID, options?: { includeHidden?
   })
 }
 
-// #508：doom-loop AND 窗口需要 cursor 之前、跨多个 visible assistant 的有界非 pending tool tail。
-// 不变量：1-tool-per-step × N 时 limit=3 必须能凑满 3 条，否则 AND 永远不可达（旧单 previous 深度不足）。
-// 每 step 新建 assistant 且常 1 tool/turn 时，只读「单个 previous assistant」窗口长度永远 < 3。
-// 因此按 session join 倒序取 limit 条 tool part；hidden message/part 在 LIMIT 前过滤以免占配额。
-// 只 thaw 最终选中的少量 rows，不 hydrate 全 transcript。
-// 倒序 LIMIT 后再 reverse：调用方看到旧→新正序，与 transcript 时间线一致，AND 比较最近尾部。
+// 依消息持久时间倒序补足工具窗口，过滤后才计算限额，只预热最终选中的行。
 export function previousAssistantToolTail(input: {
   sessionID: SessionID
   before: { id: MessageID; time: number }
@@ -1378,49 +1379,49 @@ export function previousAssistantToolTail(input: {
 }) {
   return Effect.gen(function* () {
     if (input.limit <= 0) return []
-    const { db, sync } = yield* Database.Service
-    const current = yield* db
-      .select({ time: MessageTable.time_created })
-      .from(MessageTable)
-      .where(eq(MessageTable.id, input.before.id))
-      .get()
-      .pipe(Effect.orDie)
-    // cursor 以 DB 已持久 time 为准；调用方 time 仅在 row 暂缺时兑底，避免与写入竞态错位。
-    const cursorBound = { id: input.before.id, time: current?.time ?? input.before.time }
-    const rows = yield* db
-      .select({
-        id: PartTable.id,
-        message_id: PartTable.message_id,
-        session_id: PartTable.session_id,
-        time_created: PartTable.time_created,
-        time_updated: PartTable.time_updated,
-        data: PartTable.data,
-        cold_ref: PartTable.cold_ref,
-        cold_key: PartTable.cold_key,
-        cold_stats: PartTable.cold_stats,
-      })
-      .from(PartTable)
-      .innerJoin(MessageTable, eq(PartTable.message_id, MessageTable.id))
-      .where(
-        and(
-          eq(PartTable.session_id, input.sessionID),
-          eq(MessageTable.session_id, input.sessionID),
-          // 仅 assistant transcript 参与 doom 窗口；user/system 文本不得挤占 LIMIT。
-          sql`json_extract(${MessageTable.data}, '$.role') = 'assistant'`,
-          sql`json_type(${MessageTable.data}, '$.hidden') is null`,
-          older(cursorBound),
-          sql`json_extract(${PartTable.data}, '$.type') = 'tool'`,
-          // pending 尚无终态，不能当作「脱扣」计入连续失败窗口。
-          sql`json_extract(${PartTable.data}, '$.state.status') != 'pending'`,
-          sql`json_type(${PartTable.data}, '$.hidden') is null`,
-        ),
-      )
-      // 导入 part 的 ID 可跨消息逆序；先沿既有消息时间/ID，再取消息内末尾。
-      .orderBy(desc(MessageTable.time_created), desc(MessageTable.id), desc(PartTable.id))
-      .limit(input.limit)
-      .all()
-      .pipe(Effect.orDie)
-    return yield* Database.withSync({ db, sync }, () => ColdStorage.thawPartRows(sync, rows).map(partFromRestored).reverse())
+    const database = yield* Database.Service
+    return yield* Database.withSync(database, sync => {
+      const rows = sync.transaction(tx => {
+        const current = tx.select({ time: MessageTable.time_created }).from(MessageTable)
+          .where(eq(MessageTable.id, input.before.id)).get()
+        let before: Cursor = { id: input.before.id, time: current?.time ?? input.before.time }
+        const result: (typeof PartTable.$inferSelect)[] = []
+        const window = new ColdStorage.ReadWindow()
+        const size = 16
+        while (result.length < input.limit) {
+          const messages = tx.select({ id: MessageTable.id, time: MessageTable.time_created }).from(MessageTable)
+            .where(and(eq(MessageTable.session_id, input.sessionID), older(before),
+              sql`json_extract(${MessageTable.data}, '$.role') = 'assistant'`,
+              sql`json_type(${MessageTable.data}, '$.hidden') is null`))
+            .orderBy(desc(MessageTable.time_created), desc(MessageTable.id)).limit(size).all()
+          const last = messages.at(-1)
+          if (!last) break
+          const tools: (typeof PartTable.$inferSelect)[] = []
+          ColdStorage.visitPartRows(tx, {
+            sessionIDs: [input.sessionID], messageIDs: messages.map(row => row.id), types: ["tool"],
+          }, parts => {
+            for (const row of parts) {
+              const part = row.data
+              if (part.type === "tool" && part.hidden === undefined && part.state.status !== "pending") {
+                tools.push(row)
+              }
+            }
+          }, window)
+          const groups = Map.groupBy(tools, row => row.message_id)
+          for (const message of messages) {
+            const group = groups.get(message.id)
+            if (!group) continue
+            group.sort((a, b) => Buffer.compare(Buffer.from(b.id), Buffer.from(a.id)))
+            result.push(...group.slice(0, input.limit - result.length))
+            if (result.length === input.limit) break
+          }
+          if (messages.length < size) break
+          before = last
+        }
+        return result
+      }, { behavior: "deferred" })
+      return ColdStorage.thawPartRows(sync, rows).map(partFromRestored).reverse()
+    })
   })
 }
 

@@ -7,7 +7,7 @@ import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
 import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
 import { Database } from "@opencode-ai/core/database/database"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { drizzle } from "drizzle-orm/bun-sqlite"
 import { Effect, Option } from "effect"
 import { Statement } from "effect/unstable/sql"
@@ -170,6 +170,110 @@ const archiveSession = Effect.fn("Test.archiveSession")(function* (sessionID: Se
   }))
   expect(result.type === "task" && result.task.status).toBe("completed")
 })
+
+const addArchivedStep = Effect.fn("Test.addArchivedStep")(function* (
+  sessionID: SessionID,
+  parentID: MessageID,
+) {
+  const session = yield* SessionNs.Service
+  const messageID = yield* addAssistant(sessionID, parentID)
+  const assistant = yield* MessageV2.get({ sessionID, messageID })
+  yield* session.updateMessage({
+    ...assistant.info,
+    time: { created: Date.now(), completed: Date.now() },
+  })
+  yield* session.updatePart({
+    id: PartID.ascending(),
+    sessionID,
+    messageID,
+    type: "step-start",
+  })
+  return messageID
+})
+
+const damageArchive = Effect.fn("Test.damageArchive")(function* (sessionID: SessionID) {
+  const database = yield* Database.Service
+  yield* archiveSession(sessionID)
+  const block = database.sync.get<{ b: number; payload: Uint8Array }>(
+    sql`select b, payload from part_block where sid=${sessionID}`,
+  )
+  database.sync.run(sql`update part_block set payload=x'00' where b=${block.b}`)
+  yield* Effect.addFinalizer(() => Effect.sync(() => {
+    database.sync.run(sql`update part_block set payload=${block.payload} where b=${block.b}`)
+  }))
+})
+
+it.instance("归档读取：搜索正文不依赖工具和推理归档", () =>
+  withSession(({ sessionID }) => Effect.scoped(Effect.gen(function* () {
+    const database = yield* Database.Service
+    yield* addArchivedStep(sessionID, yield* addUser(sessionID, "anchor"))
+    yield* damageArchive(sessionID)
+    expect(ColdStorage.matchColdText(database.sync, ["needle"], eq(SessionTable.id, sessionID))).toEqual([[]])
+  }))),
+)
+
+it.instance("归档读取：Fork 前缀忽略边界之后的损坏块", () =>
+  withSession(({ sessionID }) => Effect.scoped(Effect.gen(function* () {
+    const parent = yield* addUser(sessionID, "prefix")
+    const boundary = yield* addArchivedStep(sessionID, parent)
+    yield* damageArchive(sessionID)
+    const database = yield* Database.Service
+    const prefix = MessageV2.rawForkRows(database.sync, { sessionID, messageID: boundary })
+    expect(prefix.parts.map(part => part.message_id)).toEqual([parent])
+  }))),
+)
+
+it.instance("归档读取：近期工具足够时不解压更远的块", () =>
+  withSession(({ session, sessionID }) => Effect.scoped(Effect.gen(function* () {
+    const parent = yield* addUser(sessionID)
+    yield* addArchivedStep(sessionID, parent)
+    yield* damageArchive(sessionID)
+    for (let i = 0; i < 16; i++) yield* addAssistant(sessionID, parent)
+    const messageID = yield* addAssistant(sessionID, parent)
+    const id = PartID.ascending()
+    yield* session.updatePart({
+      sessionID,
+      messageID,
+      id,
+      type: "tool",
+      tool: "read",
+      callID: "last",
+      state: { status: "error", input: {}, error: "failed", time: { start: 1, end: 2 } },
+    })
+    const before = { id: yield* addAssistant(sessionID, parent), time: Date.now() }
+    const tail = yield* MessageV2.previousAssistantToolTail({ sessionID, before, limit: 1 })
+    expect(tail.map(part => part.id)).toEqual([id])
+  }))),
+)
+
+it.instance("归档读取：跨页的两个步骤共享一帧解压预算", () =>
+  withSession(({ sessionID }) => Effect.scoped(Effect.gen(function* () {
+    const database = yield* Database.Service
+    const parent = yield* addUser(sessionID)
+    yield* addArchivedStep(sessionID, parent)
+    yield* fill(sessionID, 49, () => Date.now(), 0)
+    yield* addArchivedStep(sessionID, parent)
+    yield* archiveSession(sessionID)
+    const frame = database.sync.get<{ raw_bytes: number; payload: Uint8Array }>(
+      sql`select raw_bytes, payload from part_block where sid=${sessionID}`,
+    )
+    const decode = Bun.zstdDecompressSync
+    let bytes = 0
+    const meter = spyOn(Bun, "zstdDecompressSync").mockImplementation((payload, ...options) => {
+      const output = decode(payload, ...options)
+      if (payload instanceof Uint8Array && Buffer.compare(frame.payload, payload) === 0) bytes += output.byteLength
+      return output
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(() => meter.mockRestore()))
+    const messages = yield* MessageV2.stream(sessionID)
+    expect({
+      steps: messages.flatMap(msg => msg.parts.map(p => p.type)),
+      bytes,
+    }).toEqual({
+      steps: ["step-start", "step-start"], bytes: frame.raw_bytes,
+    })
+  }))),
+)
 
 for (const frozen of [false, true]) it.instance(`preserves archived reviewer evidence and prompt proof (${frozen ? "field-cold" : "inline"})`, () =>
   withSession(({ session, sessionID }) => Effect.gen(function* () {

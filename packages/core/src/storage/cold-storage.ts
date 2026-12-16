@@ -323,7 +323,7 @@ export function releaseSession(db: TxOrDb, sessionID: SessionID) {
 // fork 复制 raw row 而非业务对象：cold source 保留 projection+cold_ref，hot source 保留完整 JSON。
 // source/target ID map 由 Session owner 生成；此处只重写 assistant parentID 和 compaction tail_start_id。
 // payload 在复制前按 unique hash 完整校验，clone 失败时 owner inserts 与引用增量由 SyncEvent transaction 回滚。
-// Message/Part 查询和 insert 都按 2000 分块，防止超长会话超过 SQLite variable 数量限制。
+// Part 来源按全部映射一次限块；写入仍分批以控制 SQLite 变量数。
 // 父子 row 使用独立 ID，共享 hash；任一方 thaw/delete 只改变自身 owner 和对应引用计数。
 export function clonePrefix(
   db: TxOrDb,
@@ -349,19 +349,9 @@ export function clonePrefix(
       )
       .all()
   })
-  const sourceParts = partIDs.flatMap((_, index) => {
-    if (index % DEFAULT_BATCH_SIZE !== 0) return []
-    return db
-      .select()
-      .from(PartTable)
-      .where(
-        and(
-          eq(PartTable.session_id, input.sourceSessionID),
-          inArray(PartTable.id, partIDs.slice(index, index + DEFAULT_BATCH_SIZE)),
-        ),
-      )
-      .all()
-  })
+  const sourceParts = db.select({ part: PartTable })
+    .from(Archive.parts({ sessionID: input.sourceSessionID, partIDs }))
+    .all().map(row => row.part)
   if (sourceMessages.length !== messageIDs.length || sourceParts.length !== partIDs.length) {
     throw new ValidationError({ message: "Fork source rows do not match the supplied ID maps" })
   }
@@ -511,7 +501,8 @@ export function matchColdText(db: TxOrDb, tokens: string[], scope?: SQL) {
   // 范围和可见性先在SQL缩小；调用方已经预约此连接，一次只解码一个包。
   const rows = db
     .select({ session: PartTable.session_id, ref: PartTable.cold_ref, key: PartTable.cold_key })
-    .from(PartTable)
+    // Text 行留在物理表；只有正文可能被冷包替代。
+    .from(Archive.physicalParts)
     .innerJoin(
       MessageTable,
       and(eq(MessageTable.id, PartTable.message_id), eq(MessageTable.session_id, PartTable.session_id)),
@@ -661,6 +652,7 @@ export {
   thawPartRows,
   inspectMessageRows,
   inspectPartRows,
+  ReadWindow,
   visitPartRows,
   inspectMessageAndPartRows,
   inspectSessionMessageRows,
