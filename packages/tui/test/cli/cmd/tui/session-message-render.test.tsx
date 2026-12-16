@@ -1,5 +1,5 @@
 /** @jsxImportSource @opentui/solid */
-import { expect, test } from "bun:test"
+import { expect, jest, test } from "bun:test"
 import { MouseButton, Renderable, ScrollBoxRenderable, engine } from "@opentui/core"
 import {
   BoxRenderable,
@@ -111,7 +111,7 @@ async function withRenderedSession(messages: Array<UserMessage | AssistantMessag
     if (renderPrompt) runtime.Slot = (props) => props.children ?? null
     onCleanup(registerOpencodeKeymap(keymap, renderer, config))
     onCleanup(() => runtime.clear())
-    // 挂真实Session，不启动app或插件host；驻留、跟随与重测仍由生产renderAfter驱动。
+    // 挂真实Session，不启动app或插件host；由生产会话管理驻留和跟随。
     return <TestTuiContexts paths={{ state: tmp.path }}><ClipboardProvider value={{ write: async () => {} }}>
       <OpencodeKeymapProvider keymap={keymap}><ArgsProvider><ExitProvider exit={() => {}}><KVProvider><ToastProvider>
       <RouteProvider initialRoute={{ type: "session", sessionID: sid }}><TuiConfigProvider config={config}>
@@ -242,6 +242,16 @@ async function stableHeight(app: App, scroll: ScrollBoxRenderable) {
   await waitForFrame(app, () => { const current = scroll.scrollHeight; stable = current === last ? stable + 1 : 0; last = current; return stable >= 2 })
   return last
 }
+async function measureTranscript(app: App, scroll: ScrollBoxRenderable, messages: Array<UserMessage | AssistantMessage>) {
+  // 先实际浏览，避免后续高度断言比较未访问消息的占位值。
+  const remaining = messages.values()
+  await waitForFrame(app, () => {
+    const next = remaining.next()
+    if (next.done) return true
+    scroll.scrollBy(messageRoot(app, next.value.id).y - scroll.y)
+    return false
+  })
+}
 async function click(app: App, text: string) {
   const frame = await waitForFrame(app, (value) => value.includes(text))
   const row = frame.split("\n").findIndex((line) => line.includes(text))
@@ -262,13 +272,13 @@ function windowFixture(marker: string) {
   }
   return { messages, parts }
 }
-async function withFakeNow(run: (advance: (milliseconds: number) => void) => Promise<void>) {
+async function withFakeNow<T>(run: (advance: (milliseconds: number) => void) => Promise<T>) {
   const original = Date.now
   let now = original()
   Date.now = () => now
-  try { await run((milliseconds) => { now += milliseconds }) } finally { Date.now = original }
+  try { return await run((milliseconds) => { now += milliseconds }) } finally { Date.now = original }
 }
-const AGE = 31_000
+const AGE = 1_001
 
 // 同一真实 Session 入口覆盖可选说明和目录输入；预期标题直接取旧版合同，不复制格式化算法。
 test.each([
@@ -796,6 +806,71 @@ test("tool card collapse and expand 100 times keeps identical frames and release
   }, { width: 80, height: 40 })
 }, 0)
 
+test.each([0, 1, 3])("Session follows streamed text from a %i-row bottom gap", async (gap) => {
+  const info = { ...assistant("msg_bottom", 1), finish: undefined, time: { created: 1 } }
+  const part = textPart("part_bottom", info.id, "wrapped content ".repeat(180) + "OLD_BOTTOM")
+  const diff = Promise.withResolvers<Response>()
+  await withRenderedSession([info], { [info.id]: [part] }, async (app, emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("OLD_BOTTOM"))
+    const scroll = sessionScrollBox(app, info.id)
+    const height = await stableHeight(app, scroll)
+    const previous = scroll.scrollTop
+    expect(previous).toBeGreaterThan(3)
+    scroll.scrollBy(-gap)
+    await pumpFrames(app, 2)
+    expect(scroll.scrollTop).toBe(previous - gap)
+    expect(scroll.viewportCulling).toBe(true)
+    // 历史先显示，延迟完成的同步只能在一行容差内补滚。
+    const syncing = ctx.sync.session.sync(sid)
+    jest.useFakeTimers()
+    try {
+      diff.resolve(json([]))
+      await syncing
+      jest.advanceTimersByTime(50)
+      expect(scroll.scrollTop).toBe(gap > 1 ? previous - gap : previous)
+    } finally {
+      jest.useRealTimers()
+    }
+    scroll.scrollTo(previous - gap)
+    await pumpFrames(app, 2)
+    expect(scroll.scrollTop).toBe(previous - gap)
+    emit({
+      directory,
+      project: "proj_test",
+      payload: {
+        id: "evt_bottom",
+        type: "message.part.delta",
+        properties: {
+          sessionID: sid,
+          messageID: info.id,
+          partID: part.id,
+          field: "text",
+          delta: " new content".repeat(80) + " NEW_BOTTOM",
+        },
+      },
+    })
+    await waitForFrame(app, () => scroll.scrollHeight > height)
+    await stableHeight(app, scroll)
+    expect(scroll.scrollTop).toBe(gap > 1 ? previous - gap : scroll.scrollHeight - scroll.viewport.height)
+    expect(app.captureCharFrame().includes("NEW_BOTTOM")).toBe(gap <= 1)
+  }, { width: 100, height: 18 }, async (url) => {
+    return url.pathname === `/session/${sid}/diff` ? diff.promise : undefined
+  })
+})
+
+test("initial transcript shells offscreen messages and mounts navigation targets", async () => {
+  const fixture = windowFixture("initial")
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("initial assistant 23"))
+    expect(released(app, fixture.messages[0].id)).toBe(true)
+    expect(messageRoot(app, fixture.messages[0].id).height).toBeGreaterThan(0)
+    expect(contentNode(app, fixture.messages[fixture.messages.length - 1].id)).toBeDefined()
+    ctx.keymap.dispatchCommand("session.first")
+    await waitForFrame(app, (frame) => frame.includes("initial user 00"))
+    expect(contentNode(app, fixture.messages[0].id)).toBeDefined()
+  })
+})
+
 test("offscreen messages release content after aging while roots geometry and expanded state stay exact", async () => {
   const fixture = windowFixture("window")
   fixture.parts[fixture.messages[1].id] = [toolPart("part_window_tool_00", fixture.messages[1].id, Array.from({ length: 30 }, (_, index) => `window expanded line ${index}`).join("\n"))]
@@ -807,11 +882,12 @@ test("offscreen messages release content after aging while roots geometry and ex
     const card = fixture.messages[1].id
     scroll.scrollBy(messageRoot(app, card).y - scroll.y - 1)
     await waitForFrame(app, (frame) => frame.includes("window expanded line 15"))
-    const heights = fixture.messages.map((item) => [item.id, messageRoot(app, item.id).height])
-    const fullHeight = await stableHeight(app, scroll)
-    ctx.keymap.dispatchCommand("session.last")
-    await waitForFrame(app, (frame) => frame.includes("window assistant 23") && frame.includes("window user 23"))
-    await withFakeNow(async (advance) => {
+    const measured = await withFakeNow(async (advance) => {
+      await measureTranscript(app, scroll, fixture.messages)
+      const heights = fixture.messages.map((item) => [item.id, messageRoot(app, item.id).height])
+      const fullHeight = await stableHeight(app, scroll)
+      ctx.keymap.dispatchCommand("session.last")
+      await waitForFrame(app, (frame) => frame.includes("window assistant 23") && frame.includes("window user 23"))
       await pumpFrames(app, 3)
       expect(released(app, fixture.messages[0].id)).toBe(false)
       expect(released(app, card)).toBe(false)
@@ -823,21 +899,26 @@ test("offscreen messages release content after aging while roots geometry and ex
       expect(await stableHeight(app, scroll)).toBe(fullHeight)
       expect(fixture.messages.map((item) => [item.id, messageRoot(app, item.id).height])).toEqual(heights)
       expect(app.captureCharFrame()).toBe(before)
+      return { heights, fullHeight }
     })
     ctx.keymap.dispatchCommand("session.first")
     scroll.scrollBy(messageRoot(app, card).y - scroll.y - 1)
     await waitForFrame(app, (frame) => frame.includes("window expanded line 15"))
     expect(released(app, card)).toBe(false)
-    expect(await stableHeight(app, scroll)).toBe(fullHeight)
+    expect(await stableHeight(app, scroll)).toBe(measured.fullHeight)
   })
 })
 
 test("durable update remeasures only the offscreen frozen message exactly", async () => {
   const fixture = windowFixture("stream")
   const target = "msg_window_user_04"
-  await withRenderedSession(fixture.messages, fixture.parts, async (app, emit) => {
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, emit, ctx) => {
     await waitForFrame(app, (frame) => frame.includes("stream assistant 23"))
     const scroll = sessionScrollBox(app, fixture.messages[47].id)
+    scroll.scrollBy(messageRoot(app, target).y - scroll.y)
+    await waitForFrame(app, (frame) => frame.includes("stream user 04"))
+    ctx.keymap.dispatchCommand("session.last")
+    await waitForFrame(app, (frame) => frame.includes("stream assistant 23"))
     await withFakeNow(async (advance) => { advance(AGE); await pumpFrames(app, 8); expect(released(app, target)).toBe(true) })
     const fullHeight = await stableHeight(app, scroll)
     const height = messageRoot(app, target).height
@@ -849,6 +930,33 @@ test("durable update remeasures only the offscreen frozen message exactly", asyn
     expect(messageRoot(app, target).height).toBe(height + 3)
     scroll.scrollBy(messageRoot(app, target).y - scroll.y)
     await waitForFrame(app, (frame) => frame.includes("fourth added line"))
+  })
+})
+
+test("copying a selection across a jump includes the intervening messages at mouse release", async () => {
+  const fixture = windowFixture("jump")
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("jump assistant 23"))
+    ctx.keymap.dispatchCommand("session.first")
+    const first = (await waitForFrame(app, (frame) => frame.includes("jump user 00"))).split("\n")
+    const y = first.findIndex((line) => line.includes("jump user 00"))
+    const x = first[y].indexOf("jump user 00")
+    await app.mockMouse.pressDown(x, y)
+    await app.mockMouse.moveTo(x + 6, y)
+    await app.mockMouse.moveTo(x + 5, y + 4)
+    ctx.keymap.dispatchCommand("session.last")
+    const last = (await waitForFrame(app, (frame) => frame.includes("jump assistant 23"))).split("\n")
+    const row = last.findIndex((line) => line.includes("jump user 23"))
+    const column = last[row].indexOf("jump user 23") + "jump user 23".length
+    let copied = ""
+    app.renderer.once("selection", (selection) => {
+      copied = selection.getSelectedText()
+    })
+    await app.mockMouse.moveTo(column, row)
+    await app.mockMouse.release(column, row)
+    expect(Array.from(copied.matchAll(/jump user \d+/g), (match) => match[0])).toEqual(
+      Array.from({ length: 24 }, (_, i) => "jump user " + String(i).padStart(2, "0")),
+    )
   })
 })
 
@@ -921,10 +1029,20 @@ test("resize naturally reflows mounted content and remeasures shelled roots in b
   await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
     await waitForFrame(app, (frame) => frame.includes("resize assistant 23"))
     const scroll = sessionScrollBox(app, fixture.messages[47].id)
-    const before = await stableHeight(app, scroll)
-    // 目标spacing owner按角色归一化间距，记录真实基线各相邻边；不恢复source统一+1的旧布局。
-    const baseline = fixture.messages.map((item) => messageRoot(app, item.id))
-    const gaps = baseline.slice(1).map((root, index) => root.y - baseline[index].y - baseline[index].height)
+    const gaps = await withFakeNow(async (advance) => {
+      await measureTranscript(app, scroll, fixture.messages)
+      const before = await stableHeight(app, scroll)
+      const baseline = fixture.messages.map((item) => messageRoot(app, item.id))
+      const gaps = baseline.slice(1).map((root, index) => root.y - baseline[index].y - baseline[index].height)
+      app.resize(48, 24)
+      await stableHeight(app, scroll)
+      expect(scroll.scrollHeight).toBeGreaterThan(before)
+      expect(released(app, fixture.messages[0].id)).toBe(false)
+      advance(AGE)
+      await pumpFrames(app, 8)
+      expect(released(app, fixture.messages[0].id)).toBe(true)
+      return gaps
+    })
     const exact = () => {
       const roots = fixture.messages.map((item) => messageRoot(app, item.id))
       for (const [index, root] of roots.entries()) {
@@ -935,12 +1053,7 @@ test("resize naturally reflows mounted content and remeasures shelled roots in b
       const last = children[children.length - 1]
       expect(scroll.scrollHeight).toBe(last.y + last.height - children[0].y)
     }
-    app.resize(48, 24)
-    await stableHeight(app, scroll)
     exact()
-    expect(scroll.scrollHeight).toBeGreaterThan(before)
-    expect(released(app, fixture.messages[0].id)).toBe(false)
-    await withFakeNow(async (advance) => { advance(AGE); await pumpFrames(app, 8); expect(released(app, fixture.messages[0].id)).toBe(true) })
     const anchor = messageRoot(app, "msg_window_user_20")
     scroll.scrollBy(anchor.y - scroll.y)
     await waitForFrame(app, () => anchor.y - scroll.y === 0)
@@ -966,12 +1079,14 @@ test("scrolling within the residency budget performs zero content remounts", asy
     const second = contentNode(app, "msg_window_assistant_01")
     expect(first).toBeDefined()
     expect(second).toBeDefined()
-    for (let round = 0; round < 2; round++) {
-      ctx.keymap.dispatchCommand("session.last")
-      await waitForFrame(app, (frame) => frame.includes("parity assistant 23"))
-      ctx.keymap.dispatchCommand("session.first")
-      await waitForFrame(app, (frame) => frame.includes("parity user 00"))
-    }
+    await withFakeNow(async () => {
+      for (let round = 0; round < 2; round++) {
+        ctx.keymap.dispatchCommand("session.last")
+        await waitForFrame(app, (frame) => frame.includes("parity assistant 23"))
+        ctx.keymap.dispatchCommand("session.first")
+        await waitForFrame(app, (frame) => frame.includes("parity user 00"))
+      }
+    })
     expect(contentNode(app, "msg_window_user_00")).toBe(first)
     expect(contentNode(app, "msg_window_assistant_01")).toBe(second)
   })
@@ -981,12 +1096,17 @@ test("content beyond the byte budget is evicted least-recently-rendered first", 
   const fixture = windowFixture("budget")
   // 真实64MiB门槛不变；大模型输出参与记账，屏幕只展示短metadata.output。
   fixture.parts[fixture.messages[1].id] = [toolPart("part_budget_huge", fixture.messages[1].id, "small visible output", "x".repeat(64 * 1024 * 1024 + 1))]
-  await withRenderedSession(fixture.messages, fixture.parts, async (app) => {
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
     await waitForFrame(app, (frame) => frame.includes("budget assistant 23"))
-    await pumpFrames(app, 3)
-    await waitForFrame(app, () => released(app, "msg_window_user_00"))
-    expect(released(app, "msg_window_user_00")).toBe(true)
-    expect(released(app, "msg_window_assistant_23")).toBe(false)
+    await withFakeNow(async () => {
+      ctx.keymap.dispatchCommand("session.first")
+      await waitForFrame(app, (frame) => frame.includes("budget user 00"))
+      expect(released(app, fixture.messages[0].id)).toBe(false)
+      expect(released(app, fixture.messages[1].id)).toBe(false)
+      ctx.keymap.dispatchCommand("session.last")
+      await waitForFrame(app, (frame) => frame.includes("budget assistant 23") && released(app, fixture.messages[0].id))
+      expect(released(app, "msg_window_assistant_23")).toBe(false)
+    })
   })
 })
 
@@ -1015,6 +1135,29 @@ test("task card acquires the child session when its id arrives after mount", asy
   })
 })
 
+test("expanded inline tool errors survive leaving and returning to the message", async () => {
+  const fixture = windowFixture("inline")
+  const messageID = fixture.messages[1].id
+  fixture.parts[messageID] = [{
+    id: "part_failed_shell", messageID, sessionID: sid, type: "tool", callID: "call_failed_shell", tool: "bash",
+    state: { status: "error", input: { command: "fixturecmd" }, error: "specific failure", time: { start: 1, end: 2 } },
+  }]
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("inline assistant 23"))
+    ctx.keymap.dispatchCommand("session.first")
+    await click(app, "fixturecmd")
+    await waitForFrame(app, (frame) => frame.includes("specific failure"))
+    ctx.keymap.dispatchCommand("session.last")
+    await withFakeNow(async (advance) => {
+      advance(31_000)
+      await waitForFrame(app, () => released(app, messageID))
+    })
+    ctx.keymap.dispatchCommand("session.first")
+    const frame = await waitForFrame(app, (value) => value.includes("fixturecmd"))
+    expect(frame).toContain("specific failure")
+  })
+})
+
 test("offscreen shell output growth re-measures the frozen height", async () => {
   const fixture = windowFixture("shellgrow")
   const target = fixture.messages[1].id
@@ -1022,9 +1165,13 @@ test("offscreen shell output growth re-measures the frozen height", async () => 
   const shell = { id: "part_shell_grow", sessionID: sid, messageID: target, type: "tool", callID: "call_shell", tool: "bash",
     state: { status: "running", input: { command: "echo growing" }, metadata: { output: "shellgrow initial", progressVersion: 1 }, time: { start: 1 } } } satisfies Part
   fixture.parts[target] = [shell]
-  await withRenderedSession(fixture.messages, fixture.parts, async (app, emit) => {
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, emit, ctx) => {
     await waitForFrame(app, (frame) => frame.includes("shellgrow assistant 23"))
     const scroll = sessionScrollBox(app, fixture.messages[47].id)
+    scroll.scrollBy(messageRoot(app, target).y - scroll.y)
+    await waitForFrame(app, (frame) => frame.includes("shellgrow initial"))
+    ctx.keymap.dispatchCommand("session.last")
+    await waitForFrame(app, (frame) => frame.includes("shellgrow assistant 23"))
     await withFakeNow(async (advance) => {
       advance(AGE)
       await pumpFrames(app, 8)
@@ -1046,17 +1193,23 @@ test("mounted content growth counts toward the residency byte budget", async () 
   const target = fixture.messages[1].id
   const growing = toolPart("part_growth_big", target, "small visible output", "small")
   fixture.parts[target] = [growing]
-  await withRenderedSession(fixture.messages, fixture.parts, async (app, emit) => {
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, emit, ctx) => {
     await waitForFrame(app, (frame) => frame.includes("growth assistant 23"))
-    await pumpFrames(app, 3)
-    expect(released(app, "msg_window_user_00")).toBe(false)
-    expect(released(app, target)).toBe(false)
-    // 只增长模型output越过真实64MiB；短metadata输出不把大正文送入renderer。
-    emit(partUpdatedEvent("evt_growth_big", { ...growing, state: { ...growing.state, output: "x".repeat(64 * 1024 * 1024 + 1) } }))
-    // 不推进时钟，也不重挂目标；本轮驱逐必须由挂载中容量差额触发。
-    await waitForFrame(app, () => released(app, "msg_window_user_00"))
-    expect(released(app, "msg_window_user_00")).toBe(true)
-    expect(released(app, "msg_window_assistant_23")).toBe(false)
+    await withFakeNow(async () => {
+      ctx.keymap.dispatchCommand("session.first")
+      await waitForFrame(app, (frame) => frame.includes("growth user 00"))
+      ctx.keymap.dispatchCommand("session.last")
+      await waitForFrame(app, (frame) => frame.includes("growth assistant 23"))
+      await pumpFrames(app, 3)
+      expect(released(app, "msg_window_user_00")).toBe(false)
+      expect(released(app, target)).toBe(false)
+      // 只增长模型output越过真实64MiB；短metadata输出不把大正文送入renderer。
+      emit(partUpdatedEvent("evt_growth_big", { ...growing, state: { ...growing.state, output: "x".repeat(64 * 1024 * 1024 + 1) } }))
+      // 不推进时钟，也不重挂目标；本轮驱逐必须由挂载中容量差额触发。
+      await waitForFrame(app, () => released(app, "msg_window_user_00"))
+      expect(released(app, "msg_window_user_00")).toBe(true)
+      expect(released(app, "msg_window_assistant_23")).toBe(false)
+    })
   })
 })
 
@@ -1065,33 +1218,34 @@ test.each([false, true])("session keeps every resize frame stable with released 
   await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
     await waitForFrame(app, (frame) => frame.includes("stable assistant 23"))
     const scroll = sessionScrollBox(app, fixture.messages[0].id)
-    if (shelled) await withFakeNow(async (advance) => {
-      advance(AGE)
+    await withFakeNow(async (advance) => {
+      await measureTranscript(app, scroll, fixture.messages)
+      if (shelled) advance(AGE)
       await pumpFrames(app, 8)
-      expect(released(app, fixture.messages[0].id)).toBe(true)
-    })
-    const reader = messageRoot(app, "msg_window_user_20")
-    scroll.scrollBy(reader.y - scroll.viewport.y)
-    await waitForFrame(app, () => reader.y - scroll.viewport.y === 0)
-    const previousMax = scroll.scrollHeight - scroll.viewport.height
-    const previousTop = scroll.scrollTop
-    // 前方增长必须跨旧剩余到底距离，才能暴露补偿被帧后贴底误覆盖。
-    app.resize(40, 24)
-    let movement = 0
-    for (let frame = 0; frame < 100; frame++) {
-      if (frame === 15) {
-        ctx.keymap.dispatchCommand("session.line.down")
-        movement = 1
+      expect(released(app, fixture.messages[0].id)).toBe(shelled)
+      const reader = messageRoot(app, "msg_window_user_20")
+      scroll.scrollBy(reader.y - scroll.viewport.y)
+      await waitForFrame(app, () => reader.y - scroll.viewport.y === 0)
+      const previousMax = scroll.scrollHeight - scroll.viewport.height
+      const previousTop = scroll.scrollTop
+      // 前方增长必须跨旧剩余到底距离，才能暴露补偿被帧后贴底误覆盖。
+      app.resize(40, 24)
+      let movement = 0
+      for (let frame = 0; frame < 100; frame++) {
+        if (frame === 15) {
+          ctx.keymap.dispatchCommand("session.line.down")
+          movement = 1
+        }
+        await app.renderOnce()
+        await new Promise<void>((resolve) => process.nextTick(resolve))
+        // 每一帧都检查，不等重测结束后才恢复；已经接受的用户位移必须保留。
+        expect(reader.y - scroll.viewport.y).toBe(0 - movement)
       }
-      await app.renderOnce()
-      await new Promise<void>((resolve) => process.nextTick(resolve))
-      // 每一帧都检查，不等重测结束后才恢复；已经接受的用户位移必须保留。
-      expect(reader.y - scroll.viewport.y).toBe(0 - movement)
-    }
-    expect(scroll.scrollTop - previousTop).toBeGreaterThan(previousMax - previousTop)
-    expect(app.captureCharFrame()).toContain("stable user 20")
-    ctx.keymap.dispatchCommand("session.last")
-    await waitForFrame(app, (frame) => frame.includes("stable assistant 23"))
+      expect(scroll.scrollTop - previousTop).toBeGreaterThan(previousMax - previousTop)
+      expect(app.captureCharFrame()).toContain("stable user 20")
+      ctx.keymap.dispatchCommand("session.last")
+      await waitForFrame(app, (frame) => frame.includes("stable assistant 23"))
+    })
   })
 })
 
@@ -1100,6 +1254,8 @@ test("session preserves selected text while a preceding message grows", async ()
   await withRenderedSession(fixture.messages, fixture.parts, async (app, emit) => {
     await waitForFrame(app, (frame) => frame.includes("selection assistant 23"))
     const scroll = sessionScrollBox(app, fixture.messages[0].id)
+    scroll.scrollTo(0)
+    await waitForFrame(app, (frame) => frame.includes("selection user 00"))
     const reader = messageRoot(app, "msg_window_user_20")
     scroll.scrollBy(reader.y - scroll.viewport.y)
     await waitForFrame(app, () => reader.y - scroll.viewport.y === 0)

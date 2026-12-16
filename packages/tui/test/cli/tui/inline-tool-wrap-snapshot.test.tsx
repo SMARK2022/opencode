@@ -418,7 +418,11 @@ describe("TUI inline tool wrapping", () => {
       useRoute: () => ({ navigate }),
       use: () => ({
         sessionID: "ses_render", showTimestamps: () => false, width: 72,
-        messageView: () => undefined,
+        // 夹具测已挂载卡片的布局与点击。
+        messageView: () => ({
+          mounted: true,
+          height: "auto",
+        }),
         pinnedMessages: () => new Set<string>(),
         markMessageDirty: () => {},
         interaction: {

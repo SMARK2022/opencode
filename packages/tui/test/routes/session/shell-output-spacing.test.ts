@@ -37,7 +37,6 @@ describe("Session Shell output spacing", () => {
     expect(sessionSource).toContain("shouldCullSessionViewport")
     expect(sessionSource).toContain("stuckToBottom: viewportStuckToBottom()")
     expect(sessionSource).toContain("viewportCulling={viewportCulling()}")
-    expect(sessionSource).toContain("renderAfter={syncSessionViewportStuckToBottom}")
   })
 
   // 首块零内距与消息外距由 session-message-render 的真实帧覆盖，删除与恢复语义相反的源码断言。
