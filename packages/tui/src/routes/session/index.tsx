@@ -2749,11 +2749,11 @@ type ToolProps = {
   part: ToolPart
 }
 // #144：折叠预览沿用现有行数与字符预算，避免长单行绕过限幅
-// 长单行也会占满终端；800 是字符上界，窄屏仍沿用更小的宽度预算。
 function previewText(input: string, limit: number, render: (text: string) => JSX.Element, numbered = false) {
   // 预览截断继续复用统一 Unicode 安全与字符预算，收放入口由 BlockTool 内置。
   const preview = previewToolOutput(input, limit, use().width, useRenderer().widthMethod, numbered)
-  if (preview) return { hiddenRows: preview.hiddenRows, render: () => <box maxHeight={TOOL_PREVIEW_ROWS} overflow="hidden">{render(preview.output)}</box> }
+  if (!preview) return undefined
+  return { hiddenRows: preview.hiddenRows, maxHeight: TOOL_PREVIEW_ROWS, render: () => render(preview.output) }
 }
 
 // #224：工具标题只承担单行摘要职责，不能承载多行源码。这个阈值只影响
@@ -3315,7 +3315,7 @@ export function BlockTool(props: {
   contextView?: boolean
   contextLabel?: string
   maxLines?: number
-  preview?: (limit: number) => { render: () => JSX.Element; hiddenRows?: number } | undefined
+  preview?: (limit: number) => { render: () => JSX.Element; hiddenRows?: number; maxHeight?: number } | undefined
   // #214：autoReview=false 时跳过共享审查状态行——apply_patch 内部 BlockTool 由外部统一渲染
   autoReview?: false
   // 同一 Part 渲染多张卡片时由调用方提供逐文件区分键，避免展开状态互相串扰。
@@ -3421,8 +3421,9 @@ export function BlockTool(props: {
       </Show>
       {/* preview 只在折叠态可见；卡片预览与错误预览同属一个容器，不引入第二套错误状态。 */}
       <Show when={hasPreview()}>
-        <box marginTop={collapsed() ? 1 : 0} visible={collapsed()}>
-          {previewTree()}
+        <box marginTop={collapsed() ? 1 : 0} visible={collapsed()} maxHeight={candidate()?.maxHeight} overflow="hidden">
+          {/* 只在外框裁剪；收缩正文会让文本响应滚轮，并在再次折叠时保留偏移。 */}
+          <box flexShrink={0}>{previewTree()}</box>
         </box>
       </Show>
       <Show when={!hasPreview() || !collapsed()}>
@@ -3430,7 +3431,7 @@ export function BlockTool(props: {
       </Show>
       <Show when={error()}>
         <box marginTop={Number(!(hasPreview() && collapsed()))} maxHeight={collapsed() && errorPreview() ? TOOL_PREVIEW_ROWS : undefined} overflow="hidden">
-          <text fg={theme.error}>{shownError()}</text>
+          <text flexShrink={0} fg={theme.error}>{shownError()}</text>
         </box>
       </Show>
       {/* 容器内置唯一收放入口，正文和错误一次切换。 */}
@@ -3514,8 +3515,7 @@ function Shell(props: ToolProps) {
 }
 
 // #154：展开态统一走 DiffView（集中 theme/filetype/syntax props），
-// 折叠态走 DiffPreview：独立挂载裁剪后的短 diff，maxHeight 只作用于预览，
-// 避免旧 maxHeight 内联裁剪把滚轮事件灌进全量 diff、重开时带着 stale offset
+// 折叠态独立挂载短 diff，由 BlockTool 限高，避免滚动位置影响完整正文。
 function DiffView(props: { diff: string; filePath?: string; view: "split" | "unified"; syncScroll?: boolean }) {
   const ctx = use()
   const { theme, syntax } = useTheme()
@@ -3546,20 +3546,16 @@ function DiffView(props: { diff: string; filePath?: string; view: "split" | "uni
   )
 }
 
-function DiffPreview(props: { diff: string; filePath?: string; view: "split" | "unified"; maxLines: number }) {
-  // 预览与展开是两个独立 Renderable：syncScroll=false 防止预览回写主滚动位置
-  return (
-    <box maxHeight={props.maxLines} overflow="hidden">
-      <DiffView diff={props.diff} filePath={props.filePath} view={props.view} syncScroll={false} />
-    </box>
-  )
-}
-
 function diffPreview(diff: string, view: "split" | "unified", limit: number, filePath?: string) {
   const ctx = use()
   const wrap = ctx.diffWrapMode() === "word" ? { width: ctx.width, widthMethod: useRenderer().widthMethod } : undefined
   const preview = previewDiff(diff, TOOL_PREVIEW_ROWS, view, limit, wrap)
-  if (preview.hiddenRows > 0) return { hiddenRows: preview.hiddenRows, render: () => <DiffPreview diff={preview.diff} filePath={filePath} view={view} maxLines={TOOL_PREVIEW_ROWS} /> }
+  if (preview.hiddenRows <= 0) return undefined
+  return {
+    hiddenRows: preview.hiddenRows,
+    maxHeight: TOOL_PREVIEW_ROWS,
+    render: () => <DiffView diff={preview.diff} filePath={filePath} view={view} syncScroll={false} />,
+  }
 }
 
 function Write(props: ToolProps) {

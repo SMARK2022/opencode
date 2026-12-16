@@ -3,6 +3,7 @@ import type { JSX } from "@opentui/solid"
 import type { PendingToolInputStats } from "./pending-tool-input"
 import { useTheme } from "../../context/theme"
 import { usePathFormatter } from "../../context/path-format"
+import { TOOL_PREVIEW_CHARS } from "../../util/collapse-tool-output"
 import { previewDiff } from "../../util/preview-diff"
 import { filetype } from "../../util/filetype"
 
@@ -31,8 +32,8 @@ export type VscodeNotebookToolView =
     }
 
 export function notebookPreview(view: Extract<VscodeNotebookToolView, { mode: "block" }>) {
-  if (view.totalLines <= view.threshold && view.totalChars <= 800) return
-  return { render: view.preview || (() => <box maxHeight={view.maxLines} overflow="hidden">{view.body()}</box>) }
+  if (view.totalLines <= view.threshold && view.totalChars <= TOOL_PREVIEW_CHARS) return undefined
+  return { render: view.preview ?? view.body, maxHeight: view.preview ? undefined : view.maxLines }
 }
 
 export function useVscodeNotebookToolView(props: {
@@ -272,6 +273,7 @@ export function useVscodeNotebookToolView(props: {
       <box paddingLeft={1} maxHeight={diffProps.maxLines} overflow={diffProps.maxLines ? "hidden" : undefined}>
         <diff
           diff={diffProps.diff}
+          flexShrink={diffProps.maxLines ? 0 : undefined}
           view={props.width() > 120 ? "split" : "unified"}
           filetype={filetype(diffProps.filePath, diffProps.language)}
           syntaxStyle={syntax()}

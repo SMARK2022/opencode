@@ -1,6 +1,7 @@
 import { TextBuffer, TextBufferView, type WidthMethod } from "@opentui/core"
 
 export const TOOL_PREVIEW_ROWS = 10
+export const TOOL_PREVIEW_CHARS = 1000
 
 // 折叠卡片已有footer提示；普通错误摘要仍沿用省略号策略，避免静默丢失溢出提示。
 export function collapseToolOutput(output: string, maxLines: number, maxChars: number, ellipsis = true) {
@@ -46,7 +47,7 @@ export function withLineNumberWidths(measure: (minDigits: number) => number, lim
 }
 
 export function previewToolOutput(input: string, limit: number, width: number, widthMethod: WidthMethod, numbered = false) {
-  const preview = collapseToolOutput(input, TOOL_PREVIEW_ROWS, 800, false)
+  const preview = collapseToolOutput(input, TOOL_PREVIEW_ROWS, TOOL_PREVIEW_CHARS, false)
   if (!preview.overflow) return
   const sample = width * (TOOL_PREVIEW_ROWS + limit + 1)
   const lines = input.slice(preview.output.length, preview.output.length + sample).split("\n", limit + 1).length - 1

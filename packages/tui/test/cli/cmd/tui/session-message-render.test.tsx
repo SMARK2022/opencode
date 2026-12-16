@@ -610,6 +610,36 @@ test.each([10, 12])("effective tool fold counts %s paired rows in split view", a
   }
 })
 
+test("scrolling over wrapped tool previews moves the session and keeps the first rows", async () => {
+  const history = user("msg_user", 0)
+  const info = { ...assistant("msg_fold_scroll", 1), finish: "tool-calls" }
+  const shell = toolPart("part_shell", info.id, "x".repeat(1100))
+  const generic = { ...toolPart("part_tool", info.id, `first row\n${"y".repeat(1100)}`), tool: "fixture_tool" }
+  await withRenderedSession([history, info], {
+    [history.id]: [textPart("part_history", history.id, "history\n".repeat(60))],
+    [info.id]: [shell, generic],
+  }, async (app) => {
+    await waitForFrame(app, (frame) => frame.split("Click to expand").length === 3)
+    const scroll = sessionScrollBox(app, info.id)
+    const preview = messageFrame(app, info.id)
+    for (const label of ["$ fixture", "first row"]) {
+      scroll.scrollBy(-2)
+      await pumpFrames(app, 2)
+      const before = scroll.scrollTop
+      const row = app.captureCharFrame().split("\n").findIndex((line) => line.includes(label))
+      expect(row).toBeGreaterThanOrEqual(0)
+      await app.mockMouse.scroll(8, row, "down")
+      await pumpFrames(app, 2)
+      expect(scroll.scrollTop).toBeGreaterThan(before)
+      expect(messageFrame(app, info.id)).toEqual(preview)
+    }
+    await click(app, "Click to expand")
+    await click(app, "Click to collapse")
+    await waitForFrame(app, (frame) => frame.split("Click to expand").length === 3)
+    expect(messageFrame(app, info.id)).toEqual(preview)
+  }, { width: 80, height: 60 })
+})
+
 test("effective tool fold keeps the body budget separate from the wrapped footer", async () => {
   const info = assistant("msg_fold_footer", 1)
   const output = Array.from({ length: 11 }, (_, i) => `line ${i}`).join("\n")
