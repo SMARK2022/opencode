@@ -210,7 +210,12 @@ export async function exportCommit(repo: string, ref: string, paths: string[] = 
       stderr: "pipe",
     })
     if (archive.exitCode !== 0) throw new Error(`git archive ${ref} 失败：${archive.stderr.toString()}`)
-    const tar = Bun.spawnSync(["tar", "-x", "-C", dir], { stdin: archive.stdout, stderr: "pipe" })
+    const tarArgs = ["tar", "-x"]
+    if (process.platform === "win32") {
+      const version = Bun.spawnSync(["tar", "--version"]).stdout.toString()
+      if (version.startsWith("bsdtar ")) tarArgs.push("--options", "hdrcharset=UTF-8")
+    }
+    const tar = Bun.spawnSync([...tarArgs, "-C", dir], { stdin: archive.stdout, stderr: "pipe" })
     if (tar.exitCode !== 0) throw new Error(`tar 解包失败：${tar.stderr.toString()}`)
     return { dir, cleanup }
   } catch (error) {

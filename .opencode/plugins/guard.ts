@@ -24,13 +24,14 @@ const BYPASS: [RegExp, string][] = [
   // 变量赋值前缀不进入 permission 匹配串，所以 guard 的开关只能在这里拦；它们由人在启动 OpenCode 前设置
   [/\bGUARD_[A-Z_]+=|\$env:GUARD_/i, "GUARD_* 开关由人设置，Agent 不能在命令里修改"],
 ]
-export const GuardPlugin: Plugin = async ({ $, client, worktree }) => {
+export const GuardPlugin: Plugin = async ({ $, client, directory }) => {
+  const worktree = path.resolve(import.meta.dir, "../..")
   const idleMode = process.env.GUARD_IDLE ?? "full"
   const failed = (detail: string) =>
     client.tui.showToast({
       body: { message: `Guard 检查未完成：${detail}`, variant: "error" },
     })
-  const rel = (p: string) => path.relative(worktree, path.resolve(worktree, p)).replaceAll("\\", "/")
+  const rel = (p: string) => path.relative(worktree, path.resolve(directory, p)).replaceAll("\\", "/")
   const touched = new Map<string, Set<string>>()
   const targets = (args: Record<string, unknown>) => {
     const out = [args.filePath, args.path, args.file].filter((x): x is string => typeof x === "string").map(rel)
