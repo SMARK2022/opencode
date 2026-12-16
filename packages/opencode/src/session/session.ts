@@ -32,7 +32,7 @@ import type { SQL } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
-// #0500：diff 聚合的唯一 DB 权威在 SummaryCache——session.diff 只是镜像写出与读取 seam。
+// 摘要变更和撤回负责维护兼容镜像，读取只访问 SummaryCache。
 import { SummaryCache } from "./summary-cache"
 import type { InstanceContext } from "../project/instance-context"
 import { InstanceState } from "@/effect/instance-state"
@@ -455,6 +455,23 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Se
 
 export const use = serviceUse(Service)
 
+// 普通对话和审查子会话共用增量通道，完整快照由各自的结束或中断路径提交。
+export const appendTextDelta = Effect.fnUntraced(function* (
+  session: Interface,
+  part: SessionV1.ReasoningPart | SessionV1.TextPart,
+  event: { text: string; providerMetadata?: SessionV1.TextPart["metadata"] },
+) {
+  part.text += event.text
+  if (event.providerMetadata) part.metadata = event.providerMetadata
+  yield* session.updatePartDelta({
+    sessionID: part.sessionID,
+    messageID: part.messageID,
+    partID: part.id,
+    field: "text",
+    delta: event.text,
+  })
+})
+
 export type Patch = Omit<Partial<Info>, "time" | "share" | "summary" | "revert" | "permission"> & {
   time?: Partial<Info["time"]>
   share?: Partial<NonNullable<Info["share"]>> | null
@@ -848,10 +865,7 @@ const layer: Layer.Layer<
     })
 
     const diff = Effect.fn("Session.diff")(function* (sessionID: SessionID) {
-      // #0500：DB 权威聚合经 SummaryCache 读取；外部 session_diff 只作兼容镜像同步写出。
-      const result = SummaryCache.normalizeDiffPaths(yield* SummaryCache.load({ sessionID, storage }).pipe(Effect.provideService(Database.Service, database)))
-      yield* storage.write(["session_diff", sessionID], result).pipe(Effect.ignore)
-      return result
+      return SummaryCache.normalizeDiffPaths(yield* SummaryCache.load({ sessionID, storage }).pipe(Effect.provideService(Database.Service, database)))
     })
 
     const messages: Interface["messages"] = Effect.fn("Session.messages")(function* (input) {

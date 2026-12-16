@@ -36,6 +36,7 @@ import { Token } from "@opencode-ai/core/util/token"
 import type { Tool } from "@/tool/tool"
 import { Truncate } from "@/tool/truncate" // 终态准备组成完整回执，再交原截断与提示 owner。
 import { formatExecutionNotice } from "@/util/output-notice"
+import { isDeepStrictEqual } from "node:util"
 
 // #149：取消时给 bash 等工具完成截断/complete 的宽限
 // 500ms升级窗口后给并行工具2秒结算宽限；输出消费及finalizer仍由原owner收尾。
@@ -335,6 +336,8 @@ const layer = Layer.effect(
       })
 
       const readToolCall = Effect.fn("SessionProcessor.readToolCall")(function* (toolCallID: string) {
+        // SDK 可在同一轮微任务中交付整批工具和结果。同步查库前让 HTTP 和 SSE 有机会响应。
+        yield* Effect.yieldNow
         const call = ctx.toolcalls[toolCallID]
         if (!call) return undefined
         // 此处是已登记 Tool 的状态写者，需保留 hidden 元数据并完成取消/结果的终态竞争。
@@ -351,13 +354,14 @@ const layer = Layer.effect(
         return { call, part }
       })
 
+      type ToolStart = { id: string; name: string; parentCallID?: string }
       const updateToolCall = Effect.fn("SessionProcessor.updateToolCall")(function* (
-        toolCallID: string,
-        update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
+        target: string | ToolStart,
+        update: (part: SessionV1.ToolPart) => SessionV1.ToolPart = part => part,
         delivery: "durable" | "ephemeral" = "durable",
         worktree: "none" | "declared" | "ambient" = "none",
       ) {
-          // #557：登记先于 plugin/Permission——拒绝执行也保留准确归因边界。
+        const toolCallID = typeof target === "string" ? target : target.id
         if (worktree !== "none") {
           // #557：execute 可能早于 tool-input-start；同步登记让事件创建路径也能持久化同一 policy。
           // none 不进入 gate，纯读取 Tool 因而不启动 git 子进程；policy 在 plugin/Permission 前登记，拒绝执行也保留归因边界。
@@ -367,24 +371,22 @@ const layer = Layer.effect(
         }
         return yield* toolPermit.withPermits(1)(
           Effect.gen(function* () {
-            // #557：permit 包住 read-update-write，progress 不能用 stale Part 擦除 policy；
-            // updater 只执行一次，durable/live 分支不会产生不同 metadata。
             const match = yield* readToolCall(toolCallID)
-            if (!match) return undefined
-            const next = update(match.part)
-            // durable 与 live progress 必须从同一 latest Part 派生；worktree marker 是 server-owned primitive。
+            const current = match ? match.part : initialToolPart(target)
+            if (!current) return undefined
+            const next = update(current)
             const marked =
-              worktree === "none"
+              worktree === "none" || next.metadata?.worktree === worktree
                 ? next
                 : { ...next, metadata: { ...next.metadata, worktree } }
+            if (match && unchangedTool(current, marked, typeof target !== "string")) return current
             if (delivery === "ephemeral") {
-              // ephemeral 进度只广播不落盘，避免高频工具输出把 PartUpdated 逐 tick 刷进 SQLite。
               yield* session.publishPartProgress(marked)
               return marked
             }
             const part = yield* session.updatePart(marked)
-            ctx.toolcalls[toolCallID] = {
-              ...match.call,
+            if (!match) ctx.toolcalls[toolCallID] = {
+              done: yield* Deferred.make<void>(),
               partID: part.id,
               messageID: part.messageID,
               sessionID: part.sessionID,
@@ -553,61 +555,34 @@ const layer = Layer.effect(
         delete ctx.reasoningMap[reasoningID]
       })
 
-      const ensureToolCall = Effect.fn("SessionProcessor.ensureToolCall")(function* (input: {
-        id: string
-        name: string
-        providerExecuted?: boolean
-        parentCallID?: string
-      }) {
-        const existing = yield* readToolCall(input.id)
-        if (existing) {
-          if (!input.providerExecuted || existing.part.metadata?.providerExecuted) return existing
-          const part = yield* session.updatePart({
-            ...existing.part,
-            metadata: { ...existing.part.metadata, providerExecuted: true },
-          })
-          ctx.toolcalls[input.id] = {
-            ...existing.call,
-            partID: part.id,
-            messageID: part.messageID,
-            sessionID: part.sessionID,
-          }
-          return { call: ctx.toolcalls[input.id], part }
+      const initialToolPart = (input: string | ToolStart): SessionV1.ToolPart | undefined => {
+        // 只有带名称的登记可创建 Part；进度回调不能复活已删除的工具。
+        if (typeof input === "string") return undefined
+        return {
+          id: PartID.ascending(),
+          messageID: ctx.assistantMessage.id,
+          sessionID: ctx.assistantMessage.sessionID,
+          type: "tool",
+          tool: input.name,
+          callID: input.id,
+          state: { status: "pending", input: {}, raw: "" },
+          metadata: {
+            ...(ctx.toolWorktree[input.id] ? { worktree: ctx.toolWorktree[input.id] } : {}),
+            ...(input.parentCallID ? { executeParent: input.parentCallID } : {}),
+          },
         }
-        // #557：event 创建路径读取同步 registry；execute 先到时 marker 已经可用。
-        // 空 metadata object 合法且不会进入 Provider schema；后续 lifecycle 统一 merge。
-        const part = yield* session.updatePart({
-            id: PartID.ascending(),
-            messageID: ctx.assistantMessage.id,
-            sessionID: ctx.assistantMessage.sessionID,
-            type: "tool",
-            tool: input.name,
-            callID: input.id,
-            state: { status: "pending", input: {}, raw: "" },
-            metadata: {
-              ...(input.providerExecuted ? { providerExecuted: true } : {}),
-              ...(ctx.toolWorktree[input.id] ? { worktree: ctx.toolWorktree[input.id] } : {}),
-              // 真实子记录保留文件归因，模型消费者据归属字段选择父回执。
-              ...(input.parentCallID ? { executeParent: input.parentCallID } : {}),
-            },
-          } satisfies SessionV1.ToolPart)
-        ctx.toolcalls[input.id] = {
-          done: yield* Deferred.make<void>(),
-          partID: part.id,
-          messageID: part.messageID,
-          sessionID: part.sessionID,
-        }
-        return { call: ctx.toolcalls[input.id], part }
-      // 检查、创建与登记原子化；事件与实际 execute 必须共用同一 Part。
-      }, toolPermit.withPermits(1))
+      }
+
+      // SDK 与执行器可重复登记同一调用；普通增量沿用原引用，不扫描正文。
+      const unchangedTool = (before: SessionV1.ToolPart, after: SessionV1.ToolPart, registration: boolean) =>
+        before === after || (registration && before.state.status !== "pending" && isDeepStrictEqual(before, after))
 
       const isFilePart = (value: unknown): value is SessionV1.FilePart => Schema.is(SessionV1.FilePart)(value)
 
       const runChild: Handle["runChild"] = (input, run) => Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
         // 登记和结算受同一生命周期保护，取消可中断 body，同时保留终态写入。
         // 真实宿主调用拥有独立 Part；无需伪造 provider 事件来借用旧的生命周期处理。
-        yield* ensureToolCall({ id: input.callID, name: input.tool, parentCallID: input.parentCallID })
-        yield* updateToolCall(input.callID, (part) => ({
+        yield* updateToolCall({ id: input.callID, name: input.tool, parentCallID: input.parentCallID }, (part) => ({
           ...part, state: { status: "running", input: input.input, time: { start: Date.now() } },
         }))
         const exit = yield* restore(run).pipe(Effect.exit)
@@ -713,15 +688,8 @@ const layer = Layer.effect(
       const startToolCall = Effect.fnUntraced(function* (value: Extract<StreamEvent, { type: "tool-call" }>) {
         ctx.hasToolCall = true
         if (ctx.assistantMessage.summary) throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
-        yield* ensureToolCall(value)
-        const pendingRaw = ctx.toolInputBuffer[value.id]
-        if (pendingRaw) {
-          yield* updateToolCall(value.id, match => match.state.status !== "pending" ? match
-            : { ...match, state: { ...match.state, raw: match.state.raw + pendingRaw } })
-          delete ctx.toolInputBuffer[value.id]
-        }
         const input = isRecord(value.input) ? value.input : { value: value.input }
-        yield* updateToolCall(value.id, match => ({
+        yield* updateToolCall(value, match => ({
           ...match, tool: value.name,
           // execute 与流事件可能交错；迟到的声明不能让已完成工具回到 running。
           state: match.state.status === "completed" || match.state.status === "error" ? match.state
@@ -729,10 +697,12 @@ const layer = Layer.effect(
             : { status: "running", input, time: { start: Date.now() } },
           // 实际 execute 再登记时没有 Provider 字段；正常续接凭据只由失败收尾负责移除。
           metadata: { ...match.metadata, ...value.providerMetadata,
-            ...(match.metadata?.providerExecuted ? { providerExecuted: true } : {}),
+            ...(value.providerExecuted || match.metadata?.providerExecuted ? { providerExecuted: true } : {}),
             ...(match.metadata?.worktree ? { worktree: match.metadata.worktree } : {}),
           },
         }))
+        // 缺少 input-end 时完整参数已在 running 中落盘，提交失败则留给 cleanup。
+        delete ctx.toolInputBuffer[value.id]
       })
 
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
@@ -760,16 +730,8 @@ const layer = Layer.effect(
             if (!(value.id in ctx.reasoningMap)) return
             // 只有接纳的非空delta才证明provider实际输出了推理。
             if (value.text.length > 0) ctx.hasReasoning = true
-            ctx.reasoningMap[value.id].text += value.text
-            if (value.providerMetadata) ctx.reasoningMap[value.id].metadata = value.providerMetadata
             yield* logFirstDelta("reasoning", ctx.reasoningMap[value.id].id, "text", value.text.length)
-            yield* session.updatePartDelta({
-              sessionID: ctx.reasoningMap[value.id].sessionID,
-              messageID: ctx.reasoningMap[value.id].messageID,
-              partID: ctx.reasoningMap[value.id].id,
-              field: "text",
-              delta: value.text,
-            })
+            yield* Session.appendTextDelta(session, ctx.reasoningMap[value.id], value)
             return
 
           case "reasoning-end":
@@ -783,22 +745,22 @@ const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
-            yield* ensureToolCall(value)
+            yield* updateToolCall(value)
             yield* logPartStart("tool", { callID: value.id, partID: ctx.toolcalls[value.id]?.partID })
             return
 
           case "tool-input-delta": {
-            // ensureToolCall 保留 delta-before-start；已运行工具必须在缓冲及 fanout 前排除迟到片段。
-            const pending = yield* ensureToolCall(value)
-            if (!pending || pending.part.state.status !== "pending") return
+            // 已运行工具必须在缓冲及 fanout 前排除迟到片段。
+            const pending = yield* updateToolCall(value)
+            if (pending?.state.status !== "pending") return
             // 上游 LLMEvent 使用 text；仅累积内存，不能恢复逐 token 的 durable PartUpdated 写入。
             ctx.toolInputBuffer[value.id] = (ctx.toolInputBuffer[value.id] ?? "") + value.text
-            yield* logFirstDelta("tool", pending.call.partID, "raw", value.text.length)
+            yield* logFirstDelta("tool", pending.id, "raw", value.text.length)
             // raw 是既有 V1 wire 字段；consumer 在 pending state 内应用，不创造顶层 part.raw。
             yield* session.updatePartDelta({
-              sessionID: pending.call.sessionID,
-              messageID: pending.call.messageID,
-              partID: pending.call.partID,
+              sessionID: pending.sessionID,
+              messageID: pending.messageID,
+              partID: pending.id,
               field: "raw",
               delta: value.text,
             })
@@ -806,16 +768,13 @@ const layer = Layer.effect(
           }
 
           case "tool-input-end": {
-            yield* ensureToolCall(value)
             // end 是可重放的输入边界；提交成功才删除缓冲，写入失败仍可在 cleanup 保留。
             const buffered = ctx.toolInputBuffer[value.id]
-            if (buffered) {
-              yield* updateToolCall(value.id, (match) => {
-                if (match.state.status !== "pending") return match
-                return { ...match, state: { ...match.state, raw: match.state.raw + buffered } }
-              })
-              delete ctx.toolInputBuffer[value.id]
-            }
+            yield* updateToolCall(value, (match) => {
+              if (!buffered || match.state.status !== "pending") return match
+              return { ...match, state: { ...match.state, raw: match.state.raw + buffered } }
+            })
+            delete ctx.toolInputBuffer[value.id]
             return
           }
 
@@ -992,16 +951,8 @@ const layer = Layer.effect(
             ctx.attemptTextChars += value.text.length
             // 只建立文本块而没有正文，不应绕过空完成检测。
             if (value.text.length > 0) ctx.hasText = true
-            ctx.currentText.text += value.text
-            if (value.providerMetadata) ctx.currentText.metadata = value.providerMetadata
             yield* logFirstDelta("text", ctx.currentText.id, "text", value.text.length)
-            yield* session.updatePartDelta({
-              sessionID: ctx.currentText.sessionID,
-              messageID: ctx.currentText.messageID,
-              partID: ctx.currentText.id,
-              field: "text",
-              delta: value.text,
-            })
+            yield* Session.appendTextDelta(session, ctx.currentText, value)
             return
 
           case "text-end": {
@@ -1295,6 +1246,7 @@ const layer = Layer.effect(
             if (!ctx.hasToolCall) return yield* Effect.failCause(exit.cause)
             // 已有真实工具结果时，把当前消息留在未完成态，下一 process 用已保存结果续跑。
             ctx.assistantMessage.finish = "unknown"
+            return undefined
           }).pipe(
             // 转入已有 compact 结果，保留 cleanup 且不发布虚构的 provider 错误。
             Effect.catchCauseIf(

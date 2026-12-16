@@ -144,15 +144,17 @@ export function toToolDiffMessages(messages: readonly MessageV2.WithParts[]): To
   }))
 }
 
+const closedMessage = sql`(json_extract(${MessageTable.data}, '$.role') = 'user' or json_type(${MessageTable.data}, '$.time.completed') is not null)`
+
 // DB rebuild 先按 MessageID/PartID 固定顺序读取，再只 inspect Tool metadata；它不会 hydrate Session business objects。
 // 冷 Part 由 ColdStorage inspect 原地恢复到临时 row，owner ref/key 和 ref_count 保持不变。
 function loadToolDiffMessages(db: TxOrDb, sessionID: SessionID, after?: string, through?: string) {
   // SQL 层排除 hidden 且只读 hot discriminator，超大 Tool output 不为可见性判断进入 JS。
-  const closed = sql`(json_extract(${MessageTable.data}, '$.role') = 'user' or json_type(${MessageTable.data}, '$.time.completed') is not null)`
+  const upper = through ? throughCursor(resolveMessageCursor(db, sessionID, through)) : undefined
   const messageConditions: SQL[] = [
     eq(MessageTable.session_id, sessionID),
     sql`json_type(${MessageTable.data}, '$.hidden') is null`,
-    closed,
+    closedMessage,
   ]
   // #0584：cursor 只保存 MessageID，但范围判断必须先恢复同 Session 的 persisted tuple。
   if (after) {
@@ -160,10 +162,7 @@ function loadToolDiffMessages(db: TxOrDb, sessionID: SessionID, after?: string, 
     if (condition) messageConditions.push(condition)
   }
   // through 是稳定历史闭区间，单轮 summary 不越过调用方目标。
-  if (through) {
-    const condition = throughCursor(resolveMessageCursor(db, sessionID, through))
-    if (condition) messageConditions.push(condition)
-  }
+  if (upper) messageConditions.push(upper)
   // Message 与 Part 分开查询，只搬运必要 Tool rows 而不构造完整 transcript。
   // #0584：两组查询按 persisted chronology 排序，SQLite 扫描顺序不会改变 aggregate hash。
   const messages = db
@@ -172,25 +171,9 @@ function loadToolDiffMessages(db: TxOrDb, sessionID: SessionID, after?: string, 
     .where(and(...messageConditions))
     .orderBy(asc(MessageTable.time_created), asc(MessageTable.id))
     .all()
-  // snapshot cursor 基于全部可见 closed Message，即使没有 Tool diff 也推进已观察位置。
-  const snapshotConditions: SQL[] = [
-    eq(MessageTable.session_id, sessionID),
-    sql`json_type(${MessageTable.data}, '$.hidden') is null`,
-    closed,
-  ]
-  if (through) {
-    const condition = throughCursor(resolveMessageCursor(db, sessionID, through))
-    if (condition) snapshotConditions.push(condition)
-  }
-  const snapshotMaxID = db
-    .select({ id: MessageTable.id })
-    .from(MessageTable)
-    .where(and(...snapshotConditions))
-    .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
-    .limit(1)
-    .get()?.id ?? ""
-  // 无增量时连 Part 查询也不发起，避免空刷新仍搬运整个会话的工具正文。
-  if (messages.length === 0) return { messages: [], cursor: snapshotMaxID }
+  // 增量按持久顺序排列，尾行即上界。空增量仍须验证原游标是否超前。
+  const snapshotMaxID = messages.at(-1)?.id
+  if (!snapshotMaxID) return { messages: [], cursor: after ? greatestClosedMessageID(db, sessionID, upper) : "" }
   const partConditions: SQL[] = [
     eq(PartTable.session_id, sessionID),
     // 复用同一消息范围且不展开 ID 参数表，首次全量构建也不受 SQLite 变量数量限制。
@@ -268,6 +251,10 @@ function mergeDiffs(previous: Diffs, delta: Diffs) {
   for (const item of delta) mergeFileDiff(result, item)
   // 结果是下一 payload 的完整值，commit 无需在 immediate transaction 再读旧 ref。
   return result.values
+}
+
+export function sameDiffs(previous: Diffs | undefined, next: Diffs) {
+  return previous?.length === next.length && next.every((diff, i) => sameDiff(previous[i], diff))
 }
 
 function sameDiff(left: Snapshot.FileDiff | undefined, right: Snapshot.FileDiff | undefined) {
@@ -361,17 +348,21 @@ function selectSummaryState(db: TxOrDb, sessionID: SessionID) {
   return row
 }
 
-function greatestClosedMessageID(db: TxOrDb, sessionID: SessionID) {
+function greatestClosedMessageID(db: TxOrDb, sessionID: SessionID, upper?: SQL) {
   // User Message 已完整持久化即可成为无 Tool 的边界；Assistant 只有 completed 后才可冻结其 Tool metadata。
   // hidden 行不参与当前可见历史，claim 不得让后续 undo cleanup 误以为它仍受旧 mirror 覆盖。
-  // 倒序扫描只搬运 Message hot projection，不 hydrate Parts，也不会触发 cold owner 解冻。
-  const rows = db
-    .select({ id: MessageTable.id, data: MessageTable.data })
+  return db
+    .select({ id: MessageTable.id })
     .from(MessageTable)
-    .where(eq(MessageTable.session_id, sessionID))
+    .where(and(
+      eq(MessageTable.session_id, sessionID),
+      sql`json_type(${MessageTable.data}, '$.hidden') is null`,
+      closedMessage,
+      upper,
+    ))
     .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
-    .all()
-  return rows.find((row) => !row.data.hidden && (row.data.role === "user" || row.data.time.completed !== undefined))?.id ?? ""
+    .limit(1)
+    .get()?.id ?? ""
 }
 
 function claimInitialization(db: TxOrDb, sessionID: SessionID) {
@@ -448,8 +439,8 @@ function advanceSummaryCursor(db: TxOrDb, input: PreparedDelta & { type: "unchan
   if (!updated) throw new Error(`Session summary cache changed during cursor advance: ${input.sessionID}`)
 }
 
-function confirmMaterialized(db: TxOrDb, input: PreparedDelta & { type: "materialized" }) {
-  // materialization 已在首次兼容事务提交；automatic summarize 这里只确认期间没有失效或 owner swap。
+function confirmSummary(db: TxOrDb, input: PreparedDelta & { type: "materialized" | "unchanged" }) {
+  // 快照和游标均未改变时只确认期间没有失效或 owner swap。
   // summary-only per-user metadata 更新不触及 Tool history，因此合法情况下 ref/cursor 必须保持原值。
   // 零行代表并发历史变化，必须失败让下一轮重算，不能重复发布已经陈旧的 counters/Bus event。
   const state = selectSummaryState(db, input.sessionID)
@@ -635,11 +626,11 @@ export const commit = Effect.fn("SummaryCache.commit")(function* (input: Prepare
   return yield* Database.withSync(database, (sync) =>
     sync.transaction(
       (db) =>
-        input.type === "unchanged"
-          ? advanceSummaryCursor(db, input)
-          : input.type === "materialized"
-            ? confirmMaterialized(db, input)
-            : commitSummary(db, input),
+        input.type === "changed"
+          ? commitSummary(db, input)
+          : input.type === "unchanged" && input.cursor !== input.previousCursor
+            ? advanceSummaryCursor(db, input)
+            : confirmSummary(db, input),
       { behavior: "immediate" },
     ),
   )
@@ -668,7 +659,7 @@ export const load = Effect.fn("SummaryCache.load")(function* (input: {
         const prepared = prepareDeltaState(db, input, base)
         if (prepared.type === "unchanged") {
           // 只推进 cursor，并按调用方所需读取统计或完整值；命中缓存不再强制恢复 patch。
-          advanceSummaryCursor(db, prepared)
+          if (prepared.cursor !== prepared.previousCursor) advanceSummaryCursor(db, prepared)
           return publicDiffs(ColdStorage.inspectSummary(db, prepared.previousRef, input.statsOnly))
         }
         // changed 先交换 DB authority，再把完整累计 diffs 返回而不暴露 delta。

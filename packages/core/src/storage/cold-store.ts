@@ -1599,8 +1599,11 @@ export function inspectMessageAndPartRows(
     const snapshot = yield* Database.withSync(database, () => database.sync.transaction((tx) => {
       const ids = input.partMessages.map((row) => row.id)
       const parts: (typeof PartTable.$inferSelect)[] = []
-      visitPartRows(tx, { messageIDs: ids }, rows => rows.forEach(row => parts.push(row)), input.window)
-      parts.sort((a, b) => Buffer.compare(Buffer.from(a.message_id), Buffer.from(b.message_id)) || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)))
+      const archived = visitPartRows(tx, { messageIDs: ids }, rows => rows.forEach(row => parts.push(row)), input.window)
+      // 热行沿复合索引有序返回，仅追加了归档块才需合并排序。
+      if (archived) parts.sort((a, b) =>
+        Buffer.compare(Buffer.from(a.message_id), Buffer.from(b.message_id)) ||
+        Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)))
       const visible = input.includeHidden ? parts : parts.filter((row) => !row.data.hidden)
       const messages = input.messages.map((row) => ({ ...row, cold_key: row.cold_key ? Buffer.from(row.cold_key) : null }))
       const jobs = prepareDecodeJobs(tx, [
@@ -3327,22 +3330,35 @@ export function visitPartRows(
   const where = and(scope.sessionIDs ? inArray(PartTable.session_id, scope.sessionIDs) : undefined,
     scope.messageIDs ? inArray(PartTable.message_id, scope.messageIDs) : undefined,
     scope.types ? inArray(sql`json_extract(${PartTable.data}, '$.type')`, scope.types) : undefined)
+  // 消息页按索引取整行，避免 SQLite 为大字段建临时排序树。统计路径仍按全局 ID 翻页。
+  const order = scope.messageIDs ? [PartTable.message_id, PartTable.id] : [PartTable.id]
+  const visitPhysical = (tx: TxOrDb) => {
+    let after: SQL | undefined
+    while (true) {
+      const rows = tx.select().from(physicalParts).where(and(where, after))
+        .orderBy(...order).limit(DEFAULT_BATCH_SIZE).all()
+      consume(rows)
+      if (rows.length < DEFAULT_BATCH_SIZE) break
+      const last = rows[rows.length - 1]
+      after = scope.messageIDs
+        ? sql`(${PartTable.message_id}, ${PartTable.id}) > (${last.message_id}, ${last.id})`
+        : gt(PartTable.id, last.id)
+    }
+  }
   return db.transaction(tx => {
+    visitPhysical(tx)
+    const blocks = selectedBlocks(tx, scope)
+    if (!blocks.length) {
+      window?.frames.clear()
+      return false
+    }
     const readParts = partReader(tx)
     const readBlock = tx.select({ raw_bytes: sql<number>`raw_bytes`, payload: sql<Buffer>`payload` }).from(sql`part_block`)
       .where(sql`b = ${sql.placeholder("block")}`).prepare()
-    let after: PartID | undefined
-    while (true) {
-      const rows = tx.select().from(physicalParts).where(and(where, after === undefined ? undefined : gt(PartTable.id, after)))
-        .orderBy(PartTable.id).limit(DEFAULT_BATCH_SIZE).all()
-      consume(rows)
-      if (rows.length < DEFAULT_BATCH_SIZE) break
-      after = rows[rows.length - 1].id
-    }
     const next = new Map<number, PartFrame>()
     // 块号可重用，提升会改变成员。只复用相邻批次中内容未变的帧。
     let remaining = 1024 * 1024
-    for (const { block, parents } of selectedBlocks(tx, scope)) {
+    for (const { block, parents } of blocks) {
       const stored = readBlock.all({ block })[0]
       const rows = frameRowsForPage(stored, window?.frames.get(block))
       const selected = rows.filter(row =>
@@ -3355,6 +3371,7 @@ export function visitPartRows(
       consume(readParts(block, retain ? structuredClone(selected) : selected))
     }
     if (window) window.frames = next
+    return true
   }, { behavior: "deferred" })
 }
 type EventScope = { aggregateID?: string | SQLWrapper; after?: number; id?: string | SQLWrapper; seq?: number }

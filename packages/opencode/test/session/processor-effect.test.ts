@@ -1364,6 +1364,7 @@ nativeIt.live("session.processor preserves successful tool metadata while record
         const parent = yield* user(chat.id, "tool")
         const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
         const mdl = yield* provider.getModel(ProviderV2.ID.make("opencode-fixture"), ref.modelID)
+        const updates = yield* toolUpdates(msg)
         const handle = yield* processors.create({
           assistantMessage: msg,
           sessionID: chat.id,
@@ -1404,6 +1405,7 @@ nativeIt.live("session.processor preserves successful tool metadata while record
         expect(value).toBe("continue")
         expect(call?.callID).toBe("call_1")
         expect(call?.tool).toBe("lookup")
+        expect(updates.map(part => part.status)).toEqual(["running", "completed"])
         expect(call?.state.status).toBe("completed")
         if (call?.state.status !== "completed") return
         expect(call.state.input).toEqual({ query: "weather" })
@@ -1786,6 +1788,74 @@ itProviderError.live("session.processor effect tests fail provider-executed erro
         expect(seen.filter((type) => type.startsWith("session.next."))).toEqual([])
       }),
     { config: cfg },
+  ),
+)
+
+const toolUpdates = Effect.fn("Test.toolUpdates")(function* (msg: SessionV1.Assistant) {
+  const events = yield* EventV2Bridge.Service
+  const updates: { callID: string; status: string }[] = []
+  const off = yield* events.listen((event) => Effect.sync(() => {
+    if (event.type !== SessionV1.Event.PartUpdated.type) return
+    if (!Schema.is(SessionV1.Event.PartUpdated.data)(event.data)) return
+    const part = event.data.part
+    if (part.messageID !== msg.id || part.type !== "tool") return
+    updates.push({ callID: part.callID, status: part.state.status })
+  }))
+  yield* Effect.addFinalizer(() => off)
+  return updates
+})
+
+it.live("session.processor serves message pages during a burst of parallel tool calls", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "read files")
+        const msg = yield* assistant(chat.id, parent.id, dir)
+        const model = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model })
+        const updates = yield* toolUpdates(msg)
+        const calls = ["a", "b", "c", "d"].map((path) => ({
+          id: "read_" + path,
+          name: "read",
+          args: JSON.stringify({ path }),
+        }))
+        yield* llm.push(parallelToolCalls(calls))
+        // 第一项工具开始时排入消息查询，验证它能在整批工具启动完之前返回。
+        let started = 0
+        const queued = defer<void>()
+        const reader = yield* Effect.gen(function* () {
+          yield* Effect.promise(() => queued.promise)
+          const page = yield* MessageV2.page({ sessionID: chat.id, limit: 50, messageProjection: "viewer" })
+          return { started, ids: page.items.map((item) => item.info.id) }
+        }).pipe(Effect.forkChild)
+        const read = tool({
+          description: "read",
+          inputSchema: z.object({ path: z.string() }),
+          execute: async ({ path }) => {
+            started++
+            if (started === 1) setImmediate(() => queued.resolve())
+            return { output: path }
+          },
+        })
+        yield* handle.process({
+          user: parent,
+          sessionID: chat.id,
+          model,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "read files" }],
+          tools: { read },
+        })
+        expect(started).toBe(calls.length)
+        const page = yield* Fiber.join(reader)
+        expect(page.started).toBeLessThan(calls.length)
+        expect(page.ids).toEqual([parent.id, msg.id])
+        const completed = updates.filter(part => part.status === "completed")
+        expect(completed.map(part => part.callID).toSorted()).toEqual(calls.map(call => call.id))
+      }),
+    { config: (url) => providerCfg(url) },
   ),
 )
 

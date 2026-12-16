@@ -28,6 +28,7 @@ import { EffectBridge } from "@/effect/bridge"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { isRecord } from "@/util/record"
+import { isDeepStrictEqual } from "node:util"
 import { describeCatalog, fetchHTTP, isNotebookTool, makeExecutionBudget, type CatalogEntry } from "@/tool/code-mode" // 人工等待只暂停父执行预算。
 
 type ToolTimingInput = {
@@ -313,8 +314,12 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               { args },
             )
             if (execution) {
-              // hook 后的真实参数留给原 decoder/body；权限事实由工具自身的 ctx.ask 产生。
-              yield* input.processor.updateToolCall(options.toolCallId, (part) => ({ ...part, state: { ...part.state, input: args } }))
+              // 等待插件期间同一 Part 可能被其他写者更新，必须与许可内的最新参数比较。
+              yield* input.processor.updateToolCall(options.toolCallId, (part) =>
+                isDeepStrictEqual(part.state.input, args)
+                  ? part
+                  : { ...part, state: { ...part.state, input: args } },
+              )
             }
             // question 不经过 ctx.ask；只暂停它的人工等待，普通工具仍消耗执行预算。
             const result = yield* timedToolExecution(

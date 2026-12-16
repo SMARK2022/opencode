@@ -690,11 +690,13 @@ export const layer = Layer.effect(
             // #209：assessment 可变——由 tool-call 事件设置，流结束时检查是否为空决定 fail-closed
             let assessment: Schema.Schema.Type<typeof Assessment> | undefined
 // #227：assessment 由 tool-call 事件或文本回退填充——流结束时为空即 fail-closed
-            // #209：textPart/reasoningPart 可变——跨 start/delta/end 事件保持引用以增量更新同一 part
-            let textPart: TextPart | undefined
+            // 同一推理项的多个片段可能交错开始，直到整个推理项完成才逐一结束。
+            const texts = new Map<string, TextPart>()
+            const reasoning = new Map<string, ReasoningPart>()
             let textOutput = ""
-// #227：textOutput 累积所有 text-delta——JSON 回退解析需要完整文本而非首个分片
-            let reasoningPart: ReasoningPart | undefined
+            const finishPart = (part: TextPart | ReasoningPart) => session.updatePart({
+              ...part, time: { start: part.time?.start ?? Date.now(), end: Date.now() },
+            })
             // #209：toolParts/toolInput 按 callID 索引——一个 tool-call 的 input-start/delta/end/call 共享同一 callID
             // #497：Map 只表达 attempt 对 Part identity 的 ownership，不缓存可变 state；
             // durable state 的单一真相留在 Session.Service，避免发布窗口产生双重 winner。
@@ -729,15 +731,14 @@ export const layer = Layer.effect(
             }
 
             yield* Stream.runForEach(
-              // #209：fullStream 聚合 reasoning/text/tool 全部事件——逐事件持久化使子会话 transcript 实时可审计
+              // 子会话的正文增量走实时通道，完成记录和决策仍写入审计历史。
               Stream.fromAsyncIterable({ [Symbol.asyncIterator]: () => iterator }, (error) => error),
               // #209：fnUntraced 避免每个 stream 事件创建 span——fullStream 事件高频，tracing 噪声远大于诊断价值
               Effect.fnUntraced(function* (event) {
-                // #209：无 persist 时仅提取 assessment——不持久化中间 part，用于无子会话的纯判定路径
+                // 无子会话时只提取判定，仍保留 JSON 文本回退所需的原文。
                 if (!persist) {
                   if (event.type === "text-delta") {
                     textOutput += event.text
-// #227：text-delta 增量累积，textPart 同时持久化——两者各自独立完成
                   }
                   if (event.type === "tool-call" && event.toolName === "permission_review_decision") {
 // #227：tool-call 事件携带最终 input——此处提取 assessment 为唯一权威来源
@@ -747,58 +748,36 @@ export const layer = Layer.effect(
                   if (event.type === "error") return yield* Effect.fail(event.error)
                   return
                 }
-                if (event.type === "reasoning-start") {
-// #227：reasoning 空壳先建后增量更新——UI 能实时显示推理进度
-                  // #209：reasoning part 先建空壳——delta 事件增量更新 text，end 事件收尾时间
-                  reasoningPart = yield* session.updatePart({
+                if (event.type === "reasoning-start" || event.type === "text-start") {
+                  const part = {
                     id: PartID.ascending(),
                     sessionID: persist.sessionID,
                     messageID: persist.messageID,
-                    type: "reasoning",
                     text: "",
                     time: { start: Date.now() },
                     metadata: event.providerMetadata,
-                  } satisfies ReasoningPart)
+                  }
+                  if (event.type === "text-start") {
+                    texts.set(event.id, yield* session.updatePart({ ...part, type: "text" }))
+                    return
+                  }
+                  reasoning.set(event.id, yield* session.updatePart({ ...part, type: "reasoning" }))
                   return
                 }
-                if (event.type === "reasoning-delta" && reasoningPart) {
-                  // #209：增量追加 reasoning 文本——每次 delta 都 updatePart 使 UI 实时显示推理进度
-                  reasoningPart.text += event.text
-                  if (event.providerMetadata) reasoningPart.metadata = event.providerMetadata
-                  yield* session.updatePart(reasoningPart)
+                if (event.type === "reasoning-delta" || event.type === "text-delta") {
+                  const part = (event.type === "text-delta" ? texts : reasoning).get(event.id)
+                  if (!part) return
+                  if (part.type === "text") textOutput += event.text
+                  yield* Session.appendTextDelta(session, part, event)
                   return
                 }
-                if (event.type === "reasoning-end" && reasoningPart) {
-                  reasoningPart.time = { ...reasoningPart.time, end: Date.now() }
-                  if (event.providerMetadata) reasoningPart.metadata = event.providerMetadata
-                  yield* session.updatePart(reasoningPart)
-                  reasoningPart = undefined
-                  return
-                }
-                if (event.type === "text-start") {
-                  textPart = yield* session.updatePart({
-                    id: PartID.ascending(),
-                    sessionID: persist.sessionID,
-                    messageID: persist.messageID,
-                    type: "text",
-                    text: "",
-                    time: { start: Date.now() },
-                    metadata: event.providerMetadata,
-                  } satisfies TextPart)
-                  return
-                }
-                if (event.type === "text-delta" && textPart) {
-                  textOutput += event.text
-                  textPart.text += event.text
-                  if (event.providerMetadata) textPart.metadata = event.providerMetadata
-                  yield* session.updatePart(textPart)
-                  return
-                }
-                if (event.type === "text-end" && textPart) {
-                  textPart.time = { start: textPart.time?.start ?? Date.now(), end: Date.now() }
-                  if (event.providerMetadata) textPart.metadata = event.providerMetadata
-                  yield* session.updatePart(textPart)
-                  textPart = undefined
+                if (event.type === "reasoning-end" || event.type === "text-end") {
+                  const open = event.type === "text-end" ? texts : reasoning
+                  const part = open.get(event.id)
+                  if (!part) return
+                  if (event.providerMetadata) part.metadata = event.providerMetadata
+                  yield* finishPart(part)
+                  open.delete(event.id)
                   return
                 }
                 if (event.type === "tool-input-start") {
@@ -949,22 +928,16 @@ export const layer = Layer.effect(
                 // 每次流重发前关闭工具，失败时保留第二遍收尾机会。
                 return Exit.isSuccess(exit) ? close : close.pipe(Effect.ensuring(close))
               }),
+              // 流可能缺少 end，也可能超时或被取消。先收齐本次尝试的可见文本，再交给外层结算消息。
+              Effect.ensuring(Effect.gen(function* () {
+                for (const part of texts.values()) yield* finishPart(part)
+                for (const part of reasoning.values()) yield* finishPart(part)
+              })),
             )
             // #497：正常 drain 仍可能只有 tool-input-start 而没有合法 tool-call；在协议
             // retry/fallback 接管前先闭合本 attempt，防止每次重试累积 pending Part。
             yield* safeFinalize(TOOL_INCOMPLETE_ERROR, false)
 
-            // #209：流结束后收尾未关闭的 text/reasoning part——provider 可能不发 *-end 事件，避免 part 残留无结束时间
-            if (textPart)
-              yield* session.updatePart({
-                ...textPart,
-                time: { start: textPart.time?.start ?? Date.now(), end: Date.now() },
-              })
-            if (reasoningPart)
-              yield* session.updatePart({
-                ...reasoningPart,
-                time: { start: reasoningPart.time.start, end: Date.now() },
-              })
             // #209：模型未调用 permission_review_decision——fail closed，未给出明确 allow 即拒绝
             if (!assessment) {
               const fallback = assessmentFromJsonText(textOutput)

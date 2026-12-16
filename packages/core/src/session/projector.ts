@@ -481,7 +481,7 @@ const layer = Layer.effectDiscard(
           session_id: sessionID,
           time_created,
           data,
-        })
+        }, previous)
         // #0500：per-user summary.diffs 不能让相同 Tool history 的 aggregate 失效（summaryOnly 之外才失效）。
         if (changed && summaryMessageSource(data)) ColdStorage.invalidateSessionSummaryBefore(sync, sessionID, id)
       }),
@@ -547,7 +547,7 @@ const layer = Layer.effectDiscard(
         const messageID = event.data.part.messageID
         const sessionID = event.data.part.sessionID
         const data = partData(event.data.part)
-        const row = yield* db.select().from(PartTable).where(eq(PartTable.id, id)).get().pipe(Effect.orDie)
+        const row = ColdStorage.partForUpdate(sync, id)
         // #0500：completed Tool metadata 变化或跨父级 move 都使两侧 aggregate 失效。
         const previousPart = row ? ColdStorage.inspectPartRows(sync, [row])[0]?.data : undefined
         const before = summaryPartSource(previousPart)
@@ -565,7 +565,7 @@ const layer = Layer.effectDiscard(
           session_id: sessionID,
           time_created: event.data.time,
           data,
-        })
+        }, row)
         if (changed && after !== undefined) ColdStorage.invalidateSessionSummaryBefore(sync, sessionID, messageID)
         const previous = row && usage(row.data)
         const next = usage(event.data.part)

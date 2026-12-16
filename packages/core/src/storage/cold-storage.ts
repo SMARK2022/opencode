@@ -183,6 +183,14 @@ function releaseReference(
   release(db, hash)
 }
 
+// 完整替换只清理旧行实际持有的冷字段。把 NULL 再写成 NULL 也会维护 cold_ref 索引。
+function clearColdFields(row: { cold_ref: string | null; cold_key: Buffer | null; cold_stats?: unknown } | undefined) {
+  if (!row) return {}
+  const stats = "cold_stats" in row
+  if (row.cold_ref === null && row.cold_key === null && (!stats || row.cold_stats === null)) return {}
+  return { cold_ref: null, cold_key: null, ...(stats && { cold_stats: null }) }
+}
+
 // durable Message update 的合同是完整对象替换，不根据空 diffs 猜测调用方是否“未触及”冷字段。
 // 新热对象先写入并清 ref，随后 release 旧 payload；外键或 SQL 失败会让 projector transaction 整体回滚。
 // 因而只修改标题会保留已 thaw 的 diffs，而明确清空 diffs 会准确释放旧 blob。
@@ -195,18 +203,19 @@ export function replaceMessage(
     // replacement 只接受完整业务 Message；storage projection 的 unknown diffs 在类型层不能进入该 API。
     data: MessageData
   },
+  previous: typeof MessageTable.$inferSelect | undefined,
 ) {
-  const previous = db
-    .select({ cold_ref: MessageTable.cold_ref })
-    .from(MessageTable)
-    .where(eq(MessageTable.id, row.id))
-    .get()
-  // 先完成新的完整热写入，再 release 旧 blob；外键失败时不会留下已释放但未写入的 owner。
   db.insert(MessageTable)
     .values({ ...row, cold_ref: null, cold_key: null })
-    .onConflictDoUpdate({ target: MessageTable.id, set: { data: row.data, cold_ref: null, cold_key: null } })
+    .onConflictDoUpdate({ target: MessageTable.id, set: { data: row.data, ...clearColdFields(previous) } })
     .run()
-  if (previous?.cold_ref) releaseReference(db, MessageTable, row.id, previous.cold_ref)
+  if (previous?.cold_ref) release(db, previous.cold_ref)
+}
+
+// 必须在同一投影事务内先提升归档，再读取一次真实 owner，供摘要、用量和替换共用。
+export function partForUpdate(db: TxOrDb, id: PartID) {
+  Archive.promote(db, [id])
+  return db.select().from(Archive.physicalParts).where(eq(PartTable.id, id)).get()
 }
 
 // Part update 与 Message 使用相同完整替换语义，tool output 的空字符串既可能是合法更新也可能是 projection。
@@ -222,17 +231,16 @@ export function replacePart(
     // replacement 只接受完整业务 Part；raw tool/reasoning/file placeholder 必须先经过 decoder。
     data: PartData
   },
+  previous: typeof PartTable.$inferSelect | undefined,
 ) {
-  Archive.promote(db, [row.id])
-  const previous = db.select({ cold_ref: PartTable.cold_ref }).from(PartTable).where(eq(PartTable.id, row.id)).get()
   db.insert(PartTable)
     .values({ ...row, cold_ref: null, cold_key: null, cold_stats: null })
     .onConflictDoUpdate({
       target: PartTable.id,
-      set: { data: row.data, cold_ref: null, cold_key: null, cold_stats: null },
+      set: { data: row.data, ...clearColdFields(previous) },
     })
     .run()
-  if (previous?.cold_ref) releaseReference(db, PartTable, row.id, previous.cold_ref)
+  if (previous?.cold_ref) release(db, previous.cold_ref)
 }
 
 // 单 Part 删除先按 session/id 双重限定 owner，防止跨 session 的错误事件递减其他会话引用。
@@ -281,7 +289,12 @@ export function replaceSessionMessage(db: TxOrDb, input: {
   const previous = db.select().from(SessionMessageTable)
     .where(and(eq(SessionMessageTable.id, input.id), eq(SessionMessageTable.session_id, input.session_id))).get()
   if (!previous) return
-  db.update(SessionMessageTable).set({ type: input.type, time_created: input.time_created, data: input.data, cold_ref: null, cold_key: null, cold_stats: null })
+  db.update(SessionMessageTable).set({
+    type: input.type,
+    time_created: input.time_created,
+    data: input.data,
+    ...clearColdFields(previous),
+  })
     .where(and(eq(SessionMessageTable.id, input.id), eq(SessionMessageTable.session_id, input.session_id))).run()
   if (previous.cold_ref) release(db, previous.cold_ref)
 }

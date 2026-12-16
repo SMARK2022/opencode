@@ -69,8 +69,10 @@ const layer = Layer.effect(
       const target = messages.find((message) => message.info.id === input.messageID)
       if (target?.info.role === "user") {
         const msgDiffs = yield* computeDiff({ messages })
-        target.info.summary = { ...target.info.summary, diffs: msgDiffs }
-        yield* sessions.updateMessageSummary(target.info)
+        if (!SummaryCache.sameDiffs(target.info.summary?.diffs, msgDiffs)) {
+          target.info.summary = { ...target.info.summary, diffs: msgDiffs }
+          yield* sessions.updateMessageSummary(target.info)
+        }
       }
       // aggregate 在 per-user metadata 持久化后 CAS 提交；两者共享同一 snapshot 上界，
       // 但 summary-only update 不改变 Tool history，也不得使旧 ref/cursor 失效。
