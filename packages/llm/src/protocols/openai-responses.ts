@@ -243,6 +243,7 @@ const OpenAIResponsesEvent = Schema.Struct({
   item_id: Schema.optional(Schema.String),
   summary_index: Schema.optional(Schema.Number),
   item: Schema.optional(OpenAIResponsesStreamItem),
+  error: Schema.optional(Schema.Unknown),
   response: Schema.optional(
     Schema.StructWithRest(
       Schema.Struct({
@@ -984,23 +985,26 @@ const providerErrorMessage = (event: OpenAIResponsesEvent, fallback: string): st
   return message || code || fallback
 }
 
-const providerError = (event: OpenAIResponsesEvent, fallback: string) => {
+const providerError = (event: OpenAIResponsesEvent, fallback: string, retryable?: false) => {
   const code = event.code || event.response?.error?.code || undefined
   const message = providerErrorMessage(event, fallback)
   return LLMEvent.providerError({
     message,
     classification: code === "context_length_exceeded" || isContextOverflow(message) ? "context-overflow" : undefined,
+    retryable,
   })
 }
 
 const onResponseFailed = (state: ParserState, event: OpenAIResponsesEvent): StepResult => [
   state,
-  [providerError(event, "OpenAI Responses response failed")],
+  [providerError(event, "OpenAI Responses response failed",
+    event.response?.error?.code === "cyber_policy" ? false : undefined)],
 ]
 
 const onError = (state: ParserState, event: OpenAIResponsesEvent): StepResult => [
   state,
-  [providerError(event, "OpenAI Responses stream error")],
+  [providerError(event, "OpenAI Responses stream error",
+    Schema.is(Schema.Struct({ code: Schema.Literal("cyber_policy") }))(event.error) ? false : undefined)],
 ]
 
 const completedItems = Effect.fn("OpenAIResponses.completedItems")(function* (output: unknown) {
