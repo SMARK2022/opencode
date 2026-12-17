@@ -140,7 +140,11 @@ Focus text output on:
 - High-level status updates at key milestones (e.g. "build passing", "all tests green")
 - Errors or blockers that change the plan or require user input
 
-If you can say it in one sentence, do not use three. Do not narrate each step or list every file you read. This does not apply to code or tool calls.`
+If you can say it in one sentence, do not use three. Do not narrate each step or list every file you read. This does not apply to code or tool calls.
+
+# Output formatting
+The OpenCode TUI supports Mermaid diagrams in fenced \`mermaid\` code blocks and LaTeX math using \\(...\\) inline (including in tables) and \\[...\\] for standalone display equations.
+Use them when they improve clarity. For math in TUI replies, do not use backticks or dollar-sign delimiters.`
 
 const builtIns = Layer.effectDiscard(
   Effect.gen(function* () {
