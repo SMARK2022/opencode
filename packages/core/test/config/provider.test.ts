@@ -12,6 +12,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { LLM, LLMClient, ModelID, ProviderID, type Model } from "@opencode-ai/llm"
 import { RequestExecutor } from "@opencode-ai/llm/route"
 import { AnthropicMessages } from "@opencode-ai/llm/protocols/anthropic-messages"
+import { OpenAIResponses } from "@opencode-ai/llm/protocols/openai-responses"
 import { HttpClientRequest } from "effect/unstable/http"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { AbsolutePath } from "@opencode-ai/core/schema"
@@ -82,6 +83,53 @@ function request(headers: Record<string, string>, variant?: string) {
 const decode = Schema.decodeUnknownSync(Config.Info)
 
 describe("ConfigProviderPlugin.Plugin", () => {
+  it.effect("keeps Freeform out of OpenAI request bodies with explicit and inherited SDKs", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const id = ModelV2.ID.make("cfg")
+      const providers = [ProviderV2.ID.make("configured"), ProviderV2.ID.make("inherited")]
+      yield* catalog.transform((draft) => {
+        for (const provider of providers) {
+          draft.provider.update(provider, (value) => {
+            value.api = { type: "aisdk", package: "@ai-sdk/openai", url: "https://fixture.test/v1", settings: {} }
+            value.request.body = { apiKey: "fixture" }
+          })
+          draft.model.update(provider, id, (value) => {
+            value.api.id = ModelV2.ID.make("gpt-5.4")
+            value.limit = { context: 128000, output: 4096 }
+          })
+        }
+      })
+      const models = { cfg: { options: { freeform: [], customExtension: "keep" } } }
+      const info = ConfigMigrateV1.migrate(Schema.decodeUnknownSync(ConfigV1.Info)({
+        provider: { configured: { npm: "@ai-sdk/openai", models }, inherited: { models } },
+      }))
+      const config = Config.Service.of({ entries: () => Effect.succeed([new Config.Document({ type: "document", info: decode(info) })]) })
+      yield* addPlugin(config)
+      const resolver = yield* SessionRunnerModel.Service.pipe(
+        Effect.provide(SessionRunnerModel.locationLayer.pipe(Layer.provide(Layer.succeed(Config.Service, config)))),
+      )
+      for (const providerID of providers) {
+        const selection = yield* resolver.resolve(SessionSchema.Info.make({
+          id: SessionSchema.ID.make("ses_config_tool"), projectID: ProjectV2.ID.global, title: "test", cost: 0,
+          model: { providerID, id }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) }, location: { directory: AbsolutePath.make("/project") },
+        }))
+        const model = selection.model
+        const input = LLM.request({ model, prompt: "hello", http: model.route.defaults.http })
+        const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(input).pipe(
+          Effect.provide(LLMClient.layer.pipe(Layer.provide(RequestExecutor.layer))),
+        )
+        const wire = yield* OpenAIResponses.route.with({ endpoint: model.route.endpoint, auth: model.route.auth })
+          .prepareTransport(prepared.body, input)
+        const web = yield* HttpClientRequest.toWeb(wire.request).pipe(Effect.orDie)
+        const body = yield* Effect.promise(() => web.json())
+        expect(body).toMatchObject({ custom_extension: "keep" })
+        expect(body).not.toHaveProperty("freeform")
+      }
+    }),
+  )
+
   it.effect("binds native reviewer instructions to the selected OAuth identity and final wire body", () => withEnv({ NATIVE_REVIEW_KEY: undefined }, () =>
     Effect.gen(function* () {
       const catalog = yield* Catalog.Service

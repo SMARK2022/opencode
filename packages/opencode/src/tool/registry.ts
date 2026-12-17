@@ -360,6 +360,7 @@ const layer = Layer.effect(
             parameters: output.parameters,
             // 展示 hook 的新 parameters 不会重编译原 execute 闭包，故不能拿它替代实际合同。
             runtimeParameters: tool.runtimeParameters,
+            freeform: tool.freeform,
             jsonSchema,
             output: tool.output,
             // #557：plugin 只能改 Provider definition；server policy 始终取原 Tool.Def。

@@ -189,9 +189,14 @@ export function estimateRequest(
       if (section === "messages") {
         const type = value !== null && typeof value === "object" && "type" in value ? value.type : undefined
         // Responses 的独立 function_call 与 Chat.tool_calls 都是历史调用，不属于工具定义广告。
-        if (["tool-call", "tool_use", "function_call"].includes(typeof type === "string" ? type : "") || key === "tool_calls" || key === "function_call") bucket = "toolInput"
+        if (
+          ["tool-call", "tool_use", "function_call", "custom_tool_call"].includes(typeof type === "string" ? type : "") ||
+          key === "tool_calls" || key === "function_call"
+        ) bucket = "toolInput"
         // 返回片段按自己的身份归下一轮输入，即使外层协议角色不是 tool。
-        if (["tool-result", "tool_result", "function_call_output"].includes(typeof type === "string" ? type : "")) bucket = "toolOutput"
+        if (
+          ["tool-result", "tool_result", "function_call_output", "custom_tool_call_output"].includes(typeof type === "string" ? type : "")
+        ) bucket = "toolOutput"
         // 签名或加密的 reasoning 结构也属于实际载荷，不能只计可见思考正文。
         if (["reasoning", "thinking", "redacted_thinking", "reasoning_text"].includes(typeof type === "string" ? type : "") || key === "reasoning_content") bucket = "reasoning"
         // 附件只记录实际 JSON 字符，不再次解码 base64 或套用客户端视觉 token 启发式。

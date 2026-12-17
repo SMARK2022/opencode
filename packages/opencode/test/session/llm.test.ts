@@ -2146,6 +2146,186 @@ describe("session.llm.stream", () => {
   )
 
   it.instance(
+    "round trips Freeform through SDK with the current parameters, including stored history",
+    () =>
+      Effect.gen(function* () {
+        const resolved = yield* Provider.use.getModel(
+          ProviderV2.ID.openai,
+          ModelV2.ID.make("gpt-5.2"),
+        )
+        const sessionID = SessionID.make("ses_freeform")
+        const code = "return /\\bname\\b/.source"
+        const header = '// @options: { "timeout": 5000, "environmentID": "env_a" }'
+        const raw = header + "\n" + code
+        const item = {
+          id: "ctc_a",
+          call_id: "call_a",
+          type: "custom_tool_call",
+          name: "execute",
+          input: "",
+        }
+        const lookup = { type: "function_call", id: "fc_b", call_id: "call_b", name: "lookup", arguments: "" }
+        const bad = { ...item, id: "ctc_bad", call_id: "bad", input: "// @options: bad\nreturn 7" }
+        const query = '{"q":"native"}'
+        const chunks = [
+          { type: "response.created", response: { id: "resp_a" } },
+          { type: "response.output_item.added", output_index: 0, item },
+          { type: "response.output_item.added", output_index: 1, item: lookup },
+          { type: "response.function_call_arguments.delta", item_id: lookup.id, output_index: 1, delta: query },
+          {
+            type: "response.custom_tool_call_input.delta",
+            item_id: item.id,
+            output_index: 0,
+            delta: raw,
+          },
+          {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { ...item, status: "completed", input: raw },
+          },
+          { type: "response.output_item.done", output_index: 1,
+            item: { ...lookup, arguments: query, status: "completed" } },
+          { type: "response.output_item.added", output_index: 2, item: { ...bad, input: "" } },
+          { type: "response.output_item.done", output_index: 2, item: { ...bad, status: "completed" } },
+          {
+            type: "response.completed",
+            response: { id: "resp_a", usage: { input_tokens: 1, output_tokens: 1 } },
+          },
+        ]
+        const queries: unknown[] = []
+        const received: unknown[] = []
+        const execute = {
+          ...tool({
+            description: "Run JavaScript",
+            inputSchema: z.object({
+              code: z.string(),
+              timeout: z.number().int().positive().optional(),
+              environmentID: z.string().optional(),
+            }),
+            execute: async (args) => {
+              received.push(args)
+              return "ok"
+            },
+          }),
+          freeform: { type: "text", field: "code" },
+        }
+        const input: LLM.StreamInput = {
+          sessionID,
+          user: {
+            id: MessageID.make("msg_freeform"),
+            sessionID,
+            role: "user",
+            time: { created: 1 },
+            agent: "build",
+            model: { providerID: ProviderV2.ID.openai, modelID: resolved.id },
+          },
+          agent: { name: "build", mode: "primary", permission: [], options: {} },
+          model: { ...resolved, options: { freeform: ["text", "lark"], store: true } },
+          system: [],
+          messages: [{ role: "user", content: "hello" }],
+          tools: {
+            execute,
+            lookup: tool({
+              inputSchema: z.object({ q: z.string() }),
+              execute: async (args) => {
+                queries.push(args)
+                return "ok"
+              },
+            }),
+          },
+        }
+        const llm = yield* LLM.Service
+        const request = waitRequest("/responses", createEventResponse(chunks, true))
+        const events = yield* llm.stream(input).pipe(Stream.runCollect)
+        const { body } = yield* Effect.promise(() => request)
+        expect(body.tools).toMatchObject([
+          {
+            name: "execute",
+            type: "custom",
+            format: { type: "grammar", syntax: "lark" },
+            description: expect.stringMatching(/\/\/ @options:[\s\S]*no code fence/),
+          },
+          { name: "lookup", type: "function" },
+        ])
+        expect(body).not.toHaveProperty("freeform")
+        const call = [...events].find((event) => event.type === "tool-call")
+        if (!call) throw new Error("missing tool call")
+        const args = { code, timeout: 5000, environmentID: "env_a" }
+        expect(call.input).toEqual(args)
+        expect(received).toEqual([args])
+        expect(queries).toEqual([{ q: "native" }])
+        expect(call.providerMetadata?.openai).toMatchObject({ custom: true, header })
+        const preview = [...events]
+          .flatMap((e) => (e.type === "tool-input-delta" && e.id === call.id ? [e.text] : []))
+          .join("")
+        expect(JSON.parse(preview)).toEqual({ code: raw })
+        const result: ModelMessage = {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: call.id,
+              toolName: "execute",
+              output: { type: "text", value: "ok" },
+            },
+          ],
+        }
+        for (const active of [true, false]) {
+          const next = waitRequest(
+            "/responses",
+            createEventResponse([chunks[0], chunks.at(-1)], true),
+          )
+          yield* llm
+            .stream({
+              ...input,
+              tools: active ? input.tools : {},
+              messages: [
+                {
+                  role: "assistant",
+                  content: [
+                    {
+                      type: "tool-call",
+                      toolCallId: call.id,
+                      toolName: "execute",
+                      input: { ...args, code: "return 2" },
+                      providerOptions: { openai: { itemId: "ctc_a", custom: true, header } },
+                    },
+                  ],
+                },
+                result,
+              ],
+            })
+            .pipe(Stream.runDrain)
+          const capture = yield* Effect.promise(() => next)
+          expect(capture.body.input).toContainEqual(
+            active
+              ? {
+                  type: "custom_tool_call",
+                  name: "execute",
+                  call_id: call.id,
+                  input: header + "\nreturn 2",
+                }
+              : {
+                  type: "function_call",
+                  name: "execute",
+                  call_id: call.id,
+                  arguments: JSON.stringify({ ...args, code: "return 2" }),
+                },
+          )
+          expect(capture.body.input).toContainEqual({
+            type: active ? "custom_tool_call_output" : "function_call_output",
+            call_id: call.id,
+            output: "ok",
+          })
+        }
+      }),
+    {
+      config: () =>
+        openAIConfig(loadFixture("openai", "gpt-5.2").model, state.server?.url.origin ?? ""),
+    },
+  )
+
+  it.instance(
     "streams OpenAI through native runtime when opted in",
     () =>
       Effect.gen(function* () {

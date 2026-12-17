@@ -171,8 +171,13 @@ export namespace ModelDefaults {
 export const ModelToolSchemaCompatibility = Schema.Literals(["gemini", "moonshot"])
 export type ModelToolSchemaCompatibility = Schema.Schema.Type<typeof ModelToolSchemaCompatibility>
 
+export const FreeformFormats = Schema.Array(
+  Schema.Literals(["text", "lark", "regex"]),
+)
+
 export class ModelCompatibility extends Schema.Class<ModelCompatibility>("LLM.ModelCompatibility")({
   toolSchema: Schema.optional(ModelToolSchemaCompatibility),
+  freeform: Schema.optional(FreeformFormats),
 }) {}
 
 export namespace ModelCompatibility {

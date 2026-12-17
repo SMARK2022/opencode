@@ -248,6 +248,7 @@ export const CodeModeTool = Tool.define(
       description: `${CodeMode.description}
 State: reuse the returned environmentID to inspect or continue saved variables, functions and closures; omit it for a fresh environment. Schema-less MCP object/array JSON text becomes data; use String(value) for its original text.`,
       parameters: Parameters,
+      freeform: { type: "text", field: "code" },
       execute: withEnvironment(function* (params, ctx, lease, host) {
         // 只去除完整且唯一的 JS/TS 外层围栏；混合文本、内层围栏及其它标签仍交给原编译器。
         const fenced = params.code

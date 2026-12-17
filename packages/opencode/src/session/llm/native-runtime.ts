@@ -16,12 +16,12 @@ import {
   ToolFailure,
   ToolRuntime,
   TransportReason,
-  toDefinitions,
   type JsonSchema,
   type LLMEvent,
 } from "@opencode-ai/llm"
 import type { LLMClientShape } from "@opencode-ai/llm/route"
 import { LLMNative } from "./native-request"
+import { FreeformTools } from "./freeform"
 import { isOpenaiOauthByModelNpm } from "@/provider/alias"
 
 export type RuntimeStatus =
@@ -98,12 +98,19 @@ export function stream(input: StreamInput): StreamResult {
   // OpenAI's official wire field names, so this is identity, not translation
   // — if a field ever needs to differ between the two surfaces, the
   // translation belongs here, not split across both packages.
-  const tools = nativeTools(input.tools, input)
+  const entries = Object.entries(input.tools).map(([name, item]) => [
+    name,
+    { ...item, inputSchema: asSchema(item.inputSchema) },
+  ] as const)
+  const tools = nativeTools(Object.fromEntries(entries), input)
   // 与 SDK 的最终发送策略一致，配置 UA 在插件合并之后落实且不产生大小写重复头。
   const headers = new Headers({ ...Provider.requestHeaders(input.provider.options), ...input.headers })
   const userAgent = Provider.requestUserAgent(input.provider.options)
   if (userAgent) headers.set("User-Agent", userAgent)
   const request = LLMNative.request({
+    // 仅广告过滤后的定义，内部 repair 仍使用完整执行表。
+    tools: Object.fromEntries(entries.filter(([name]) => name !== "invalid")),
+    freeform: FreeformTools.selected(input.model, input.provider, input.auth),
     model: input.model,
     apiKey: current.apiKey,
     baseURL: current.baseURL,
@@ -120,9 +127,6 @@ export function stream(input: StreamInput): StreamResult {
   // 估算和唯一 stream 共享最终工具定义，不重建权限或 Schema。
   const chunkTimeout = input.provider.options.chunkTimeout
   const advertised = LLMRequest.update(request, {
-    // 内部repair保留执行注册，但与SDK的activeTools一致，不向模型广告invalid。
-    tools: [...request.tools, ...toDefinitions(tools).filter((tool) => tool.name !== "invalid")],
-    // 运输选项留在HTTP合同，原headers/body/query不能因增加期限而被覆盖。
     http: HttpOptions.make({ ...request.http,
       chunkTimeout: chunkTimeout === false || typeof chunkTimeout === "number" ? chunkTimeout : undefined }),
   })

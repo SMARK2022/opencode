@@ -24,6 +24,7 @@ import { OpenAIOptions } from "./utils/openai-options"
 import { Lifecycle } from "./utils/lifecycle"
 import { ToolSchemaProjection } from "./utils/tool-schema"
 import { ToolStream } from "./utils/tool-stream"
+import { OpenAIFreeform } from "./openai-freeform"
 
 const ADAPTER = "openai-responses"
 export const DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -88,6 +89,17 @@ const OpenAIResponsesInputItem = Schema.Union([
     arguments: Schema.String,
   }),
   Schema.Struct({
+    type: Schema.tag("custom_tool_call"),
+    call_id: Schema.String,
+    name: Schema.String,
+    input: Schema.String,
+  }),
+  Schema.Struct({
+    type: Schema.tag("custom_tool_call_output"),
+    call_id: Schema.String,
+    output: OpenAIResponsesFunctionCallOutput,
+  }),
+  Schema.Struct({
     type: Schema.tag("function_call_output"),
     call_id: Schema.String,
     output: OpenAIResponsesFunctionCallOutput,
@@ -105,18 +117,30 @@ type OpenAIResponsesReasoningInput = {
 }
 type OpenAIResponsesReasoningReplay = Omit<OpenAIResponsesReasoningInput, "id">
 
-const OpenAIResponsesTool = Schema.Struct({
-  type: Schema.tag("function"),
-  name: Schema.String,
-  description: Schema.String,
-  parameters: JsonObject,
-  strict: Schema.optional(Schema.Boolean),
-})
+const OpenAIResponsesTool = Schema.Union([
+  Schema.Struct({
+    type: Schema.tag("function"),
+    name: Schema.String,
+    description: Schema.String,
+    parameters: JsonObject,
+    strict: Schema.optional(Schema.Boolean),
+  }),
+  Schema.Struct({
+    type: Schema.tag("custom"),
+    name: Schema.String,
+    description: Schema.String,
+    format: Schema.Union([
+      Schema.Struct({ type: Schema.tag("text") }),
+      Schema.Struct({ type: Schema.tag("grammar"), syntax: Schema.Literals(["regex", "lark"]), definition: Schema.String }),
+    ]),
+  }),
+])
 type OpenAIResponsesTool = Schema.Schema.Type<typeof OpenAIResponsesTool>
 
 const OpenAIResponsesToolChoice = Schema.Union([
   Schema.Literals(["auto", "none", "required"]),
   Schema.Struct({ type: Schema.tag("function"), name: Schema.String }),
+  Schema.Struct({ type: Schema.tag("custom"), name: Schema.String }),
 ])
 
 // Fields shared between the HTTP body and the WebSocket `response.create`
@@ -182,6 +206,7 @@ const OpenAIResponsesStreamItem = Schema.Struct({
   call_id: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   arguments: Schema.optional(Schema.String),
+  input: Schema.optional(Schema.String),
   // Hosted (provider-executed) tool fields. Each hosted tool item carries its
   // own subset of these — we capture them generically so we can surface the
   // call's typed input portion and round-trip the full result payload without
@@ -213,6 +238,7 @@ const OpenAIResponsesErrorPayload = Schema.Struct({
 
 const OpenAIResponsesEvent = Schema.Struct({
   type: Schema.String,
+  input: Schema.optional(Schema.String),
   delta: Schema.optional(Schema.String),
   item_id: Schema.optional(Schema.String),
   summary_index: Schema.optional(Schema.Number),
@@ -236,6 +262,9 @@ const OpenAIResponsesEvent = Schema.Struct({
 type OpenAIResponsesEvent = Schema.Schema.Type<typeof OpenAIResponsesEvent>
 
 interface ParserState {
+  readonly custom: Customs
+  // 缺键表示仅有分片，字符串（包括空串）是 input.done 的终值，null 表示已结算。
+  readonly finalInput: Map<string, string | null>
   readonly tools: ToolStream.State<string>
   readonly hasFunctionCall: boolean
   readonly lifecycle: Lifecycle.State
@@ -267,19 +296,37 @@ const lowerTool = (tool: ToolDefinition, inputSchema: JsonSchema): OpenAIRespons
   strict: false,
 })
 
-const lowerToolChoice = (toolChoice: NonNullable<LLMRequest["toolChoice"]>) =>
+const customTools = (request: LLMRequest) => {
+  const entries = new Map<string, OpenAIFreeform.Custom>()
+  for (const tool of request.tools) {
+    const entry = OpenAIFreeform.resolve(tool, request.model.compatibility?.freeform)
+    if (entry) entries.set(tool.name, entry)
+  }
+  return entries
+}
+
+type Customs = ReturnType<typeof customTools>
+
+const lowerToolChoice = (toolChoice: NonNullable<LLMRequest["toolChoice"]>, custom: Customs) =>
   ProviderShared.matchToolChoice("OpenAI Responses", toolChoice, {
     auto: () => "auto" as const,
     none: () => "none" as const,
     required: () => "required" as const,
-    tool: (name) => ({ type: "function" as const, name }),
+    tool: (name) => ({ type: custom.has(name) ? "custom" as const : "function" as const, name }),
   })
 
-const lowerToolCall = (part: ToolCallPart): OpenAIResponsesInputItem => ({
-  type: "function_call",
-  call_id: part.id,
-  name: part.name,
-  arguments: ProviderShared.encodeJson(part.input),
+const lowerToolCall = (part: ToolCallPart, custom: Customs): OpenAIResponsesInputItem => {
+  const entry = custom.get(part.name)
+  const call = { call_id: part.id, name: part.name }
+  if (!entry) return { ...call, type: "function_call", arguments: ProviderShared.encodeJson(part.input) }
+  const input = OpenAIFreeform.toRaw(entry, part.input, part.providerMetadata?.openai?.header)
+  return { ...call, type: "custom_tool_call", input }
+}
+
+const lowerToolResult = Effect.fn("OpenAIResponses.lowerToolResult")(function* (part: ToolResultPart, custom: Customs) {
+  const output = yield* lowerToolResultOutput(part)
+  const type = custom.has(part.name) ? "custom_tool_call_output" as const : "function_call_output" as const
+  return { type, call_id: part.id, output }
 })
 
 const lowerReasoning = (part: ReasoningPart): OpenAIResponsesReasoningInput | undefined => {
@@ -347,7 +394,7 @@ const lowerToolResultOutput = Effect.fn("OpenAIResponses.lowerToolResultOutput")
   return yield* Effect.forEach(content, lowerToolResultContentItem)
 })
 
-const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (request: LLMRequest) {
+const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (request: LLMRequest, custom: Customs) {
   const system: OpenAIResponsesInputItem[] =
     request.system.length === 0 ? [] : [{ role: "system", content: ProviderShared.joinText(request.system) }]
   const input: OpenAIResponsesInputItem[] = [...system]
@@ -426,7 +473,7 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
         if (part.type === "tool-call") {
           flushText()
           if (part.providerExecuted === true) continue
-          input.push(lowerToolCall(part))
+          input.push(lowerToolCall(part, custom))
           continue
         }
         if (part.type === "tool-result" && part.providerExecuted === true) {
@@ -451,11 +498,7 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
     for (const part of message.content) {
       if (!ProviderShared.supportsContent(part, ["tool-result"]))
         return yield* ProviderShared.unsupportedContent("OpenAI Responses", "tool", ["tool-result"])
-      input.push({
-        type: "function_call_output",
-        call_id: part.id,
-        output: yield* lowerToolResultOutput(part),
-      })
+      input.push(yield* lowerToolResult(part, custom))
     }
   }
 
@@ -498,16 +541,19 @@ const fromRequest = Effect.fn("OpenAIResponses.fromRequest")(function* (request:
   const generation = request.generation
   const options = yield* lowerOptions(request)
   const toolSchemaCompatibility = request.model.compatibility?.toolSchema
+  const custom = customTools(request)
   return {
     model: request.model.id,
-    input: yield* lowerMessages(request),
+    input: yield* lowerMessages(request, custom),
     tools:
       request.tools.length === 0
         ? undefined
-        : request.tools.map((tool) =>
-            lowerTool(tool, ToolSchemaProjection.modelCompatibility(tool.inputSchema, toolSchemaCompatibility)),
-          ),
-    tool_choice: request.toolChoice ? yield* lowerToolChoice(request.toolChoice) : undefined,
+        : request.tools.map((tool): OpenAIResponsesTool => {
+            const entry = custom.get(tool.name)
+            if (entry) return { type: "custom", ...OpenAIFreeform.args(tool, entry) }
+            return lowerTool(tool, ToolSchemaProjection.modelCompatibility(tool.inputSchema, toolSchemaCompatibility))
+          }),
+    tool_choice: request.toolChoice ? yield* lowerToolChoice(request.toolChoice, custom) : undefined,
     stream: true as const,
     max_output_tokens: generation?.maxTokens,
     temperature: generation?.temperature,
@@ -672,9 +718,12 @@ const reasoningMetadata = (item: OpenAIResponsesStreamItem & { id: string }) =>
 // short-circuits when the entry already exists, and higher-index handlers
 // fold against the same entry. Behaviour for out-of-order events is
 // best-effort, not guaranteed.
+const localCalls = ["function_call", "custom_tool_call"]
+
 const onOutputItemAdded = (state: ParserState, event: OpenAIResponsesEvent): StepResult => {
   const item = event.item
-  if (item && isReasoningItem(item)) {
+  if (!item?.id) return [state, NO_EVENTS]
+  if (isReasoningItem(item)) {
     const events: LLMEvent[] = []
     return [
       {
@@ -688,24 +737,18 @@ const onOutputItemAdded = (state: ParserState, event: OpenAIResponsesEvent): Ste
       events,
     ]
   }
-  if (item?.type !== "function_call" || !item.id) return [state, NO_EVENTS]
-  const providerMetadata = openaiMetadata({ itemId: item.id })
+  if (!localCalls.includes(item.type)) return [state, NO_EVENTS]
+  const name = item.name ?? ""
+  const id = item.call_id ?? item.id
+  const entry = item.type === "custom_tool_call" ? state.custom.get(name) : undefined
+  const providerMetadata = openaiMetadata(entry ? { itemId: item.id, custom: true } : { itemId: item.id })
+  const input = entry ? item.input : item.arguments
   const events: LLMEvent[] = []
   const lifecycle = Lifecycle.stepStart(state.lifecycle, events)
-  return [
-    {
-      ...state,
-      lifecycle,
-      hasFunctionCall: state.hasFunctionCall,
-      tools: ToolStream.start(state.tools, item.id, {
-        id: item.call_id ?? item.id,
-        name: item.name ?? "",
-        input: item.arguments ?? "",
-        providerMetadata,
-      }),
-    },
-    [...events, LLMEvent.toolInputStart({ id: item.call_id ?? item.id, name: item.name ?? "", providerMetadata })],
-  ]
+  const tools = ToolStream.start(state.tools, item.id, { id, name, input, providerMetadata })
+  events.push(LLMEvent.toolInputStart({ id, name, providerMetadata }))
+  if (entry) events.push(LLMEvent.toolInputDelta({ id, name, text: OpenAIFreeform.streamStart(entry, input) }))
+  return [{ ...state, lifecycle, tools }, events]
 }
 
 const onReasoningSummaryPartAdded = (state: ParserState, event: OpenAIResponsesEvent): StepResult => {
@@ -820,8 +863,41 @@ const onFunctionCallArgumentsDelta = Effect.fn("OpenAIResponses.onFunctionCallAr
   if (ToolStream.isError(result)) return yield* result
   const events: LLMEvent[] = []
   const lifecycle = result.events.length ? Lifecycle.stepStart(state.lifecycle, events) : state.lifecycle
-  events.push(...result.events)
+  events.push(...result.events.map((part) =>
+    event.type === "response.custom_tool_call_input.delta" && part.type === "tool-input-delta"
+      ? LLMEvent.toolInputDelta({ ...part, text: OpenAIFreeform.streamDelta(part.text) })
+      : part,
+  ))
   return [{ ...state, lifecycle, tools: result.tools }, events] satisfies StepResult
+})
+
+const settleTool = Effect.fn("OpenAIResponses.settleTool")(function* (
+  state: ParserState,
+  key: string,
+  id: string,
+  name: string,
+  item: OpenAIResponsesStreamItem,
+) {
+  const pending = state.tools[key]
+  const events: LLMEvent[] = []
+  const lifecycle = Lifecycle.stepStart(state.lifecycle, events)
+  let tool = pending ?? { id, name, input: "" }
+  const streamed = tool.input || undefined
+  let input = item.arguments ?? tool.input
+  if (item.type === "custom_tool_call") {
+    const entry = state.custom.get(name)
+    const raw = item.input ?? streamed
+    if (!entry || raw === undefined)
+      return yield* ProviderShared.eventError(ADAPTER, "Invalid custom tool call: " + name)
+    const parsed = OpenAIFreeform.parse(entry, raw)
+    if (raw === streamed) events.push(LLMEvent.toolInputDelta({ id, name, text: OpenAIFreeform.STREAM_END }))
+    input = parsed.input
+    tool = { ...tool, providerMetadata: openaiMetadata({ itemId: key, custom: true, header: parsed.header }) }
+  }
+  const tools = ToolStream.start(state.tools, key, tool)
+  const result = yield* ToolStream.finishWithInput(ADAPTER, tools, key, input)
+  events.push(...(result.events ?? []))
+  return [{ ...state, lifecycle, hasFunctionCall: true, tools: result.tools }, events] satisfies StepResult
 })
 
 const onOutputItemDone = Effect.fn("OpenAIResponses.onOutputItemDone")(function* (
@@ -830,29 +906,17 @@ const onOutputItemDone = Effect.fn("OpenAIResponses.onOutputItemDone")(function*
 ) {
   const item = event.item
   if (!item) return [state, NO_EVENTS] satisfies StepResult
-
-  if (item.type === "function_call") {
-    if (!item.id || !item.call_id || !item.name) return [state, NO_EVENTS] satisfies StepResult
-    const tools = state.tools[item.id]
-      ? state.tools
-      : ToolStream.start(state.tools, item.id, { id: item.call_id, name: item.name })
-    const result =
-      item.arguments === undefined
-        ? yield* ToolStream.finish(ADAPTER, tools, item.id)
-        : yield* ToolStream.finishWithInput(ADAPTER, tools, item.id, item.arguments)
-    const events: LLMEvent[] = []
-    const resultEvents = result.events ?? []
-    const lifecycle = resultEvents.length ? Lifecycle.stepStart(state.lifecycle, events) : state.lifecycle
-    events.push(...resultEvents)
-    return [
-      {
-        ...state,
-        lifecycle,
-        hasFunctionCall: resultEvents.some(LLMEvent.is.toolCall) ? true : state.hasFunctionCall,
-        tools: result.tools,
-      },
-      events,
-    ] satisfies StepResult
+  if (localCalls.includes(item.type)) {
+    if (!item.id) return [state, NO_EVENTS] satisfies StepResult
+    const final = state.finalInput.get(item.id)
+    if (final === null) return [state, NO_EVENTS] satisfies StepResult
+    if (item.type === "custom_tool_call") {
+      // 取消帧可能省略调用名称，先关闭该项，避免 completed 再执行残留片段。
+      state.finalInput.set(item.id, null)
+      if (item.status && item.status !== "completed") return [state, NO_EVENTS] satisfies StepResult
+    }
+    if (!item.call_id || !item.name) return [state, NO_EVENTS] satisfies StepResult
+    return yield* settleTool(state, item.id, item.call_id, item.name, { ...item, input: item.input ?? final })
   }
 
   if (isHostedToolItem(item)) {
@@ -939,14 +1003,54 @@ const onError = (state: ParserState, event: OpenAIResponsesEvent): StepResult =>
   [providerError(event, "OpenAI Responses stream error")],
 ]
 
+const completedItems = Effect.fn("OpenAIResponses.completedItems")(function* (output: unknown) {
+  const items: OpenAIResponsesStreamItem[] = []
+  if (!Array.isArray(output)) return items
+  for (const item of output) {
+    if (!ProviderShared.isRecord(item) || item.type !== "custom_tool_call") continue
+    if (!Schema.is(OpenAIResponsesStreamItem)(item) || !item.id || !item.call_id || !item.name)
+      return yield* ProviderShared.eventError(ADAPTER, "Invalid completed custom tool item")
+    items.push(item)
+  }
+  return items
+})
+
+const onCompleted = Effect.fn("OpenAIResponses.onCompleted")(function* (
+  state: ParserState,
+  event: OpenAIResponsesEvent,
+) {
+  const events: LLMEvent[] = []
+  const items = yield* completedItems(event.response?.output)
+  // 只有 completed 才能补齐无 done 的调用，先处理权威 output，再收尾只给分片的项。
+  for (const [id, tool] of Object.entries(state.tools)) {
+    if (tool?.providerMetadata?.openai?.custom === true && (tool.input || state.finalInput.has(id)))
+      items.push({ type: "custom_tool_call", id, call_id: tool.id, name: tool.name })
+  }
+  let current = state
+  for (const item of items) {
+    const [next, emitted] = yield* onOutputItemDone(current, { type: "response.output_item.done", item })
+    current = next
+    events.push(...emitted)
+  }
+  const [final, finish] = onResponseFinish(current, event)
+  return [final, [...events, ...finish]] satisfies StepResult
+})
+
+const onCustomInputDone = (state: ParserState, event: OpenAIResponsesEvent) => {
+  const key = event.item_id
+  if (!key || event.input === undefined)
+    return Effect.fail(ProviderShared.eventError(ADAPTER, "Missing completed custom tool input"))
+  if (state.tools[key] && state.finalInput.get(key) !== null) state.finalInput.set(key, event.input)
+  return Effect.succeed<StepResult>([state, NO_EVENTS])
+}
+
 const step = (state: ParserState, event: OpenAIResponsesEvent) => {
   if (event.type === "response.output_text.delta") return Effect.succeed(onOutputTextDelta(state, event))
-  if (
-    event.type === "response.reasoning_text.delta" ||
-    event.type === "response.reasoning_summary.delta" ||
-    event.type === "response.reasoning_summary_text.delta"
-  )
-    return Effect.succeed(onReasoningDelta(state, event))
+  if ([
+    "response.reasoning_text.delta",
+    "response.reasoning_summary.delta",
+    "response.reasoning_summary_text.delta",
+  ].includes(event.type)) return Effect.succeed(onReasoningDelta(state, event))
   if (
     event.type === "response.reasoning_text.done" ||
     event.type === "response.reasoning_summary.done" ||
@@ -958,10 +1062,12 @@ const step = (state: ParserState, event: OpenAIResponsesEvent) => {
   if (event.type === "response.reasoning_summary_part.done")
     return Effect.succeed(onReasoningSummaryPartDone(state, event))
   if (event.type === "response.output_item.added") return Effect.succeed(onOutputItemAdded(state, event))
-  if (event.type === "response.function_call_arguments.delta") return onFunctionCallArgumentsDelta(state, event)
+  if (["response.function_call_arguments.delta", "response.custom_tool_call_input.delta"].includes(event.type))
+    return onFunctionCallArgumentsDelta(state, event)
+  if (event.type === "response.custom_tool_call_input.done") return onCustomInputDone(state, event)
   if (event.type === "response.output_item.done") return onOutputItemDone(state, event)
-  if (event.type === "response.completed" || event.type === "response.incomplete")
-    return Effect.succeed(onResponseFinish(state, event))
+  if (event.type === "response.completed") return onCompleted(state, event)
+  if (event.type === "response.incomplete") return Effect.succeed(onResponseFinish(state, event))
   if (event.type === "response.failed") return Effect.succeed(onResponseFailed(state, event))
   if (event.type === "error") return Effect.succeed(onError(state, event))
   return Effect.succeed<StepResult>([state, NO_EVENTS])
@@ -984,6 +1090,8 @@ export const protocol = Protocol.make({
   stream: {
     event: Protocol.jsonEvent(OpenAIResponsesEvent),
     initial: (request) => ({
+      custom: customTools(request),
+      finalInput: new Map<string, string | null>(),
       hasFunctionCall: false,
       tools: ToolStream.empty<string>(),
       lifecycle: Lifecycle.initial(),

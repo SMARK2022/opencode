@@ -664,6 +664,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     tools[item.id] = tool({
       description: item.description,
       inputSchema: jsonSchema(schema),
+      ...(item.freeform && { freeform: item.freeform }),
       execute: async (args, options) => {
         const { program, ...result } = await invoke(item, args, options)
         return result

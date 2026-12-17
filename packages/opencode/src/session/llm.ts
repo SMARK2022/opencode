@@ -31,6 +31,7 @@ import * as OtelTracer from "@effect/opentelemetry/Tracer"
 import { LLMAISDK } from "./llm/ai-sdk"
 import { LLMNativeRuntime } from "./llm/native-runtime"
 import { LLMRequestPrep } from "./llm/request"
+import { FreeformTools } from "./llm/freeform"
 import type { Token } from "@opencode-ai/core/util/token"
 
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
@@ -317,6 +318,11 @@ const live: Layer.Layer<
       })
       // Default runtime path: AI SDK owns provider execution and tool dispatch;
       // LLMAISDK.toLLMEvents below normalizes fullStream parts for the processor.
+      const wire = FreeformTools.adapter(
+        prepared.tools,
+        FreeformTools.selected(input.model, item, info),
+        language.provider,
+      )
       return {
         type: "ai-sdk" as const,
         result: streamText({
@@ -380,6 +386,10 @@ const live: Layer.Layer<
             middleware: [
               {
                 specificationVersion: "v3" as const,
+                async wrapStream({ doStream }) {
+                  const result = await doStream()
+                  return { ...result, stream: wire.stream(result.stream) }
+                },
                 async transformParams(args) {
                   if (args.type === "stream") {
                     // @ts-expect-error
@@ -388,6 +398,9 @@ const live: Layer.Layer<
                       input.model,
                       prepared.messageTransformOptions,
                     )
+                  }
+                  if (args.type === "stream") {
+                    wire.prepare(args.params)
                   }
                   if (args.type === "stream" && input.onRequestPrepared) {
                     // middleware 此处已得到 SDK 的 JSON Schema 工具与变换后消息。

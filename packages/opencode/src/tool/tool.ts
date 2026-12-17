@@ -1,3 +1,4 @@
+import type { Freeform } from "@opencode-ai/llm"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Effect, Schema } from "effect"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -76,6 +77,7 @@ export interface Def<
   parameters: Parameters
   // 原 decoder 的来源独立于插件可改的展示 schema；不向启动路径引入解释器依赖。
   readonly runtimeParameters?: Parameters
+  readonly freeform?: Freeform
   jsonSchema?: JSONSchema7
   // 程序值的同一声明服务目录和解码；输入校验仍由 parameters 独立拥有。
   output?: Schema.Decoder<unknown> | JSONSchema7

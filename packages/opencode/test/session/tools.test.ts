@@ -95,6 +95,13 @@ const layer = Layer.mergeAll(
                 }
               }),
           } satisfies Tool.Def,
+          {
+            id: "script",
+            description: "Run script",
+            parameters: Schema.Struct({ code: Schema.String }),
+            freeform: { type: "text" },
+            execute: () => Effect.die("unused"),
+          } satisfies Tool.Def,
         ]),
     }),
   ),
@@ -164,6 +171,8 @@ it.effect("preserves running tool start time across metadata updates", () =>
       goalSvc: { get: () => Effect.succeed(null), set: () => Effect.succeed(null), clear: () => Effect.succeed(false), accountUsage: () => Effect.void } as never,
       promptOps: {} as never,
     })
+    expect(tools.tools.script).toMatchObject({ freeform: { type: "text" } })
+    expect(tools.tools.timing).not.toHaveProperty("freeform")
     const execute = tools.tools.timing.execute
     if (!execute) throw new Error("timing tool is missing execute")
 

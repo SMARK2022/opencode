@@ -223,6 +223,24 @@ describe("tool.registry", () => {
     }),
   )
 
+  withCodeMode.instance("declares Freeform only on the selected native tools", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agents = yield* Agent.Service
+      const tools = yield* registry.tools({
+        providerID: ProviderV2.ID.make("openai"),
+        modelID: ModelV2.ID.make("gpt-5.4"),
+        agent: yield* agents.defaultInfo(),
+      })
+      expect(tools.find((tool) => tool.id === "execute")?.freeform).toEqual({ type: "text", field: "code" })
+      expect(tools.find((tool) => tool.id === "apply_patch")?.freeform).toMatchObject({
+        type: "lark",
+        grammar: expect.stringContaining("*** Begin Patch"),
+      })
+      expect(tools.find((tool) => tool.id === "read")?.freeform).toBeUndefined()
+    }),
+  )
+
   withCodeMode.instance("exposes a base execute definition before session catalog resolution", () =>
     Effect.gen(function* () {
       const registry = yield* ToolRegistry.Service

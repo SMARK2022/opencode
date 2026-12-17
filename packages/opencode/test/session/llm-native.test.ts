@@ -7,6 +7,7 @@ import { TestClock } from "effect/testing"
 import { FetchHttpClient } from "effect/unstable/http"
 import { LLMNative } from "@/session/llm/native-request"
 import { LLMNativeRuntime } from "@/session/llm/native-runtime"
+import { FreeformTools } from "@/session/llm/freeform"
 import type { Provider } from "@/provider/provider"
 import { ProviderTransform } from "@/provider/transform"
 
@@ -82,6 +83,42 @@ const it = testEffect(
     ),
   ),
 )
+
+test("selects Freeform for known Responses models and respects local route overrides", () => {
+  const model = { ...baseModel, api: { ...baseModel.api, id: "gpt-6.3-astra" } }
+  const proxy = { ...providerInfo, options: { baseURL: "https://proxy.test/v1" } }
+  const oauth = {
+    type: "oauth",
+    access: "fixture",
+    refresh: "fixture",
+    expires: 0,
+  } as const
+  expect(FreeformTools.selected(model, providerInfo, undefined)).toContain("lark")
+  expect(FreeformTools.selected(model, providerInfo, oauth)).toContain("text")
+  expect(FreeformTools.selected(baseModel, providerInfo, undefined)).toEqual([])
+  expect(FreeformTools.selected(model, proxy, undefined)).toEqual([])
+  expect(
+    FreeformTools.selected(
+      { ...model, options: { freeform: ["text"] } },
+      proxy,
+      undefined,
+    ),
+  ).toEqual(["text"])
+  expect(
+    FreeformTools.selected(
+      { ...model, options: { freeform: [] } },
+      providerInfo,
+      oauth,
+    ),
+  ).toEqual([])
+  expect(
+    FreeformTools.selected(
+      { ...model, api: { ...model.api, npm: "@ai-sdk/openai-compatible" } },
+      providerInfo,
+      undefined,
+    ),
+  ).toEqual([])
+})
 
 function responsesStream(chunks: unknown[]) {
   return new Response(chunks.map((chunk) => `data: ${JSON.stringify(chunk)}`).join("\n\n") + "\n\n", {
@@ -801,6 +838,97 @@ describe("session.llm-native.request", () => {
         input: [{ type: "item_reference", id: "rs_1" }],
         store: true,
       },
+    }),
+  )
+
+  it.effect("dispatches Freeform through native OAuth with canonical arguments", () =>
+    Effect.gen(function* () {
+      const sent: unknown[] = []
+      const received: unknown[] = []
+      const fetcher = Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const request = input instanceof Request ? input : new Request(input, init)
+          sent.push(await request.clone().json())
+          return responsesStream([
+            {
+              type: "response.output_item.done",
+              item: {
+                id: "ctc_a",
+                call_id: "c",
+                type: "custom_tool_call",
+                name: "script",
+                input: "echo hi",
+              },
+            },
+            {
+              type: "response.completed",
+              response: { usage: { input_tokens: 1, output_tokens: 1 } },
+            },
+          ])
+        },
+        { preconnect: () => undefined },
+      ) satisfies typeof fetch
+      const script = {
+        description: "Script",
+        inputSchema: jsonSchema({
+          type: "object",
+          properties: { body: { type: "string" } },
+          required: ["body"],
+        }),
+        freeform: { type: "regex", pattern: "echo .*" },
+        execute: async (args: unknown) => {
+          received.push(args)
+          return { output: "ok" }
+        },
+      }
+      const llmClient = yield* LLMClient.Service
+      const native = LLMNativeRuntime.stream({
+        model: { ...baseModel, api: { ...baseModel.api, id: "gpt-6.3-astra" } },
+        provider: { ...providerInfo, options: { apiKey: OAUTH_DUMMY_KEY, fetch: fetcher } },
+        auth: { type: "oauth", refresh: "fixture", access: "fixture", expires: 0 },
+        llmClient,
+        messages: [{ role: "user", content: "hello" }],
+        tools: { script },
+        headers: {},
+        abort: new AbortController().signal,
+      })
+      if (native.type === "unsupported") throw new Error(native.reason)
+      const events = yield* native.stream.pipe(Stream.runCollect)
+      expect(sent).toMatchObject([
+        {
+          tools: [
+            {
+              type: "custom",
+              name: "script",
+              format: { type: "grammar", syntax: "regex", definition: "echo .*" },
+            },
+          ],
+        },
+      ])
+      expect(received).toEqual([{ body: "echo hi" }])
+      expect([...events].find((e) => e.type === "tool-call")).toMatchObject({
+        id: "c",
+        input: { body: "echo hi" },
+      })
+    }),
+  )
+
+  it.effect("prepares Freeform declarations directly from the native request tool set", () =>
+    Effect.gen(function* () {
+      const query = {
+        description: "Run SQL",
+        inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+        freeform: { type: "text" },
+      } as const
+      const request = LLMNative.request({
+        model: baseModel,
+        apiKey: "fixture",
+        freeform: ["text"],
+        tools: { execute: query },
+        messages: [{ role: "user", content: "example" }],
+      })
+      const prepared = yield* LLMClient.prepare(request)
+      expect(prepared.body).toMatchObject({ tools: [{ type: "custom", name: "execute", description: "Run SQL" }] })
     }),
   )
 

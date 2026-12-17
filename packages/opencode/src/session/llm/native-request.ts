@@ -1,5 +1,5 @@
 import type { JsonSchema, LLMRequest, ProviderMetadata } from "@opencode-ai/llm"
-import { LLM, Message, SystemPart, ToolCallPart, ToolDefinition, ToolResultPart } from "@opencode-ai/llm"
+import { LLM, Message, Model, type Freeform, SystemPart, ToolCallPart, ToolDefinition, ToolResultPart } from "@opencode-ai/llm"
 import {
   AmazonBedrock,
   Anthropic,
@@ -14,11 +14,13 @@ import type { Provider } from "@/provider/provider"
 import { isRecord } from "@/util/record"
 
 type ToolInput = {
+  readonly freeform?: Freeform
   readonly description?: string
   readonly inputSchema?: unknown
 }
 
 export type RequestInput = {
+  readonly freeform?: readonly Freeform["type"][]
   readonly model: Provider.Model
   readonly apiKey?: string
   readonly baseURL?: string
@@ -136,6 +138,7 @@ const tools = (input: Record<string, ToolInput> | undefined): ToolDefinition[] =
       name,
       description: item.description ?? "",
       inputSchema: schema(item.inputSchema),
+      freeform: item.freeform,
     }),
   )
 
@@ -189,8 +192,11 @@ export const request = (input: RequestInput) => {
   const converted = messages(input.messages)
   // This is the only native adapter boundary that should construct canonical
   // @opencode-ai/llm request objects from opencode's session/AI SDK-shaped data.
+  const selected = model(input, input.headers)
   return LLM.request({
-    model: model(input, input.headers),
+    model: input.freeform?.length
+      ? Model.update(selected, { compatibility: { freeform: input.freeform } })
+      : selected,
     system: [...(input.system ?? []).map(SystemPart.make), ...converted.system],
     messages: converted.messages,
     tools: tools(input.tools),

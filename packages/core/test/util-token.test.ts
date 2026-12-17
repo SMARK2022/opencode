@@ -204,6 +204,16 @@ test("learning consumes only twenty eligible samples and separates legacy media 
   expect(Token.estimateRequest({ instructions: "hello" }, samples)).toEqual(Token.estimateRequest({ instructions: "hello" }, samples))
 })
 
+test("counts Responses Freeform calls and their results as tool traffic", () => {
+  const body = { input: [
+    { type: "custom_tool_call", name: "execute", call_id: "call_a", input: "return 12" },
+    { type: "custom_tool_call_output", call_id: "call_a", output: "12" },
+  ] }
+  const messages = Token.estimateRequest(body, [], []).inputBreakdown?.messages
+  expect(messages?.toolInput).toBeGreaterThan(0)
+  expect(messages?.toolOutput).toBeGreaterThan(0)
+})
+
 test("Chat, Responses and SDK bodies use the same estimator without reparsing schemas", () => {
   for (const body of [
     { messages: [{ role: "developer", content: "system" }, { role: "user", content: "hello" }, { role: "assistant", tool_calls: [{ function: { name: "read", arguments: "{}" } }] }, { role: "tool", content: "done" }] },

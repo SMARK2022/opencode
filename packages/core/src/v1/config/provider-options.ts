@@ -52,6 +52,7 @@ const openai: Lowerer = {
   },
   request(options) {
     const result = snake(options)
+    delete result.freeform
     if (options.reasoningEffort !== undefined || options.reasoningSummary !== undefined) {
       result.reasoning = {
         ...(isRecord(result.reasoning) ? result.reasoning : {}),

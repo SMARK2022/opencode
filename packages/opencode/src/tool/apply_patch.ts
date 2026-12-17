@@ -1,4 +1,5 @@
 import * as path from "path"
+import GRAMMAR from "./patch-grammar.txt"
 import { Cause, Effect, Exit, Schema } from "effect"
 import type { InstanceContext } from "../project/instance-context"
 import * as Tool from "./tool"
@@ -567,6 +568,7 @@ export const ApplyPatchTool = Tool.define(
     return {
       description: DESCRIPTION,
       parameters: Parameters,
+      freeform: { type: "lark", grammar: GRAMMAR },
       output: Schema.Struct({ files: Schema.Array(Schema.Struct({ path: Schema.String,
         operation: Schema.Literals(["add", "update", "delete", "move"]), fromPath: Schema.optionalKey(Schema.String),
         patch: Schema.String, additions: Schema.Number, deletions: Schema.Number,

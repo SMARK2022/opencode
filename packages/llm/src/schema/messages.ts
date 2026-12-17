@@ -221,7 +221,25 @@ export namespace Message {
     make({ role: "tool", content: ["type" in result ? result : ToolResultPart.make(result)] })
 }
 
+const field = Schema.optionalKey(Schema.String)
+
+export const Freeform = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("text"), field }),
+  Schema.Struct({
+    type: Schema.Literal("regex"),
+    pattern: Schema.String,
+    field,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("lark"),
+    grammar: Schema.String,
+    field,
+  }),
+]).annotate({ identifier: "Tool.Freeform" })
+export type Freeform = typeof Freeform.Type
+
 export class ToolDefinition extends Schema.Class<ToolDefinition>("LLM.ToolDefinition")({
+  freeform: Schema.optional(Freeform),
   name: Schema.String,
   description: Schema.String,
   inputSchema: JsonSchema,
@@ -232,6 +250,19 @@ export class ToolDefinition extends Schema.Class<ToolDefinition>("LLM.ToolDefini
 }) {}
 
 export namespace ToolDefinition {
+  export function freeformField(schema: JsonSchema, freeform: Freeform) {
+    const props = schema.properties
+    if (!Schema.is(JsonSchema)(props)) return undefined
+    const name = freeform.field ?? (
+      Object.keys(props).length === 1 ? Object.keys(props)[0] : undefined
+    )
+    if (name === undefined) return undefined
+    const property = props[name]
+    if (!Schema.is(JsonSchema)(property) || property.type !== "string") return undefined
+    if (Array.isArray(schema.required) && schema.required.includes(name)) return name
+    return undefined
+  }
+
   export type Input = ToolDefinition | ConstructorParameters<typeof ToolDefinition>[0]
 
   /** Normalize tool definition input into the canonical `ToolDefinition` class. */

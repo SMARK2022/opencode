@@ -1,7 +1,7 @@
 import { describe, expect } from "bun:test"
 import { ConfigProvider, Effect, Layer, Stream } from "effect"
 import { Headers, HttpClientRequest } from "effect/unstable/http"
-import { LLM, LLMError, Message, Model, ToolCallPart, Usage } from "../../src"
+import { LLM, LLMError, Message, Model, ToolCallPart, ToolChoice, Usage } from "../../src"
 import { Auth, LLMClient, RequestExecutor, WebSocketExecutor } from "../../src/route"
 import * as Azure from "../../src/providers/azure"
 import * as OpenAI from "../../src/providers/openai"
@@ -42,6 +42,169 @@ const expectToolOutput = (body: OpenAIResponses.OpenAIResponsesBody): OpenAITool
 }
 
 describe("OpenAI Responses route", () => {
+  const runner = {
+    name: "run",
+    description: "Evaluate",
+    inputSchema: { type: "object", properties: { code: { type: "string" }, timeout: { type: "integer" } }, required: ["code"] },
+    freeform: { type: "text", field: "code" },
+  } as const
+  const rawModel = Model.update(model, { compatibility: { freeform: ["text", "lark", "regex"] } })
+
+  it.effect("prepares Freeform HTTP and WebSocket choices and paired history", () =>
+    Effect.gen(function* () {
+      for (const route of [model.route, OpenAIResponses.webSocketRoute.with({ auth: Auth.bearer("test") })]) {
+        const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(LLM.request({
+          model: Model.update(rawModel, { route }),
+          tools: [runner, { name: "read", description: "Read", inputSchema: { type: "object" } }],
+          toolChoice: ToolChoice.named("run"),
+          messages: [
+            Message.assistant([ToolCallPart.make({ id: "c", name: "run", input: { code: "ok", timeout: 2 },
+              providerMetadata: { openai: { itemId: "fc_a", header: '// @options: { "timeout": 2 }' } } })]),
+            Message.tool({ id: "c", name: "run", resultType: "text", result: "done" }),
+          ],
+        }))
+        expect(prepared.body.tools).toMatchObject([
+          { type: "custom", name: "run", format: { type: "grammar", syntax: "lark" } },
+          { type: "function", name: "read" },
+        ])
+        expect(prepared.body.tool_choice).toEqual({ type: "custom", name: "run" })
+        expect(prepared.body.input).toEqual([
+          { type: "custom_tool_call", call_id: "c", name: "run", input: '// @options: { "timeout": 2 }\nok' },
+          { type: "custom_tool_call_output", call_id: "c", output: "done" },
+        ])
+      }
+    }),
+  )
+
+  it.effect("decodes interleaved Freeform calls and uses authoritative final input", () =>
+    Effect.gen(function* () {
+      const item = { type: "custom_tool_call", name: "run", call_id: "c", id: "ctc_a" }
+      const header = '// @options: { "timeout": 3 }'
+      const body = sseEvents(
+        { type: "response.output_item.added", item },
+        { type: "response.custom_tool_call_input.delta", item_id: item.id, delta: "partial" },
+        { type: "response.output_item.done", item: { ...item, id: "ctc_b", call_id: "b", input: "other" } },
+        { type: "response.output_item.done", item: { ...item, input: header + "\nreturn 1" } },
+        { type: "response.completed", response: {} },
+      )
+      const result = yield* LLMClient.generate(LLM.request({ model: rawModel, tools: [runner], prompt: "hi" }))
+        .pipe(Effect.provide(fixedResponse(body)))
+      expect(result.events.filter(e => e.type === "tool-call")).toMatchObject([
+        { id: "b", name: "run", input: { code: "other" } },
+        { id: "c", name: "run", input: { code: "return 1", timeout: 3 }, providerMetadata: { openai: { header, custom: true } } },
+      ])
+      expect(result.events.at(-1)).toMatchObject({ type: "finish", reason: "tool-calls" })
+    }),
+  )
+
+  it.effect("settles pending and output-only Freeform items exactly once at successful completion", () =>
+    Effect.gen(function* () {
+      const item = { type: "custom_tool_call", name: "run", call_id: "c", id: "ctc_a" }
+      const done = { ...item, id: "ctc_b", call_id: "b", input: "other" }
+      const output = [done, { ...item, id: "ctc_d", call_id: "d", input: "last" }]
+      const body = sseEvents(
+        { type: "response.output_item.added", item },
+        { type: "response.custom_tool_call_input.delta", item_id: item.id, delta: '"hi"' },
+        { type: "response.output_item.done", item: done },
+        { type: "response.completed", response: { output } },
+      )
+      const result = yield* LLMClient.generate(LLM.request({ model: rawModel, tools: [runner], prompt: "hi" }))
+        .pipe(Effect.provide(fixedResponse(body)))
+      const calls = result.events.flatMap(e => e.type === "tool-call" ? [[e.id, e.input]] : [])
+      expect(calls).toEqual([["b", { code: "other" }], ["d", { code: "last" }], ["c", { code: '"hi"' }]])
+      const preview = result.events.flatMap(e => e.type === "tool-input-delta" && e.id === "c" ? [e.text] : [])
+      expect(JSON.parse(preview.join(""))).toEqual({ code: '"hi"' })
+    }),
+  )
+
+  it.effect("rejects malformed Freeform options without dispatching the body", () =>
+    Effect.gen(function* () {
+      const item = { type: "custom_tool_call", name: "run", call_id: "c", id: "ctc_a", input: "// @options: bad\nrun()" }
+      const body = sseEvents({ type: "response.output_item.done", item }, { type: "response.completed", response: {} })
+      const err = yield* LLMClient.generate(LLM.request({ model: rawModel, tools: [runner], prompt: "hi" }))
+        .pipe(Effect.provide(fixedResponse(body)), Effect.flip)
+      expect(err.reason._tag).toBe("InvalidProviderOutput")
+    }),
+  )
+
+  it.effect("settles Freeform only when the final item supplies valid text or the stream supplied it", () =>
+    Effect.gen(function* () {
+      const item = { type: "custom_tool_call", name: "run", id: "ctc_x", call_id: "c" }
+      const request = LLM.request({ model: rawModel, tools: [runner], prompt: "hi" })
+      const partial = [
+        { type: "response.output_item.added", item },
+        { type: "response.custom_tool_call_input.delta", item_id: item.id, delta: "draft" },
+      ]
+      const valid = sseEvents(...partial, { type: "response.completed", response: { output: [{ ...item, input: "final" }] } })
+      const result = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(valid)))
+      expect(result.events.find(e => e.type === "tool-call")).toMatchObject({ id: "c", input: { code: "final" } })
+      for (const body of [
+        sseEvents(...partial, { type: "response.completed", response: { output: [{ ...item, input: 1 }] } }),
+        sseEvents({ type: "response.output_item.done", item }, { type: "response.completed", response: {} }),
+        sseEvents(partial[0], { type: "response.output_item.done", item }, { type: "response.completed", response: {} }),
+      ]) {
+        const failure = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(body)), Effect.flip)
+        expect(failure.reason._tag).toBe("InvalidProviderOutput")
+      }
+    }),
+  )
+
+  it.effect("uses the complete Freeform input even when no output_item.done is sent", () =>
+    Effect.gen(function* () {
+      const item = { type: "custom_tool_call", name: "run", id: "ctc_y", call_id: "c" }
+      const body = sseEvents(
+        { type: "response.output_item.added", item },
+        { type: "response.custom_tool_call_input.delta", item_id: item.id, delta: "partial" },
+        { type: "response.custom_tool_call_input.done", item_id: item.id, input: "complete" },
+        { type: "response.completed", response: {} },
+      )
+      const result = yield* LLMClient.generate(LLM.request({ model: rawModel, tools: [runner], prompt: "hi" }))
+        .pipe(Effect.provide(fixedResponse(body)))
+      expect(result.events.filter(e => e.type === "tool-call")).toMatchObject([{ id: "c", input: { code: "complete" } }])
+    }),
+  )
+
+  it.effect("dispatches only completed Freeform work when siblings are incomplete or have no input", () =>
+    Effect.gen(function* () {
+      const item = { type: "custom_tool_call", name: "run", id: "ctc_1", call_id: "a" }
+      const body = sseEvents(
+        { type: "response.output_item.added", item },
+        { type: "response.custom_tool_call_input.delta", item_id: item.id, delta: "draft" },
+        { type: "response.output_item.done", item: { type: item.type, id: item.id, status: "incomplete" } },
+        { type: "response.output_item.added", item: { ...item, id: "ctc_2", call_id: "b" } },
+        { type: "response.output_item.added", item: { ...item, id: "ctc_3", call_id: "c" } },
+        { type: "response.custom_tool_call_input.delta", item_id: "ctc_3", delta: "draft" },
+        { type: "response.output_item.done", item: { type: item.type, id: "ctc_3", status: "completed" } },
+        { type: "response.completed", response: { output: [{ ...item, id: "ctc_4", call_id: "d", input: "ok" }] } },
+      )
+      const result = yield* LLMClient.generate(LLM.request({ model: rawModel, tools: [runner], prompt: "hi" }))
+        .pipe(Effect.provide(fixedResponse(body)))
+      expect(result.events.filter(e => e.type === "tool-call")).toMatchObject([{ id: "d", input: { code: "ok" } }])
+    }),
+  )
+
+  it.effect("preserves explicit empty Freeform input but never dispatches a missing body", () =>
+    Effect.gen(function* () {
+      const item = { type: "custom_tool_call", name: "run", id: "ctc_a", call_id: "a" }
+      const added = { type: "response.output_item.added", item }
+      const done = { type: "response.custom_tool_call_input.done", item_id: item.id, input: "" }
+      const complete = { type: "response.completed", response: {} }
+      const input = LLM.request({ model: rawModel, tools: [runner], prompt: "hi" })
+      for (const frames of [
+        [added, { type: "response.output_item.done", item: { ...item, input: "" } }],
+        [added, done],
+        [added, done, { type: "response.output_item.done", item }],
+        [added, { type: "response.custom_tool_call_input.delta", item_id: item.id, delta: "old" }, done],
+      ]) {
+        const result = yield* LLMClient.generate(input).pipe(Effect.provide(fixedResponse(sseEvents(...frames, complete))))
+        expect(result.events.filter(e => e.type === "tool-call")).toMatchObject([{ id: "a", input: { code: "" } }])
+        expect(result.events.at(-1)).toMatchObject({ type: "finish", reason: "tool-calls" })
+      }
+      const missing = yield* LLMClient.generate(input).pipe(Effect.provide(fixedResponse(sseEvents(added, complete))))
+      expect(missing.events.at(-1)).toMatchObject({ type: "finish", reason: "stop" })
+    }),
+  )
+
   it.effect("prepares OpenAI Responses target", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare(request)
