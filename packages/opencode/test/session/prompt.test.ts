@@ -65,6 +65,7 @@ import { Skill } from "../../src/skill"
 import { SystemPrompt } from "../../src/session/system"
 import { Shell } from "@opencode-ai/core/shell"
 import { Snapshot } from "../../src/snapshot"
+import { TaskTool } from "@/tool/task"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -4946,6 +4947,35 @@ noLLMServer.instance(
       if (override.info.role !== "user") throw new Error("expected user message")
       expect(override.info.model.variant).toBe("high")
 
+      const { assistant } = yield* seed(session.id)
+      const task = yield* (yield* TaskTool).init()
+      const ops = yield* prompt.taskOps()
+      const run = (options: { model?: string; task_id?: string }) =>
+        task.execute({ description: "inspect model", subagent_type: "general", prompt: "show selection", ...options }, {
+          sessionID: session.id,
+          messageID: assistant.id,
+          agent: "build",
+          abort: new AbortController().signal,
+          extra: {
+            promptOps: {
+              ...ops,
+              prompt: (input: SessionPrompt.PromptInput) => ops.prompt({ ...input, noReply: true }),
+            },
+          },
+          messages: [],
+          ask: () => Effect.void,
+          metadata: () => Effect.void,
+        })
+      for (const expected of [undefined, "default"]) {
+        const model = expected ? "test/test-model#default" : "test/test-model"
+        const child = (yield* run({ model })).metadata.sessionId
+        yield* run({ task_id: child })
+        const actual = (yield* sessions.messages({ sessionID: child })).flatMap(({ info }) =>
+          info.role === "user" ? [info.model.variant] : [])
+        expect(actual).toEqual([expected, expected])
+        expect((yield* sessions.get(child)).model?.variant).toBe("default")
+      }
+
       yield* sessions.remove(session.id)
     }),
   {
@@ -4958,12 +4988,13 @@ noLLMServer.instance(
           models: {
             "test-model": {
               ...cfg.provider.test.models["test-model"],
-              variants: { xhigh: {}, high: {} },
+              variants: { xhigh: {}, high: {}, default: { reasoningEffort: "low" } },
             },
           },
         },
       },
       agent: {
+        general: { model: "test/test-model", variant: "xhigh" },
         build: {
           model: "test/test-model",
           variant: "xhigh",

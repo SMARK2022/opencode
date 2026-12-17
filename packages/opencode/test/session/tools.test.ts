@@ -64,6 +64,8 @@ const fakeTruncate = Truncate.Service.of({
 } satisfies Truncate.Interface)
 
 const layer = Layer.mergeAll(
+  Layer.mock(Agent.Service, {}),
+  Layer.mock(Provider.Service, {}),
   Layer.mock(Session.Service, {}),
   Layer.succeed(Plugin.Service, fakePlugin),
   Layer.succeed(Permission.Service, fakePermission),

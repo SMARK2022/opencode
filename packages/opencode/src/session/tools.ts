@@ -7,6 +7,7 @@ import { McpCatalog } from "@/mcp/catalog"
 import { Permission } from "@/permission"
 import { Tool } from "@/tool/tool"
 import { ToolJsonSchema } from "@/tool/json-schema"
+import { models } from "@/tool/models"
 import { ToolRegistry } from "@/tool/registry"
 import { ToolSelection } from "@/tool/selection"
 import { ShellID } from "@/tool/shell/id"
@@ -190,6 +191,22 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // 初始化完成后才呈现目录，使 native、MCP 与 resources 接受同一轮过滤。
   const catalog: CatalogEntry[] = []
 
+  const installModelCatalog = Effect.fnUntraced(function* () {
+    // 宿主私有叶只随原生 Execute 安装，让同名扩展保留原来的入口。
+    if (!mode.enabled || !inventory.execute?.runtimeParameters || inventory.models) return undefined
+    const leaf = yield* models(input.model.providerID)
+    inventory[leaf.id] = leaf
+    return leaf
+  })
+
+  const localAvailable = Effect.fnUntraced(function* (id: string, leaf: Tool.Def | undefined, execute: Tool.Def | undefined) {
+    if (leaf && leaf === hostedModels) {
+      // 宿主叶没有 registry ID；实时检查其所属入口仍获准且没有被替换。
+      return Boolean(execute?.runtimeParameters && (yield* registry.all()).findLast(tool => tool.id === "execute")?.runtimeParameters)
+    }
+    return (yield* registry.ids()).includes(id)
+  })
+
   const invoke = (item: Tool.Def, args: Record<string, unknown>, options: ToolExecutionOptions, execution?: Execution): Promise<Tool.ExecuteResult> =>
     run.promise(
           Effect.gen(function* () {
@@ -238,14 +255,15 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                   const approved = review
                   if (!approved) return yield* Effect.die("execute preparation must precede invocation")
                   const current = yield* permission.sessionRules(input.session.id)
-                  const selected = ToolSelection.filter(inventory, input.agent.permission, current.permission, input.userTools)[id]
+                  const allowed = ToolSelection.filter(inventory, input.agent.permission, current.permission, input.userTools)
+                  const selected = allowed[id]
                   const remote = mcpTools[id] ? (yield* mcp.tools())[id] : undefined
                   // MCP 重连后使用当前 entry，旧 catalog 只约束可用名称而不保留失效连接。
                   const leaf = remote ? fromMcp(id, remote) : selected
                   const resource = Object.values(MCP_RESOURCE_TOOLS).some((name) => name === id)
                   const available = mcpTools[id] ? Boolean(remote) : resource
                     ? Object.values(yield* mcp.clients()).some((client) => !!client.getServerCapabilities()?.resources)
-                    : (yield* registry.ids()).includes(id)
+                    : yield* localAvailable(id, leaf, allowed.execute)
                   // 每次接纳读取当前开关和 registry 成员，广告目录只界定本次最大工具集合。
                   if (!selected || !leaf || !catalog.some((entry) => entry.id === id) || !available) {
                     controller.abort(new Error(`Tool unavailable: ${id}`))
@@ -623,6 +641,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     }
   }
   for (const [key, entry] of Object.entries(mcpTools)) inventory[key] = fromMcp(key, entry)
+  const hostedModels = yield* installModelCatalog()
   const eligible = ToolSelection.filter(inventory, input.agent.permission, input.session.permission, input.userTools)
   // 捕获的 Agent 和模型工具选择保持整轮稳定，运行中只刷新 Session 开关与连接成员。
   const servers = Object.keys(yield* mcp.clients()).map(McpCatalog.sanitize).sort((a, b) => b.length - a.length)
@@ -654,7 +673,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const hasExecute = Boolean(eligible.execute?.runtimeParameters)
   const executeOnly = new Set(
     catalog
-      .filter((entry) => (mode.enabled && !mode.keepTools) || (hasExecute && isNotebookTool(entry)))
+      .filter((entry) => entry.id === hostedModels?.id || (mode.enabled && !mode.keepTools) || (hasExecute && isNotebookTool(entry)))
       .map((entry) => entry.id),
   )
   for (const item of Object.values(eligible)) {
