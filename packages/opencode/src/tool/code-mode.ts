@@ -297,8 +297,7 @@ State: reuse the returned environmentID to inspect or continue saved variables, 
                 : result.output)
           }),
         )
-        const execute = CodeMode.execute({
-          code,
+        const execution: import("@opencode-ai/codemode").CodeMode.Options<typeof tools> = {
           tools,
           environment: lease.environment,
           // 十分钟约束真实执行；人类输入与权限审批暂停预算，预跑和整段审查在计时前。
@@ -332,13 +331,15 @@ State: reuse the returned environmentID to inspect or continue saved variables, 
               if (current) calls[index] = { ...current, status: outcome === "success" ? "completed" : "error" }
               return publish()
             }),
-        })
+        }
 
         const contextText = () => [...context.values()].map((item) => item.text).join("\n\n")
         // 所有终态正文使用同一环境前缀与段落规则，避免成功和失败的恢复线索漂移。
         const formatOutput = (...parts: string[]) =>
           [`Environment: ${lease.id}`, ...parts].filter(Boolean).join("\n\n")
         const result = yield* Effect.gen(function* () {
+          const program = CodeMode.prepare(code)
+          if (!program.ok) return program
           const observed: PermissionPrecheck.ExecuteCall[] = []
           // 按工具和原始参数去重，保留首次顺序；严格比较区分缺省键和 undefined，忽略对象键顺序。
           const record = (call: PermissionPrecheck.ExecuteCall) => {
@@ -355,8 +356,7 @@ State: reuse the returned environmentID to inspect or continue saved variables, 
               }),
           )
           // 总调用数和时间共同限制探针；去重只影响留存，未跑到的调用仍由真实权限入口处理。
-          yield* CodeMode.execute({
-            code,
+          yield* program.execute({
             tools: probe,
             environment: lease.environment,
             snapshotEnvironment: true,
@@ -386,7 +386,7 @@ State: reuse the returned environmentID to inspect or continue saved variables, 
           })
           // 诊断前捕获的调用仍有分类价值；真实读结果依赖由后续原请求检查覆盖。
           yield* host.begin(code, observed)
-          return yield* execute
+          return yield* program.execute(execution)
         }).pipe(
           Effect.onExit((exit) => {
             // 成功由返回的 ToolResult 持久化；这里再发布一次会重复完整终态写入。

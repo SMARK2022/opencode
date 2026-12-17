@@ -470,6 +470,35 @@ const resolveTools = Effect.fn("TestExecute.resolveTools")(function* (
   return { tools: tools.tools, instructions: tools.instructions, sessions, session, processor, user, agent }
 })
 
+it.instance("input block regular expressions reach the native grep tool intact", () =>
+  Effect.gen(function* () {
+    const instance = yield* TestInstance
+    yield* Effect.promise(() => Bun.write(path.join(instance.directory, "example.txt"), "add (1)\nreadd(2)\n"))
+    const fixture = yield* resolveTools()
+    yield* fixture.processor.process({
+      user: fixture.user,
+      sessionID: fixture.session.id,
+      model: provider.model,
+      agent: fixture.agent,
+      system: [String.raw`// @input: pattern <<'END'
+\badd\s*\(
+END
+return (await tools.$opencode.grep({ pattern: inputs.pattern, include: "example.txt" })).totalMatches`],
+      messages: [],
+      tools: fixture.tools,
+    })
+    const parts = (yield* fixture.sessions.messages({ sessionID: fixture.session.id }))
+      .flatMap((message) => message.parts)
+      .filter((part) => part.type === "tool")
+    expect(parts.find((part) => part.tool === "grep")?.state.input).toEqual({
+      pattern: "\\badd\\s*\\(",
+      include: "example.txt",
+    })
+    const result = parts.find((part) => part.tool === "execute")?.state
+    expect(result?.status === "completed" && scriptResult(result).output).toBe("1")
+  }),
+)
+
 // 用真实 native 调用和持久 child 入参证明适配发生在原权限/执行链前，而不是只放宽目录展示。
 it.instance("native scalar shortcuts keep canonical object inputs and current permissions", () =>
   Effect.gen(function* () {
@@ -599,6 +628,8 @@ it.instance("execute catalog reaches final system and OAuth instructions with up
         expect(prepared.tools.execute.description)
           .not.toContain("keep image results block-local")
         expect(prepared.tools.execute.description).toContain('search({ query: "..." })')
+        expect(prepared.tools.execute.description).toContain("// @input: pattern <<'END'")
+        expect(prepared.tools.execute.description).toContain("pattern: inputs.pattern")
         expect(prepared.tools.execute.description).toContain("Globals: tools, search, console, sleep(ms)")
         expect(prepared.tools.execute.description).toContain("catalog's exact paths and argument shapes")
         expect(system.includes("search(input:")).toBe(discover)

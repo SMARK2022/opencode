@@ -1,6 +1,7 @@
 import { withRawText } from "./values.js"
 import { Effect, Schema } from "effect"
 import { executeWithLimits } from "./interpreter/runtime.js"
+import { parseInputBlocks, type ProgramSource } from "./input-blocks.js"
 import { Environment } from "./interpreter/model.js"
 import { type HostTool, type HostTools, type Services, type ToolDescription, ToolRuntime } from "./tool-runtime.js"
 import type { Definition } from "./tool.js"
@@ -167,13 +168,27 @@ const resolveExecutionLimits = (limits?: ExecutionLimits): ResolvedExecutionLimi
   maxLogBytes: validateLimit("maxLogBytes", limits?.maxLogBytes, 0),
 })
 
-/** Executes one Effect-native CodeMode program without constructing a reusable runtime. */
-export const execute = <const Tools extends Record<string, unknown>>(
-  options: ExecuteOptions<Tools>,
+const run = <const Tools extends Record<string, unknown>>(
+  options: Omit<ExecuteOptions<Tools>, "code">,
+  source: ProgramSource | Failure,
 ): Effect.Effect<Result, never, Services<Tools>> => {
   const tools = (options.tools ?? {}) as HostTools<Services<Tools>>
   ToolRuntime.assertValidTools(tools)
-  return executeWithLimits(options, resolveExecutionLimits(options.limits), ToolRuntime.searchIndex(tools))
+  return executeWithLimits<Tools>(options, source, resolveExecutionLimits(options.limits), ToolRuntime.searchIndex(tools))
+}
+
+export const execute = <const Tools extends Record<string, unknown>>(options: ExecuteOptions<Tools>) =>
+  run<Tools>(options, parseInputBlocks(options.code))
+
+// 预跑和真实执行共享源码与原文，工具、权限和可变绑定只属于各自的执行。
+export function prepare(code: string) {
+  const source = parseInputBlocks(code)
+  if (!source.ok) return source
+  return {
+    ok: true as const,
+    execute: <const Tools extends Record<string, unknown>>(options: Omit<ExecuteOptions<Tools>, "code">) =>
+      run<Tools>(options, source),
+  }
 }
 
 /** Creates an Effect-native runtime over explicit, schema-described tools. */
@@ -194,7 +209,7 @@ export const make = <const Tools extends Record<string, unknown> = {}>(
   return {
     catalog: () => prepared.catalog,
     instructions: () => prepared.instructions,
-    execute: (code) => executeWithLimits<Tools>({ ...options, code }, limits, prepared.searchIndex),
+    execute: (code) => executeWithLimits<Tools>({ ...options }, parseInputBlocks(code), limits, prepared.searchIndex),
   }
 }
 

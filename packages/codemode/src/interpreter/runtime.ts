@@ -12,11 +12,12 @@ import {
   type Services,
 } from "../tool-runtime.js"
 import { ToolError } from "../tool-error.js"
+import type { ProgramSource } from "../input-blocks.js"
 import type {
   DataValue,
   Diagnostic,
-  DiagnosticKind,
   ExecuteOptions,
+  Failure,
   ResolvedExecutionLimits,
   Result,
 } from "../codemode.js"
@@ -116,10 +117,10 @@ import {
 
 // 仅缓存纯语法树，不携带环境或能力；八项同时容纳用户源码与 fetch 的常量工厂。
 const programs = new Map<string, ProgramNode>()
-// 两处转译共用实际加载的 TypeScript；仅传递依赖，不改语法缓存或诊断处理。
-const parseProgram = (code: string, typescript: typeof import("typescript")): ProgramNode => {
+const parseProgram = (code: string, typescript: typeof import("typescript"), offset = 0): ProgramNode => {
   const { DiagnosticCategory, ModuleKind, ScriptTarget, flattenDiagnosticMessageText, transpileModule } = typescript
-  const cached = programs.get(code)
+  const key = `${offset}:${code}`
+  const cached = programs.get(key)
   if (cached) return cached
   // 保存真实包装长度，解析诊断才能区分用户源码与解释器添加的内容。
   const prefix = "async function __codemode__() {\n"
@@ -141,7 +142,7 @@ const parseProgram = (code: string, typescript: typeof import("typescript")): Pr
       diagnostic.start < prefix.length + code.length
         ? diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start)
         : undefined
-    const position = location ? ` (source line ${location.line}, column ${location.character + 1})` : ""
+    const position = location ? ` (source line ${location.line + offset}, column ${location.character + 1})` : ""
     throw new InterpreterRuntimeError(
       `Failed to parse TypeScript${position}: ${flattenDiagnosticMessageText(diagnostic.messageText, "\n")}`,
       undefined,
@@ -152,23 +153,28 @@ const parseProgram = (code: string, typescript: typeof import("typescript")): Pr
   const bodyStart = transpiled.outputText.indexOf("{") + 1
   const bodyEnd = transpiled.outputText.lastIndexOf("}")
   const executableCode = transpiled.outputText.slice(bodyStart, bodyEnd)
-  const parsed = parse(executableCode, {
+  // TypeScript 会连同类型声明擦除前导注释，须在转译后恢复输入块占用的行。
+  const parsed: unknown = parse("\n".repeat(offset) + executableCode, {
     ecmaVersion: "latest",
     sourceType: "script",
     allowReturnOutsideFunction: true,
     allowAwaitOutsideFunction: true,
     locations: true,
-  }) as unknown
+  })
 
-  if (!isRecord(parsed) || parsed.type !== "Program" || !Array.isArray(parsed.body)) {
+  if (!isProgram(parsed)) {
     throw new InterpreterRuntimeError("Failed to parse script as a Program node.")
   }
 
   // 解析失败不入缓存；淘汰只影响重复计算，不影响闭包持有的只读节点。
   const oldest = programs.keys().next().value
   if (programs.size >= 8 && oldest !== undefined) programs.delete(oldest)
-  programs.set(code, parsed as ProgramNode)
-  return parsed as ProgramNode
+  programs.set(key, parsed)
+  return parsed
+}
+
+function isProgram(value: unknown): value is ProgramNode {
+  return isRecord(value) && value.type === "Program" && Array.isArray(value.body)
 }
 
 const publicErrorMessage = (message: string): string =>
@@ -686,6 +692,7 @@ const collectPatternNames = (pattern: AstNode, out: Array<string> = []): Array<s
 
 // 能力与执行寿命共享，词法栈属于调用帧；并发函数不能互相替换作用域。
 type Execution<R> = {
+  inputs?: Binding
   enterLoop: (node: AstNode) => void
   invokeTool: (path: ReadonlyArray<string>, args: Array<unknown>) => Effect.Effect<unknown, unknown, R>
   toolKeys: (path: ReadonlyArray<string>) => ReadonlyArray<string>
@@ -715,6 +722,9 @@ class Interpreter<R> {
     environment = new Environment(),
   ) {
     const roots = Environment.scopes(environment)
+    if (execution.inputs && roots.bindings.has("inputs")) {
+      throw new InterpreterRuntimeError("Identifier 'inputs' has already been declared in this environment.")
+    }
     const globalScope = roots.globals
     // 必须原地刷新：旧闭包已捕获这个 Map，换一个 Map 会让它继续看到旧能力。
     globalScope.clear()
@@ -3399,7 +3409,8 @@ class Interpreter<R> {
     const existing = scope.get(name)
     // 仅新单元的顶层可重声明旧名称；同单元与函数局部仍保持原重复声明约束。
     const topLevel = scope === this.moduleScope
-    if (existing && existing.initialized !== false && (!topLevel || this.declared.has(name))) {
+    const reserved = topLevel && name === "inputs" && this.execution.inputs !== undefined
+    if (reserved || (existing && existing.initialized !== false && (!topLevel || this.declared.has(name)))) {
       throw new InterpreterRuntimeError(`Identifier '${name}' has already been declared.`, node)
     }
 
@@ -3446,8 +3457,7 @@ class Interpreter<R> {
         return binding
       }
     }
-
-    return undefined
+    return name === "inputs" ? this.execution.inputs : undefined
   }
 
   private currentScope(): Map<string, Binding> {
@@ -3481,7 +3491,8 @@ class Interpreter<R> {
  * ```
  */
 export const executeWithLimits = <const Tools extends Record<string, unknown>>(
-  options: ExecuteOptions<Tools>,
+  options: Omit<ExecuteOptions<Tools>, "code">,
+  source: ProgramSource | Failure,
   limits: ResolvedExecutionLimits,
   searchIndex: ToolRuntime.DiscoveryPlan["searchIndex"],
 ): Effect.Effect<Result, never, Services<Tools>> => {
@@ -3518,7 +3529,8 @@ export const executeWithLimits = <const Tools extends Record<string, unknown>>(
         ? { logs: [...logs] }
         : {}
 
-  if (options.code.trim().length === 0) {
+  if (!source.ok) return Effect.succeed(source)
+  if (source.code.trim().length === 0) {
     return Effect.succeed({
       ok: false,
       error: { kind: "ParseError", message: "Code cannot be empty." },
@@ -3534,7 +3546,7 @@ export const executeWithLimits = <const Tools extends Record<string, unknown>>(
       options.snapshotEnvironment && options.environment
         ? snapshotEnvironment(options.environment)
         : options.environment
-    const program = parseProgram(options.code, typescript)
+    const program = parseProgram(source.code, typescript, source.offset)
     const promises: Array<SandboxPromise> = []
     let unobservedFailure = false
     let loopIterations = 0
@@ -3543,6 +3555,9 @@ export const executeWithLimits = <const Tools extends Record<string, unknown>>(
       Interpreter.make(
         typescript,
         {
+          ...(source.inputs && {
+            inputs: { mutable: false, value: copyIn(source.inputs, "Input blocks") },
+          }),
           invokeTool: tools.invoke,
           toolKeys: tools.keys,
           log,

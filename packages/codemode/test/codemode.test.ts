@@ -1887,6 +1887,88 @@ test("shared async capture and failure keep log marker without changing catch be
   if (!result.ok) expect(result.error.message).toContain("expected")
 })
 
+describe("input blocks", () => {
+  test("both entry points pass raw text to ordinary tools and leave program templates intact", async () => {
+    const tools = {
+      echo: Tool.make({
+        description: "Echo text",
+        input: Schema.Struct({ text: Schema.String }),
+        output: Schema.String,
+        run: ({ text }) => Effect.succeed(text),
+      }),
+    }
+    const code = [
+      "  // @input: note <<'END'",
+      '  `中文${x}` C:\\work\\new "ok"',
+      "// @input: nested <<END",
+      "",
+      "END",
+      "",
+      '//@input:pattern<<"X"',
+      "\\badd\\s*\\(",
+      "X",
+      "// @input: empty <<END",
+      "END",
+      "return [await tools.echo(inputs.note), inputs.pattern, inputs.empty, `text\n// @input: x <<X\ny\nX\n`]",
+    ].join("\r\n")
+    const expected = {
+      ok: true,
+      value: [
+        '  `中文${x}` C:\\work\\new "ok"\r\n// @input: nested <<END\r\n',
+        String.raw`\badd\s*\(`,
+        "",
+        "text\n// @input: x <<X\ny\nX\n",
+      ],
+    }
+    expect(await Effect.runPromise(CodeMode.execute({ code, tools }))).toMatchObject(expected)
+    expect(await Effect.runPromise(CodeMode.make({ tools }).execute(code))).toMatchObject(expected)
+  })
+
+  test("saved helpers see only current inputs and top-level conflicts are explicit", async () => {
+    const runtime = CodeMode.make({ environment: CodeMode.createEnvironment() })
+    const cell = (code: string) => Effect.runPromise(runtime.execute(code))
+    const block = "// @input: x <<END\nfirst\nEND\n"
+    await cell(block + "const saved = inputs.x; const get = () => inputs.x")
+    const second = await cell("// @input: x <<END\nsecond\nEND\nreturn [saved, get()]")
+    const next = await cell("return [saved, typeof inputs]")
+    expect([second, next]).toMatchObject([
+      { ok: true, value: ["first", "second"] },
+      { ok: true, value: ["first", "undefined"] },
+    ])
+    const conflict = { ok: false, error: { message: expect.stringContaining("'inputs' has already been declared") } }
+    expect(await cell(block + "const inputs = 1")).toMatchObject(conflict)
+    await cell("const inputs = { x: 'user' }")
+    expect(await cell(block + "return inputs.x")).toMatchObject(conflict)
+  })
+
+  test("diagnostics retain the input prefix across type erasure and cached programs", async () => {
+    const runtime = CodeMode.make()
+    for (const [prefix, line] of [["", 4], ["\n\n", 6]] as const) {
+      const start = prefix + "// @input: note <<END\n\\bfoo\\s*\\(\nEND\n"
+      const syntax = await Effect.runPromise(runtime.execute(start + "const x = ;"))
+      expect(syntax).toMatchObject({ error: { message: expect.stringContaining(`source line ${line}, column 11`) } })
+      const result = await Effect.runPromise(runtime.execute(start + "type Note = string; return missing;"))
+      expect(result).toMatchObject({ error: { kind: "ExecutionFailure", location: { line, column: 8 } } })
+    }
+  })
+
+  test.each([
+    ["// @input: bad-name <<X\nX\nreturn 1", 1, "Invalid input block"],
+    ["// @input: constructor <<X\nX\nreturn 1", 1, "constructor"],
+    ["// @input: a <<X\nX\n// @input: a <<Y\nY\nreturn 1", 3, "Duplicate"],
+    ["\n// @input: a <<X\nawait tools.write()\n X", 2, "closing X"],
+    ["// @input: a <<X\nvalue\nX", 1, "empty"],
+  ] as const)("rejects invalid declarations before executing %s", async (code, line, reason) => {
+    const tools = { write: Tool.make({ description: "write", input: Schema.Struct({}), run: () => Effect.succeed(1) }) }
+    const result = await Effect.runPromise(CodeMode.execute({ code, tools }))
+    expect(result).toMatchObject({
+      ok: false,
+      error: { kind: "ParseError", message: expect.stringContaining(reason), location: { line, column: 1 } },
+      toolCalls: [],
+    })
+  })
+})
+
 describe("TypeScript source diagnostics", () => {
   test.each([
     ["const x = ;", "source line 1, column 11"],

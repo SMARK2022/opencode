@@ -5,6 +5,12 @@ Batch independent calls with Promise.all; use Promise.allSettled when partial re
 
 Calls: await tools.<namespace>.<name>(args). Use the catalog's exact paths and argument shapes; special names use bracket notation. Tools return their declared data or text. A failed call throws; structured error results remain data to inspect.
 
+Put regexes or multi-line text in input blocks at the start of the script and read them as `inputs.<name>` without JS escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.
+// @input: pattern <<'END'
+\badd\s*\(
+END
+return await tools.$opencode.grep({ pattern: inputs.pattern })
+
 Discovery: search({ query: "..." }) returns matching paths, descriptions and signatures. Call search without await; use each result's path as the complete tool expression. Tools omitted from the inline catalog remain searchable. Use an exact path query or detail: true to inspect full field details, for example search({ query: "tools.<namespace>.<name>", detail: true }).
 
 When grep and read are available, inspect context around up to eight TODO matches. This returns sampled excerpts, not a complete project scan:

@@ -491,6 +491,44 @@ describe("code mode host fixtures", () => {
       }),
     )
 
+    testEffect(harness()).effect("input blocks preserve review source and isolate preview data", () =>
+      Effect.gen(function* () {
+        const tool = yield* CodeModeTool.pipe(Effect.flatMap(Tool.init))
+        const reviewed: unknown[] = []
+        const context: Tool.Context = {
+          ...ctx,
+          codeMode: {
+            catalog: [{
+              id: "echo",
+              path: ["host", "echo"],
+              description: "echo text",
+              inputSchema: { type: "object", properties: { text: { type: "string" } } },
+            }],
+            signal: ctx.abort,
+            begin: (code, calls) => Effect.sync(() => {
+              reviewed.push({ code, calls })
+            }),
+            invoke: (title, input) => Effect.succeed({
+              title, output: "", metadata: {}, program: { value: input },
+            }),
+          },
+        }
+        const code = [
+          "// @input: msg <<END",
+          "${name}",
+          "END",
+          "inputs.msg += '!'; return (await tools.host.echo({ text: inputs.msg })).text",
+        ].join("\n")
+        const out = yield* tool.execute({ code: "```ts\n" + code + "\n```" }, context)
+        const error = yield* Effect.exit(tool.execute({ code: "// @input: msg <<END\nreturn 1" }, context))
+        expect({ reviewed, output: scriptOutput(out), rejected: Exit.isFailure(error) }).toEqual({
+          reviewed: [{ code, calls: [{ tool: "echo", input: { text: "${name}!" } }] }],
+          output: "${name}!",
+          rejected: true,
+        })
+      }),
+    )
+
     testEffect(harness()).effect("preview caps total calls while review retains unique tool inputs", () =>
       Effect.gen(function* () {
         const tool = yield* CodeModeTool.pipe(Effect.flatMap(Tool.init))
