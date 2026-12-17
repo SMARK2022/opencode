@@ -157,6 +157,9 @@ const GO_UPSELL_WINDOW = 86_400_000 // 24 hrs
 const GO_UPSELL_PROVIDERS = new Set(["opencode", "opencode-go"])
 
 export const alwaysSeparate = new WeakSet<BoxRenderable>()
+function isMouseButton(evt: MouseEvent, button: number) {
+  return evt.button === button
+}
 
 type RetryAction = Extract<SessionStatus, { type: "retry" }>["action"]
 
@@ -547,7 +550,14 @@ export function Session() {
 
   let seeded = false
   let scroll: ScrollBoxRenderable
+  // App 的右键复制在按下时清空选区，释放时仍须识别同一次操作。
+  let copyingSelection = false
+  // Retry 等待网络时可能切换会话，迟到的回填与提交只能交给发起页的输入框。
   let prompt: PromptRef | undefined
+  const refillPrompt = (value: PromptInfo) => {
+    if (prompt) promptRef.refill(route.sessionID, value)
+  }
+  const submitPrompt = () => prompt?.submit()
   const bind = (r: PromptRef | undefined) => {
     prompt = r
     promptRef.set(r)
@@ -1127,8 +1137,8 @@ export function Session() {
               }
             }}
             sessionID={route.sessionID}
-            setPrompt={(promptInfo) => prompt?.set(promptInfo)}
-            submit={() => promptRef.current?.submit()}
+            setPrompt={refillPrompt}
+            submit={submitPrompt}
           />
         ))
       },
@@ -1228,7 +1238,7 @@ export function Session() {
             toBottom()
           })
         const parts = sync.data.part[message.id]
-        prompt?.set(
+        refillPrompt(
           parts.reduce(
             (agg, part) => {
               if (part.type === "text") {
@@ -1259,12 +1269,13 @@ export function Session() {
         // 不猜测 raw 位置也不触发服务端写。
         const boundary = messages().findIndex((message) => message.id === messageID)
         if (boundary === -1) return
+        if (messages()[boundary].role === "assistant") promptRef.releaseRefill(route.sessionID, false)
         const message = messages().find((x, index) => x.role === "user" && index > boundary)
         if (!message) {
           void sdk.client.session.unrevert({
             sessionID: route.sessionID,
           })
-          prompt?.set({ input: "", parts: [] })
+          promptRef.releaseRefill(route.sessionID, true)
           return
         }
         void sdk.client.session.revert({
@@ -1746,6 +1757,19 @@ export function Session() {
     bindings: tuiConfig.keybinds.get("session.background"),
   }))
 
+  function showMessageActions(index: number, message: UserMessage | AssistantMessage, goalContinuation = false) {
+    if (inRevert(index) || copyingSelection || renderer.getSelection()?.getSelectedText()) return
+    dialog.replace(() => (
+      <DialogMessage
+        messageID={message.id}
+        sessionID={message.sessionID}
+        goalContinuation={goalContinuation}
+        setPrompt={message.role === "user" ? refillPrompt : undefined}
+        submit={message.role === "user" ? submitPrompt : undefined}
+      />
+    ))
+  }
+
   const revertInfo = createMemo(() => session()?.revert)
   const revertMessageID = createMemo(() => revertInfo()?.messageID)
   const revertMessageIndex = createMemo(() => {
@@ -1756,23 +1780,16 @@ export function Session() {
 
   const revertDiffFiles = createMemo(() => getRevertDiffFiles(revertInfo()?.diff ?? ""))
 
-  const revertRevertedMessages = createMemo(() => {
-    const messageID = revertMessageID()
-    if (!messageID) return []
-    const index = revertMessageIndex()
-    // 缺失边界时按本地保守展示合同隐藏窗口，不据此推断边界的真实时间位置。
-    return messages()
-      .slice(index === -1 ? 0 : index)
-      .filter((message) => message.role === "user")
-  })
+  const [revealed, setRevealed] = createSignal(false)
+  createEffect(on(revertMessageID, () => setRevealed(false)))
+  const inRevert = (index: number) => Boolean(revertMessageID()) && index >= revertMessageIndex()
 
   const revert = createMemo(() => {
     const info = revertInfo()
-    if (!info) return
-    if (!info.messageID) return
+    if (!info?.messageID) return undefined
     return {
       messageID: info.messageID,
-      reverted: revertRevertedMessages(),
+      count: messages().length - revertMessageIndex(),
       diff: info.diff,
       diffFiles: revertDiffFiles(),
     }
@@ -1814,6 +1831,9 @@ export function Session() {
             <Show when={session()}>
               <scrollbox
                 ref={(r) => (scroll = r)}
+                onMouseDown={(evt: MouseEvent) => {
+                  copyingSelection = isMouseButton(evt, MouseButton.RIGHT) && Boolean(renderer.getSelection()?.getSelectedText())
+                }}
                 // #212：由原生 renderAfter 在布局后跟随增长，无需 part 长度信号。
                 renderAfter={syncSessionViewportStuckToBottom}
                 // 裁剪与粘底跟随独立，布局后仍同步原有跟随信号。
@@ -1856,14 +1876,15 @@ export function Session() {
                 <box height={1} />
                 <For each={messages()}>
                   {(message, index) => (
-                    <Switch>
-                      <Match when={message.id === revert()?.messageID}>
+                    <>
+                      <Show when={message.id === revert()?.messageID}>
                         {(function () {
                           const redoShortcut = useCommandShortcut("session.redo")
                           const [hover, setHover] = createSignal(false)
                           const dialog = useDialog()
 
                           const handleUnrevert = async () => {
+                            if (renderer.getSelection()?.getSelectedText()) return
                             const confirmed = await DialogConfirm.show(
                               dialog,
                               "Confirm Redo",
@@ -1891,7 +1912,15 @@ export function Session() {
                                 paddingLeft={2}
                                 backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
                               >
-                                <text fg={theme.textMuted}>{revert()!.reverted.length} message reverted</text>
+                                <text fg={theme.textMuted}>Selected message reverted · {revert()?.count} total</text>
+                                <text fg={theme.textMuted} onMouseUp={(evt: MouseEvent) => {
+                                  if (renderer.getSelection()?.getSelectedText()) return
+                                  evt.stopPropagation()
+                                  if (!isMouseButton(evt, MouseButton.LEFT)) return
+                                  setRevealed((value) => !value)
+                                }}>
+                                  {revealed() ? "Click to hide" : "Click to reveal"}
+                                </text>
                                 <text fg={theme.textMuted}>
                                   <span style={{ fg: theme.text }}>{redoShortcut()}</span> or /redo to restore
                                 </text>
@@ -1916,44 +1945,35 @@ export function Session() {
                             </box>
                           )
                         })()}
-                      </Match>
-                      <Match
-                        // 0584：boundary 不在窗口时 revertMessageIndex() 为 -1，
-                        // 全部 index >= -1 均隐藏（fail closed），不再用 !== -1 守卫误显示已回退消息。
-                        when={revert()?.messageID && index() >= revertMessageIndex()}
-                      >
-                        <></>
-                      </Match>
-                      <Match when={message.role === "user"}>
-                        <UserMessage
-                          index={index()}
-                          onMouseUp={(goalContinuation) => {
-                            if (renderer.getSelection()?.getSelectedText()) return
-                            dialog.replace(() => (
-                              <DialogMessage
-                                messageID={message.id}
-                                sessionID={route.sessionID}
-                                goalContinuation={goalContinuation}
-                                setPrompt={(promptInfo) => prompt?.set(promptInfo)}
-                                submit={() => promptRef.current?.submit()}
-                              />
-                            ))
-                          }}
-                          message={message as UserMessage}
-                          parts={sync.data.part[message.id] ?? []}
-                          pending={pending()}
-                        />
-                      </Match>
-                      <Match when={message.role === "assistant"}>
-                        <AssistantMessage
-                          // 使用整个消息列表的位置，用户消息之后的助手也保留旧版外部断行。
-                          index={index()}
-                          last={lastAssistant()?.id === message.id}
-                          message={message as AssistantMessage}
-                          parts={sync.data.part[message.id] ?? []}
-                        />
-                      </Match>
-                    </Switch>
+                      </Show>
+                      <Switch>
+                        <Match when={inRevert(index()) && (revertMessageIndex() < 0 || !revealed())}>
+                          <></>
+                        </Match>
+                        <Match when={message.role === "user" && message}>
+                          {(user) => (
+                            <UserMessage
+                              index={index()}
+                              onMouseUp={(goal) => showMessageActions(index(), user(), goal)}
+                              message={user()}
+                              parts={sync.data.part[message.id] ?? []}
+                              pending={pending()}
+                            />
+                          )}
+                        </Match>
+                        <Match when={message.role === "assistant" && message}>
+                          {(assistant) => (
+                            <AssistantMessage
+                              index={index()}
+                              last={lastAssistant()?.id === message.id}
+                              onRightClick={() => showMessageActions(index(), assistant())}
+                              message={assistant()}
+                              parts={sync.data.part[message.id] ?? []}
+                            />
+                          )}
+                        </Match>
+                      </Switch>
+                    </>
                   )}
                 </For>
               </scrollbox>
@@ -2086,6 +2106,12 @@ function UserMessage(props: {
   // 这一条的真实高度，其余根的冻结几何不动。Sync store 用 reconcile 原位合并，Part
   // 对象与数组引用都不变，因此监听影响行高的属性级内容签名（文本正文 + 附件行数）。
   const contentVersion = createMemo(() => [content(), files().length] as const)
+  const renderer = useRenderer()
+  const [expanded, setExpanded] = useInteraction(() => `user:${props.message.id}`)
+  // 用户正文比共用消息宽度少一列左内距，按实际换行计数。
+  const foldable = createMemo(() => mounted() && withToolRows(ctx.width + 1, renderer.widthMethod, (rows) => rows(content())) > 17)
+  const previewHeight = () => foldable() && !expanded() ? 15 : undefined
+  const hint = () => expanded() ? "Click to collapse" : "Click to expand"
   createEffect(
     on(
       contentVersion,
@@ -2107,6 +2133,11 @@ function UserMessage(props: {
           customBorderChars={SplitBorder.customBorderChars}
           marginTop={props.index === 0 ? 0 : 1}
           height={fixedHeight()}
+          onMouseUp={(evt: MouseEvent) => {
+            if (renderer.getSelection()?.getSelectedText()) return
+            if (isMouseButton(evt, MouseButton.RIGHT)) props.onMouseUp(goal() !== undefined)
+            if (isMouseButton(evt, MouseButton.LEFT) && foldable()) setExpanded((value) => !value)
+          }}
         >
           <box
             onMouseOver={() => {
@@ -2115,8 +2146,6 @@ function UserMessage(props: {
             onMouseOut={() => {
               setHover(false)
             }}
-            // #520：marker 已在同一 Message 内完成识别；动作菜单只接收 subtype 结果，不重复解析 XML。
-            onMouseUp={() => props.onMouseUp(goal() !== undefined)}
             paddingTop={1}
             paddingBottom={1}
             paddingLeft={2}
@@ -2124,7 +2153,12 @@ function UserMessage(props: {
             flexShrink={0}
           >
             <Show when={mounted()}>
-              <text fg={theme.text}>{content()}</text>
+              <box maxHeight={previewHeight()} overflow="hidden">
+                <text flexShrink={0} fg={theme.text}>{content()}</text>
+              </box>
+              <Show when={foldable()}>
+                <text marginTop={1} fg={theme.textMuted}>{hint()}</text>
+              </Show>
             </Show>
             <Show when={mounted() && goal()}>
               {(item) => (
@@ -2230,7 +2264,7 @@ function projectMessageParts(messageID: string, parts: Part[]) {
 // 三态沿用旧版：首块 false、正文后 true、连续工具 undefined（交给实际兄弟行测量）。
 const ToolPartTopMargin = createContext<() => boolean | undefined>(() => undefined)
 
-function AssistantMessage(props: { index: number; message: AssistantMessage; parts: Part[]; last: boolean }) {
+function AssistantMessage(props: { index: number; message: AssistantMessage; parts: Part[]; last: boolean; onRightClick: () => void }) {
   const ctx = use()
   const local = useLocal()
   const { theme } = useTheme()
@@ -2355,6 +2389,9 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
   // 保留直接子节点 ID 与冻结高度，正文释放和导航继续沿用现有 owner。
   return (
     <box id={props.message.id} flexShrink={0} border={["left"]} customBorderChars={SplitBorder.customBorderChars}
+      onMouseUp={(evt: MouseEvent) => {
+        if (isMouseButton(evt, MouseButton.RIGHT)) props.onRightClick()
+      }}
       borderColor={theme.backgroundElement} marginTop={props.index === 0 ? 0 : 1} height={fixedHeight()}>
       <Show when={mounted()}>
       <For each={renderItemKeys()}>
@@ -2508,8 +2545,8 @@ export function ReasoningRun(props: { parts: ReasoningPart[]; topMargin?: boolea
     <Show when={ctx.showThinking() && (parts().length > 0 || opaque())}>
       <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} border={["left"]} customBorderChars={SplitBorder.customBorderChars}
         borderColor={theme.backgroundElement} paddingLeft={2} marginTop={props.topMargin ? 1 : 0} flexDirection="column" flexShrink={0}
-        onMouseUp={() => {
-          if (renderer.getSelection()?.getSelectedText() || opaque() || !overflow()) return
+        onMouseUp={(evt: MouseEvent) => {
+          if (!isMouseButton(evt, MouseButton.LEFT) || renderer.getSelection()?.getSelectedText() || opaque() || !overflow()) return
           const value = !expanded()
           // 折叠清除全部成员，避免首片段移除后旧选择重新展开。
           batch(() => props.parts.forEach((part) => ctx.interaction.set(`reasoning:${part.messageID}:${part.id}`, value)))
@@ -3196,7 +3233,7 @@ function InlineTool(props: {
       onMouseOut={() => setHover(false)}
       onMouseUp={(evt: MouseEvent) => {
         if (openAutoReviewFromToolChrome(review(), navigate, renderer, evt)) return
-        if (renderer.getSelection()?.getSelectedText()) return
+        if (!isMouseButton(evt, MouseButton.LEFT) || renderer.getSelection()?.getSelectedText()) return
         if (failed()) {
           setErrorExpanded((value) => !value)
           return
@@ -3558,8 +3595,40 @@ function diffPreview(diff: string, view: "split" | "unified", limit: number, fil
   }
 }
 
-function Write(props: ToolProps) {
+function SourceCard(props: {
+  filePath?: string
+  content: string
+  title: string
+  part: ToolPart
+  stateKey?: string
+  autoReview?: false
+}) {
   const { theme, syntax } = useTheme()
+  const render = (content: string) => (
+    <line_number fg={theme.textMuted} minWidth={3} paddingRight={1}>
+      <code
+        conceal={false}
+        fg={theme.text}
+        filetype={filetype(props.filePath)}
+        syntaxStyle={syntax()}
+        content={content}
+      />
+    </line_number>
+  )
+  return (
+    <BlockTool
+      title={props.title}
+      part={props.part}
+      stateKey={props.stateKey}
+      autoReview={props.autoReview}
+      preview={(limit) => previewText(props.content, limit, render, true)}
+    >
+      {render(props.content)}
+    </BlockTool>
+  )
+}
+
+function Write(props: ToolProps) {
   const pathFormatter = usePathFormatter()
   const ctx = use()
   // 两代输入采用不同字段名，展示使用实际调用路径，不改写模型输入。
@@ -3602,20 +3671,6 @@ function Write(props: ToolProps) {
     const removed = lines.filter((line) => line.startsWith("-") && !line.startsWith("---")).length
     return { added, removed }
   })
-  // 收缩与展开共享代码渲染语义；预览只消费 previewText 的十行预算，不新增解析或折叠状态。
-  function WriteSource(sourceProps: { content: string }) {
-    return (
-      <line_number fg={theme.textMuted} minWidth={3} paddingRight={1}>
-        <code
-          conceal={false}
-          fg={theme.text}
-          filetype={filetype(filepath())}
-          syntaxStyle={syntax()}
-          content={sourceProps.content}
-        />
-      </line_number>
-    )
-  }
 
   return (
     <Switch>
@@ -3631,15 +3686,12 @@ function Write(props: ToolProps) {
       </Match>
       {/* V1 成功结果已有 filepath；卡片就绪取文件结果，V2 仍沿用 operation。 */}
       <Match when={props.metadata.filepath !== undefined || props.metadata.operation === "write"}>
-        <BlockTool
+        <SourceCard
           title={"# Wrote " + pathFormatter.format(filepath())}
           part={props.part}
-          // preview/body 分别创建组件实例，沿用 BlockTool 的驻留与正文重建所有权。
-          preview={(limit) => previewText(code(), limit, (content) => <WriteSource content={content} />, true)}
-        >
-          {/* 正文始终使用完整源码，previewText 只进入折叠预览，避免展开后仍被截断。 */}
-          <WriteSource content={code()} />
-        </BlockTool>
+          filePath={filepath()}
+          content={code()}
+        />
       </Match>
       <Match when={true}>
         <InlineTool icon="←" pending={writePending()} complete={filepath()} part={props.part}>
@@ -3976,7 +4028,6 @@ function Execute(props: ToolProps) {
 
 function Edit(props: ToolProps) {
   const ctx = use()
-  const { theme, syntax } = useTheme()
   const pathFormatter = usePathFormatter()
   // #187：流式 raw → 路径/+- 行统计
   const editPendingStats = createPendingToolInputStats(() => props.part)
@@ -4000,26 +4051,31 @@ function Edit(props: ToolProps) {
     return ctx.width > 120 ? "split" : "unified"
   })
 
+  const filepath = () => stringValue(props.input.filePath)
   const diffContent = createMemo(() => stringValue(props.metadata.diff) ?? "")
-  // 复用已有 parsePatch 路径，仅统计 hunk 内容；+++ 与 --- 开头的代码不是文件头。
-  const stats = createMemo(() => {
-    const changes = getRevertDiffFiles(diffContent()).reduce(
+  const result = createMemo(() => {
+    const files = getRevertDiffFiles(diffContent(), true)
+    const stats = files.reduce(
       (sum, file) => ({ added: sum.added + file.additions, removed: sum.removed + file.deletions }),
       { added: 0, removed: 0 },
     )
-    return changes
+    const suffix = stats.added || stats.removed ? ` +${stats.added} -${stats.removed}` : ""
+    return { title: "← Edit " + pathFormatter.format(filepath()) + suffix, source: files[0]?.source }
   })
   return (
     <Switch>
+      <Match when={result().source}>
+        {(source) => (
+          <SourceCard title={result().title} part={props.part} filePath={filepath()} content={source()} />
+        )}
+      </Match>
       <Match when={stringValue(props.metadata.diff) !== undefined}>
         <BlockTool
-          // 与 Write 共用短 diff 的合法 hunk 重写，展开时仍显示完整内容。
-          preview={(limit) => diffPreview(diffContent(), view(), limit, stringValue(props.input.filePath))}
-          // 保留路径格式化与 unknown 解码，只给真实变更附加统计后缀。
-          title={"← Edit " + pathFormatter.format(stringValue(props.input.filePath)) + (stats().added > 0 || stats().removed > 0 ? ` +${stats().added} -${stats().removed}` : "")}
+          preview={(limit) => diffPreview(diffContent(), view(), limit, filepath())}
+          title={result().title}
           part={props.part}
         >
-          <DiffView diff={diffContent()} filePath={stringValue(props.input.filePath)} view={view()} />
+          <DiffView diff={diffContent()} filePath={filepath()} view={view()} />
         </BlockTool>
       </Match>
       <Match when={true}>
@@ -4039,7 +4095,7 @@ function Edit(props: ToolProps) {
 
 function ApplyPatch(props: ToolProps) {
   const ctx = use()
-  const { theme, syntax } = useTheme()
+  const { theme } = useTheme()
   const pathFormatter = usePathFormatter()
   // #187：流式 patchText → 文件数与 +/- 
   const patchPendingStats = createPendingToolInputStats(() => props.part)
@@ -4070,7 +4126,10 @@ function ApplyPatch(props: ToolProps) {
   })
 
   // 文件动作标题保留上游 add/delete/move 语义，行统计不能覆盖路径或动作。
-  function title(file: { type: string; relativePath: string; filePath: string; deletions: number; patch?: string }) {
+  function title(
+    file: ReturnType<typeof parseApplyPatchFiles>[number],
+    changes: ReturnType<typeof getRevertDiffFiles>,
+  ) {
     const baseTitle = (() => {
       if (file.type === "delete") return "# Deleted " + file.relativePath
       if (file.type === "add") return "# Created " + file.relativePath
@@ -4082,7 +4141,7 @@ function ApplyPatch(props: ToolProps) {
     if (!file.patch) return baseTitle
 
     // 与 Edit 共享按 hunk 解析的统计，包含多文件与 ++counter/--counter 内容。
-    const stats = getRevertDiffFiles(file.patch).reduce(
+    const stats = changes.reduce(
       (sum, item) => ({ added: sum.added + item.additions, removed: sum.removed + item.deletions }),
       { added: 0, removed: 0 },
     )
@@ -4108,15 +4167,29 @@ function ApplyPatch(props: ToolProps) {
           </Show>
           <For each={files()}>
           {(file) => {
+            const changes = getRevertDiffFiles(file.patch, file.type === "add")
+            const source = changes[0]?.source
+            const stateKey = `expanded:${props.part.id}:${file.filePath}`
+            if (source !== undefined) {
+              return (
+                <SourceCard
+                  title={title(file, changes)}
+                  part={props.part}
+                  stateKey={stateKey}
+                  autoReview={false}
+                  filePath={file.filePath}
+                  content={source}
+                />
+              )
+            }
             return (
             <BlockTool
-              // 同一 Part 的逐文件卡片必须使用独立键，避免一张卡片展开串到其它文件。
-              stateKey={`expanded:${props.part.id}:${file.filePath}`}
+              stateKey={stateKey}
               // #214：autoReview=false——审查状态行由外层 box 统一渲染，避免每个文件块重复
               autoReview={false}
               // 无 patch 的删除摘要仍由正文 fallback 呈现；有 patch 才申报 DiffPreview。
               preview={(limit) => file.patch ? diffPreview(file.patch, view(), limit, file.filePath) : undefined}
-              title={title(file)}
+              title={title(file, changes)}
               part={props.part}
             >
               <Show

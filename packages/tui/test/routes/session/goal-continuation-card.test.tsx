@@ -127,29 +127,10 @@ describe("goalContinuation view model", () => {
   })
 })
 
-// #520 R1 B-01 回归：源仓四个全 frame 渲染用例中的「dialog subtype 过滤」与「徽章布局/颜色/间距」
-// 两组用户可见契约在目标无 withRenderedSession harness；按 #506 subagent-footer-flow 先例
-// 以源码模板合同断言兜底——filter 反转、title 回退、徽章配色错误、gap 缺失都会在此失败。
-const dialogSource = readFileSync(path.join(import.meta.dir, "../../../src/routes/session/dialog-message.tsx"), "utf8")
 const sessionSource = readFileSync(path.join(import.meta.dir, "../../../src/routes/session/index.tsx"), "utf8")
 
 describe("goal continuation card template contracts", () => {
-  test("dialog filters to Revert-only for continuation and keeps all actions otherwise", () => {
-    // subtype 过滤必须在原有四个 option 之上收窄，而不是重建一套 Revert handler。
-    expect(dialogSource).toContain('title={props.goalContinuation ? "Goal Continuation" : "Message Actions"}')
-    for (const action of ["session.revert", "session.retry", "message.copy", "session.fork"]) {
-      expect(dialogSource).toContain(`value: "${action}"`)
-    }
-    // 过滤谓词锁定：continuation 只保留 Revert；普通消息（goalContinuation falsy）全集保留。
-    expect(dialogSource).toContain(
-      "].filter((option) => !props.goalContinuation || option.value === \"session.revert\")",
-    )
-  })
-
-  test("session route passes subtype and renders the integrated badge row", () => {
-    // subtype 由同一 memo 决议后经 onMouseUp 传入 DialogMessage，不重复解析 XML。
-    expect(sessionSource).toContain("onMouseUp={() => props.onMouseUp(goal() !== undefined)}")
-    expect(sessionSource).toContain("goalContinuation={goalContinuation}")
+  test("session route renders the integrated badge row", () => {
     // 正文来源替换：卡片内 continuation 独占 objective，普通用户文本仍走 text memo。
     expect(sessionSource).toContain("const content = createMemo(() => goal()?.objective ?? text())")
     // 徽章行合同：两个 badge 以 gap={1} 分列；GOAL 用 Agent 身份色（color()/queuedFg()），

@@ -337,6 +337,7 @@ describe("TUI inline tool wrapping", () => {
     // 沿用 #212 的生产源码执行边界，编译真实组件，不另写点击或布局算法。
     const names = [
       "UserMessage",
+      "isMouseButton",
       "useInteraction",
       "autoReviewColor",
       "autoReviewLineID",

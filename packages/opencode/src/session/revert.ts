@@ -128,17 +128,21 @@ const layer = Layer.effect(
       // 记录被 revert 的文件列表（revertedPaths），供 unrevert/二次 revert 精确恢复
       const revertedFiles = Array.from(new Set(filteredPatches.flatMap((p) => p.files)))
 
-      rev.snapshot = session.revert?.snapshot ?? (yield* snap.track())
-      // 二次 revert：先恢复到上次 revert 前的状态，只恢复上次被 revert 的文件
+      // 二次撤回先还原上次涉及的文件，即使本次只撤回文本。
       if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot, session.revert.revertedPaths)
-      yield* snap.revert(filteredPatches)
-      if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
+      // 无文件的撤回不能留下快照，否则恢复时缺省路径会指向整个目录。
+      if (revertedFiles.length) {
+        rev.snapshot = session.revert?.snapshot ?? (yield* snap.track())
+        rev.revertedPaths = revertedFiles
+        yield* snap.revert(filteredPatches)
+        if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
+      }
       const diffs = toolDiffs
       yield* storage.write(["session_diff", input.sessionID], diffs).pipe(Effect.ignore)
       yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: diffs })
       yield* sessions.setRevert({
         sessionID: input.sessionID,
-        revert: { ...rev, revertedPaths: revertedFiles.length > 0 ? revertedFiles : undefined },
+        revert: rev,
         summary: {
           additions: diffs.reduce((sum, x) => sum + x.additions, 0),
           deletions: diffs.reduce((sum, x) => sum + x.deletions, 0),

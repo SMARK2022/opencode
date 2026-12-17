@@ -1172,6 +1172,44 @@ describe("revert + compact workflow", () => {
 
 // ── #545 工具流过滤：空 toolFiles 不撤磁盘；有声明时只撤交集 ──────────
 
+it.live(
+  "redo of a text-only assistant suffix keeps subsequent workspace edits",
+  provideTmpdirInstance(
+    (dir) => Effect.gen(function* () {
+      const session = yield* Session.Service
+      const revert = yield* SessionRevert.Service
+      const snapshot = yield* Snapshot.Service
+      const sid = (yield* session.create({})).id
+      const file = path.join(dir, "edited.txt")
+      const other = path.join(dir, "other.txt")
+      yield* write(file, "initial")
+      yield* write(other, "before")
+      const request = yield* user(sid)
+      yield* text(sid, request.id, "edit then explain")
+      const edit = yield* assistant(sid, request.id, dir)
+      const before = yield* snapshot.track()
+      if (!before) throw new Error("expected snapshot")
+      yield* write(file, "edited")
+      yield* editTool(sid, edit.id, file, "initial", "edited")
+      const patch = yield* snapshot.patch(before)
+      yield* session.updatePart({
+        id: PartID.ascending(), sessionID: sid, messageID: edit.id, type: "patch", ...patch,
+      })
+      const reply = yield* assistant(sid, request.id, dir)
+      yield* text(sid, reply.id, "done")
+      const state = yield* revert.revert({ sessionID: sid, messageID: reply.id })
+      expect(state.revert?.messageID).toBe(reply.id)
+      yield* write(other, "user edit")
+      yield* revert.unrevert({ sessionID: sid })
+      expect(yield* read(other)).toBe("user edit")
+      expect(yield* read(file)).toBe("edited")
+      yield* session.remove(sid)
+    }),
+    { git: true },
+  ),
+  60_000,
+)
+
 // #545 红绿锚点：本用例在旧安全网（空 toolFiles 回退全量）下会把 external edit 撤回 baseline 而失败。
 it.live(
   "ambient patch without tool metadata does not restore files",

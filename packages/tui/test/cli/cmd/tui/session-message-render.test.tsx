@@ -1,5 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test"
+import { createTwoFilesPatch } from "diff"
 import { MouseButton, Renderable, ScrollBoxRenderable, engine } from "@opentui/core"
 import {
   BoxRenderable,
@@ -14,7 +15,7 @@ import {
 import { richMarkdown } from "../../../../src/util/rich-markdown"
 import { testRender, useRenderer } from "@opentui/solid"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
-import { onCleanup, onMount } from "solid-js"
+import { onCleanup, onMount, Show } from "solid-js"
 import type { Agent, AssistantMessage, GlobalEvent, Model, Part, Provider, UserMessage } from "@opencode-ai/sdk/v2"
 import { Session } from "../../../../src/routes/session"
 import { registerOpencodeSpinner } from "../../../../src/component/register-spinner"
@@ -29,7 +30,7 @@ import { LocationProvider } from "../../../../src/context/location"
 import { PermissionProvider } from "../../../../src/context/permission"
 import { ProjectProvider } from "../../../../src/context/project"
 import { PromptRefProvider, usePromptRef } from "../../../../src/context/prompt"
-import { RouteProvider } from "../../../../src/context/route"
+import { RouteProvider, useRoute } from "../../../../src/context/route"
 import { SDKProvider } from "../../../../src/context/sdk"
 import { SyncProvider, useSync } from "../../../../src/context/sync"
 import { ThemeProvider } from "../../../../src/context/theme"
@@ -70,7 +71,7 @@ function completedToolPart(id: string, messageID: string, tool: string, input: R
   return { ...part, tool, state: { ...part.state, input, metadata } }
 }
 type App = Awaited<ReturnType<typeof testRender>>
-type Context = { sync: ReturnType<typeof useSync>; local: ReturnType<typeof useLocal>; keymap: ReturnType<typeof useOpencodeKeymap>; prompt: ReturnType<typeof usePromptRef> }
+type Context = { route: ReturnType<typeof useRoute>; sync: ReturnType<typeof useSync>; local: ReturnType<typeof useLocal>; keymap: ReturnType<typeof useOpencodeKeymap>; prompt: ReturnType<typeof usePromptRef> }
 
 async function withRenderedSession(messages: Array<UserMessage | AssistantMessage>, parts: Record<string, Part[]>,
   run: (app: App, emit: ReturnType<typeof createEventSource>["emit"], ctx: Context) => Promise<void>, size = { width: 80, height: 24 },
@@ -99,9 +100,9 @@ async function withRenderedSession(messages: Array<UserMessage | AssistantMessag
   })
   let ctx: Context | undefined
   function Probe() {
-    const value = { sync: useSync(), local: useLocal(), keymap: useOpencodeKeymap(), prompt: usePromptRef() }
+    const value = { route: useRoute(), sync: useSync(), local: useLocal(), keymap: useOpencodeKeymap(), prompt: usePromptRef() }
     onMount(() => { ctx = value })
-    return <Session />
+    return <Show when={value.route.data.type === "session" ? value.route.data.sessionID : undefined} keyed>{(_) => <Session />}</Show>
   }
   function Harness() {
     const renderer = useRenderer()
@@ -290,6 +291,260 @@ test.each([
     expect(frame).not.toContain("Running in")
     expect(frame.split("$ echo done")).toHaveLength(2)
   })
+})
+
+async function hit(app: App, label: string, button: MouseButton.LEFT | MouseButton.RIGHT = MouseButton.LEFT) {
+  const rows = app.captureCharFrame().split("\n")
+  const row = rows.findLastIndex((line) => line.includes(label))
+  expect(row).toBeGreaterThanOrEqual(0)
+  await app.mockMouse.click(rows[row].indexOf(label) + 1, row, button)
+  await pumpFrames(app, 3)
+}
+
+test.each([false, true])("message actions: user right click respects goal=%s and selection", async (goal) => {
+  const info = user("msg_user", 1)
+  const content = goal ? "<session-goal-continuation>\n<objective>pick me</objective>\n</session-goal-continuation>" : "pick me"
+  await withRenderedSession([info], { [info.id]: [{ id: "prt_user", sessionID: sid, messageID: info.id, type: "text", text: content, synthetic: goal }] }, async (app) => {
+    await waitForFrame(app, (frame) => frame.includes("pick me"))
+    const title = goal ? "Goal Continuation" : "Message Actions"
+    await hit(app, "pick me")
+    expect(app.captureCharFrame()).not.toContain(title)
+    const y = app.captureCharFrame().split("\n").findIndex((line) => line.includes("pick me"))
+    await app.mockMouse.pressDown(5, y)
+    await app.mockMouse.moveTo(10, y)
+    await app.mockMouse.release(10, y)
+    expect(app.renderer.getSelection()?.getSelectedText()).toContain("pick")
+    await app.mockMouse.pressDown(8, y, MouseButton.RIGHT)
+    app.renderer.clearSelection()
+    await app.mockMouse.release(8, y, MouseButton.RIGHT)
+    await pumpFrames(app, 2)
+    expect(app.captureCharFrame()).not.toContain(title)
+    await hit(app, "pick me", MouseButton.RIGHT)
+    const menu = await waitForFrame(app, (frame) => frame.includes(title))
+    expect(menu).toContain("Revert")
+    for (const action of ["Retry", "Copy", "Fork"]) expect(menu.includes(action)).toBe(!goal)
+  }, { width: 100, height: 36 })
+})
+
+test("message actions: user preview measures visual rows and preserves disclosure on resize", async () => {
+  const info = user("msg_user", 1)
+  // 80 列时正文宽 71，最后一个字符刚好开启第 18 行。
+  const value = "start" + "a".repeat(1202) + "Z"
+  await withRenderedSession([info], { [info.id]: [textPart("prt_user", info.id, value), {
+    id: "prt_file", sessionID: sid, messageID: info.id, type: "file", mime: "text/plain", filename: "a.txt", url: "file:///a.txt",
+  }] }, async (app) => {
+    await waitForFrame(app, (frame) => frame.includes("a.txt"))
+    const body = () => messageFrame(app, info.id).filter((row) => row.includes("aaa"))
+    expect(body()).toHaveLength(15)
+    expect(app.captureCharFrame()).toContain("Click to expand")
+    expect(app.captureCharFrame()).not.toContain("Z")
+    await hit(app, "start")
+    expect(app.captureCharFrame()).toContain("Click to collapse")
+    expect(app.captureCharFrame()).toContain("Z")
+    app.resize(81, 36)
+    await pumpFrames(app, 3)
+    expect(body()).toHaveLength(17)
+    expect(app.captureCharFrame()).not.toContain("Click to")
+    app.resize(80, 36)
+    await waitForFrame(app, (frame) => frame.includes("Click to collapse"))
+    await hit(app, "Click to collapse")
+    expect(messageFrame(app, info.id).some((row) => row.includes("start"))).toBe(true)
+    expect(body()).toHaveLength(15)
+  }, { width: 80, height: 36 })
+})
+
+test("message actions: assistant right click offers only Revert", async () => {
+  const info = assistant("msg_a", 1)
+  await withRenderedSession([info], { [info.id]: [textPart("prt_a", info.id, "chosen reply")] }, async (app) => {
+    await waitForFrame(app, (frame) => frame.includes("chosen reply"))
+    await hit(app, "chosen reply", MouseButton.RIGHT)
+    const menu = app.captureCharFrame()
+    expect(menu).toContain("Message Actions")
+    expect(menu).toContain("Revert")
+    expect(menu).not.toMatch(/Retry|Copy|Fork/)
+  }, { width: 100, height: 36 })
+})
+
+test.each(["gap", "thought", "tool"])("message actions: right click on %s leaves child disclosure alone", async (target) => {
+  const info = assistant("msg_parts", 1)
+  const thought: Part = {
+    id: "prt_a", sessionID: sid, messageID: info.id, type: "reasoning",
+    text: "First reasoning line\n2\n3\n4\n5\nsecret tail", time: { start: 1, end: 2 },
+  }
+  const tool = completedToolPart("prt_c", info.id, "read", { filePath: "sample.ts" })
+  if (tool.type !== "tool") throw new Error("expected tool")
+  const failure: Part = { ...tool, state: { status: "error", input: { filePath: "sample.ts" }, error: "missing sample", time: { start: 1, end: 2 } } }
+  await withRenderedSession([info], { [info.id]: [thought, textPart("prt_b", info.id, "message body"), failure] }, async (app) => {
+    const frame = await waitForFrame(app, (f) => f.includes("展开查看完整推理") && f.includes("sample.ts"))
+    const marker = target === "gap" ? "message body" : target === "thought" ? "First reasoning line" : "sample.ts"
+    const y = frame.split("\n").findIndex((row) => row.includes(marker))
+    expect(y).toBeGreaterThan(0)
+    await app.mockMouse.click(10, target === "gap" ? y - 1 : y, MouseButton.RIGHT)
+    await pumpFrames(app, 3)
+    const menu = app.captureCharFrame()
+    expect(menu).toContain("Message Actions")
+    expect(menu).not.toContain("secret tail")
+    expect(menu).not.toContain("missing sample")
+    if (target === "gap") return
+    await hit(app, "esc")
+    await hit(app, marker)
+    expect(app.captureCharFrame()).toContain(target === "tool" ? "missing sample" : "secret tail")
+  }, { width: 100, height: 66 })
+})
+
+test.each(["cancel", "confirm", "busy", "unchanged"])("message actions: confirm assistant revert: %s", async (action) => {
+  const chosen = assistant("msg_middle", 2)
+  const last = assistant("msg_last", 3)
+  const writes: unknown[] = []
+  await withRenderedSession([user("msg_user", 1), chosen, last], {
+    msg_user: [textPart("prt_user", "msg_user", "request")],
+    msg_middle: [textPart("prt_middle", chosen.id, "middle reply")],
+    msg_last: [textPart("prt_last", last.id, "last reply")],
+  }, async (app) => {
+    await waitForFrame(app, (frame) => frame.includes("middle reply"))
+    await hit(app, "middle reply", MouseButton.RIGHT)
+    await hit(app, "Revert")
+    expect(app.captureCharFrame()).toContain("this message and all later messages")
+    expect(writes).toBeEmpty()
+    await hit(app, action === "cancel" ? "Cancel" : "Confirm")
+    if (action === "busy" || action === "unchanged") {
+      await waitForFrame(app, (frame) => frame.includes("Could not revert"))
+      expect(app.captureCharFrame()).toContain("last reply")
+    }
+    expect(writes).toEqual(action === "cancel" ? [] : [[`/session/${sid}/revert`, { messageID: chosen.id }]])
+  }, { width: 100, height: 42 }, async (url, request) => {
+    if (request?.method !== "POST") return undefined
+    writes.push([url.pathname, await request.json()])
+    if (action === "busy") return json({ name: "BusyError" }, { status: 409 })
+    return json(action === "unchanged" ? {} : { revert: { messageID: chosen.id } })
+  })
+})
+
+function revertEvent(messageID?: string): GlobalEvent {
+  const info = {
+    id: sid, directory, projectID: "proj_test", slug: sid, version: "1", title: sid,
+    time: { created: 1, updated: 2 }, revert: messageID ? { messageID } : undefined,
+  }
+  return { directory, project: "proj_test", payload: { id: "evt_" + (messageID ?? "clear"), type: "session.updated", properties: { sessionID: sid, info } } }
+}
+
+test("message actions: reveal a reverted suffix without restoring it", async () => {
+  const a = assistant("msg_a", 1)
+  const b = assistant("msg_b", 2)
+  const writes: string[] = []
+  await withRenderedSession([a, b], {
+    msg_a: [textPart("prt_a", a.id, "first reply")], msg_b: [textPart("prt_b", b.id, "second reply")],
+  }, async (app, emit) => {
+    await waitForFrame(app, (frame) => frame.includes("first reply") && frame.includes("second reply"))
+    emit(revertEvent(a.id))
+    const collapsed = await waitForFrame(app, (frame) => frame.includes("reverted"))
+    expect(collapsed).toContain("Selected message reverted · 2 total")
+    expect(collapsed).not.toContain("first reply")
+    await hit(app, "Click to reveal")
+    expect(app.captureCharFrame()).toContain("first reply")
+    await hit(app, "second reply", MouseButton.RIGHT)
+    expect(app.captureCharFrame()).not.toContain("Message Actions")
+    await hit(app, "Click to hide")
+    expect(app.captureCharFrame()).not.toContain("second reply")
+    await hit(app, "Click to reveal")
+    emit(revertEvent(b.id))
+    const next = await waitForFrame(app, (frame) => frame.includes("Selected message reverted · 1 total"))
+    expect(next).not.toContain("second reply")
+    expect(next).toContain("first reply")
+    expect(writes).toBeEmpty()
+    await hit(app, "Selected message reverted · 1 total")
+    await hit(app, "Confirm")
+    expect(writes).toEqual([`/session/${sid}/unrevert`])
+    emit(revertEvent())
+    await waitForFrame(app, (frame) => frame.includes("second reply") && !frame.includes("Click to reveal"))
+    emit(revertEvent(b.id))
+    await waitForFrame(app, (frame) => frame.includes("Click to reveal"))
+    await hit(app, "Click to reveal")
+    expect(app.captureCharFrame()).toContain("second reply")
+    emit({ directory, project: "proj_test", payload: { id: "evt_cleanup", type: "message.updated", properties: {
+      sessionID: sid, info: { ...b, hidden: { time: 3, reason: "undo" } },
+    } } })
+    emit(revertEvent())
+    const cleaned = await waitForFrame(app, (frame) => frame.includes("first reply") && !frame.includes("second reply"))
+    expect(cleaned).not.toContain("Click to hide")
+    expect(cleaned).not.toContain("Click to reveal")
+  }, { width: 100, height: 42 }, (url, request) => {
+    if (request?.method !== "POST") return undefined
+    writes.push(url.pathname)
+    return json({})
+  })
+})
+
+test("message actions: redo keeps the independent draft across session switches and clears an undo refill", async () => {
+  const first = user("msg_user", 1)
+  const reply = assistant("msg_reply", 2)
+  const next = user("msg_next", 3)
+  const other = "ses_other"
+  const writes: string[] = []
+  const data = (id: string) => ({ id, directory, projectID: "proj_test", slug: id, version: "1", title: id, time: { created: 1, updated: 2 } })
+  let boundary: string | undefined
+  await withRenderedSession([first, reply, next], {
+    msg_user: [textPart("prt_user", first.id, "first request")],
+    msg_reply: [textPart("prt_reply", reply.id, "assistant answer")],
+    msg_next: [textPart("prt_next", next.id, "second request")],
+  }, async (app, emit, ctx) => {
+    const draft = { input: "draft @a", parts: [{
+      type: "file", mime: "text/plain", filename: "a", url: "file:///a",
+      source: { type: "file", path: "a", text: { start: 6, end: 8, value: "@a" } },
+    }] } satisfies Parameters<NonNullable<typeof ctx.prompt.current>["set"]>[0]
+    ctx.prompt.current?.set(draft)
+    await waitForFrame(app, (frame) => frame.includes("assistant answer"))
+    await hit(app, "assistant answer", MouseButton.RIGHT)
+    await hit(app, "Revert")
+    await hit(app, "Confirm")
+    expect(writes).toEqual([reply.id])
+    emit(revertEvent(reply.id))
+    await waitForFrame(app, (frame) => frame.includes("2 total"))
+    expect(ctx.prompt.current?.current.input).toBe("draft @a")
+    expect(ctx.prompt.current?.current.parts.map((part) => part.type === "file" && part.url)).toEqual(["file:///a"])
+    ctx.keymap.dispatchCommand("session.redo")
+    await waitForFrame(app, () => boundary === next.id)
+    emit(revertEvent(next.id))
+    await waitForFrame(app, (frame) => frame.includes("1 total"))
+    ctx.route.navigate({ type: "session", sessionID: other })
+    await waitForFrame(app, (frame) => frame.includes("other session"))
+    ctx.route.navigate({ type: "session", sessionID: sid })
+    await waitForFrame(app, (frame) => frame.includes("1 total"))
+    ctx.keymap.dispatchCommand("session.redo")
+    await pumpFrames(app, 4)
+    expect(writes).toEqual([reply.id, next.id, "restore"])
+    expect(ctx.prompt.current?.current.input).toBe("draft @a")
+    expect(ctx.prompt.current?.current.parts.map((part) => part.type === "file" && part.url)).toEqual(["file:///a"])
+    emit(revertEvent())
+    await waitForFrame(app, (frame) => frame.includes("second request"))
+    ctx.keymap.dispatchCommand("session.undo")
+    await waitForFrame(app, () => ctx.prompt.current?.current.input === "second request")
+    emit(revertEvent(next.id))
+    await waitForFrame(app, (frame) => frame.includes("1 total"))
+    ctx.keymap.dispatchCommand("session.redo")
+    await pumpFrames(app, 3)
+    expect(ctx.prompt.current?.current.input).toBe("")
+  }, { width: 100, height: 44 }, async (url, request) => {
+    if (url.pathname === `/session/${other}`) return json(data(other))
+    if (url.pathname === `/session/${other}/children`) return json([])
+    if (url.pathname === `/session/${other}/message`) return json([{
+      info: { ...first, sessionID: other, id: "msg_other" },
+      parts: [{ ...textPart("prt_other", "msg_other", "other session"), sessionID: other }],
+    }])
+    if (url.pathname === `/session/${sid}/revert`) {
+      const payload: { messageID: string } = await request?.json()
+      boundary = payload.messageID
+      writes.push(boundary)
+    }
+    if (url.pathname === `/session/${sid}/unrevert`) {
+      boundary = undefined
+      writes.push("restore")
+    }
+    if ([`/session/${sid}`, `/session/${sid}/revert`, `/session/${sid}/unrevert`].includes(url.pathname)) {
+      return json({ ...data(sid), revert: boundary ? { messageID: boundary } : undefined })
+    }
+    return undefined
+  }, true)
 })
 
 test("legacy shell running animation labels intent while keeping the command visible", async () => {
@@ -611,12 +866,12 @@ test.each([10, 12])("effective tool fold counts %s paired rows in split view", a
 })
 
 test("scrolling over wrapped tool previews moves the session and keeps the first rows", async () => {
-  const history = user("msg_user", 0)
-  const info = { ...assistant("msg_fold_scroll", 1), finish: "tool-calls" }
+  const history = Array.from({ length: 4 }, (_, i) => user(`msg_history_${i}`, i))
+  const info = { ...assistant("msg_fold_scroll", 4, "msg_history_3"), finish: "tool-calls" }
   const shell = toolPart("part_shell", info.id, "x".repeat(1100))
   const generic = { ...toolPart("part_tool", info.id, `first row\n${"y".repeat(1100)}`), tool: "fixture_tool" }
-  await withRenderedSession([history, info], {
-    [history.id]: [textPart("part_history", history.id, "history\n".repeat(60))],
+  await withRenderedSession([...history, info], {
+    ...Object.fromEntries(history.map((item) => [item.id, [textPart(`part_${item.id}`, item.id, "history\n".repeat(15))]])),
     [info.id]: [shell, generic],
   }, async (app) => {
     await waitForFrame(app, (frame) => frame.split("Click to expand").length === 3)
@@ -692,21 +947,31 @@ test.each(["bash", "write", "write-overwrite", "edit", "apply_patch", "fixture_t
   }, { width: 100, height: 60 })
 })
 
-test("apply_patch keeps long per-file cards independently collapsible", async () => {
+test.each(["update", "add"])("apply_patch keeps long per-file cards independently collapsible: %s", async (type) => {
   const info = { ...assistant("msg_patch_isolation", 1), finish: "tool-calls" }
-  const patch = (name: string) => [
-    `diff --git a/${name}.txt b/${name}.txt`,
-    `--- a/${name}.txt`,
-    `+++ b/${name}.txt`,
-    "@@ -1 +1,24 @@",
-    "-old",
-    ...Array.from({ length: 24 }, (_, index) => `+${name} line ${index + 1}`),
-  ].join("\n")
+  const patch = (name: string, operation = "update") => {
+    const file = name + ".txt"
+    const before = operation === "add" ? "" : "old\n"
+    const after = Array.from({ length: 24 }, (_, i) => `${name} line ${i + 1}\n`).join("")
+    return {
+      type: operation,
+      filePath: file,
+      relativePath: file,
+      deletions: operation === "add" ? 0 : 1,
+      patch: createTwoFilesPatch(file, file, before, after),
+    }
+  }
   const part = completedToolPart("part_patch_isolation", info.id, "apply_patch", {}, {
-    files: ["alpha", "beta"].map((name) => ({ type: "update", filePath: `${name}.txt`, relativePath: `${name}.txt`, deletions: 1, patch: patch(name) })),
+    files: [patch("alpha", type), patch("beta")],
   })
   await withRenderedSession([info], { [info.id]: [part] }, async (app) => {
     await waitForFrame(app, (frame) => frame.split("Click to expand").length === 3)
+    if (type === "add") {
+      const display = app.captureCharFrame()
+      expect(display).toContain("# Created alpha.txt +24 -0")
+      expect(display).toMatch(/^.{0,20}\b1\s+alpha line 1/m)
+      expect(display).toMatch(/^.{70,}\+\s*beta line 1/m)
+    }
     // 两个真实 ApplyPatch 文件都超过阈值；测试不提供 stateKey，隔离完全由生产接线决定。
     await click(app, "Click to expand")
     await waitForFrame(app, (frame) => frame.includes("alpha line 24") && frame.includes("Click to collapse"))
@@ -718,16 +983,39 @@ test("apply_patch keeps long per-file cards independently collapsible", async ()
     // 逐文件展开后单独收起 alpha，beta 必须继续保持完整正文。
     await click(app, "Click to collapse")
     await waitForFrame(app, (frame) => !frame.includes("alpha line 24") && frame.includes("beta line 24") && frame.includes("Click to expand") && frame.includes("Click to collapse"))
-  }, { width: 100, height: 80 })
+  }, { width: type === "add" ? 200 : 100, height: 80 })
 })
 
-test("new Write collapsed preview preserves expanded line numbers and syntax color", async () => {
+test.each(["write", "edit", "apply_patch"] as const)("new Write-style source keeps line numbers and syntax color: %s", async (tool) => {
   const info = { ...assistant("msg_write_source_preview", 1), finish: "tool-calls" }
   // 30 行 Markdown 触发真实折叠；普通正文尾行同时提供默认颜色和独立完整性标记。
   const content = ["# Canonical Implementation Plan", "", "> Status: audit-required",
     ...Array.from({ length: 26 }, (_, index) => `> Body line ${index + 4}`), "Body line 30"].join("\n")
-  const part = completedToolPart("part_write_source_preview", info.id, "write", { filePath: "plan.md", content }, { filepath: "plan.md", exists: false })
+  const input = { filePath: "plan.md" }
+  const diff = createTwoFilesPatch(input.filePath, input.filePath, "", content)
+  const inputs = {
+    write: { ...input, content },
+    edit: { ...input, edits: [{ oldString: "", newString: "proposal" }] },
+    apply_patch: {},
+  }
+  const metadata = {
+    write: { filepath: input.filePath, exists: false },
+    edit: { diff },
+    apply_patch: {
+      files: [{
+        type: "add",
+        filePath: input.filePath,
+        relativePath: input.filePath,
+        patch: diff,
+        deletions: 0,
+      }],
+    },
+  }
+  const part = completedToolPart("part_source_preview", info.id, tool, inputs[tool], metadata[tool])
   await withRenderedSession([info], { [info.id]: [part] }, async (app) => {
+    const initial = await waitForFrame(app, (frame) => frame.includes("Canonical Implementation Plan"))
+    const first = initial.split("\n").find((line) => line.includes("Canonical Implementation Plan"))
+    expect(first).toMatch(/^.{0,20}\b1\s+# Canonical/)
     await click(app, "Click to expand")
     // 尾部字面量不是算法推导值，能直接证明展开正文没有被 preview 预算截断。
     await waitForFrame(app, (frame) => frame.includes("Click to collapse") && frame.includes("Body line 30"))
@@ -743,7 +1031,7 @@ test("new Write collapsed preview preserves expanded line numbers and syntax col
     })
     // 展开态是已知正常表示，行号与颜色都作为折叠态的独立参照。
     const expandedLine = app.captureCharFrame().split("\n").find((line) => line.includes("Canonical Implementation Plan"))
-    expect(expandedLine).toMatch(/\b1\s+# Canonical/)
+    expect(expandedLine).toMatch(/^.{0,20}\b1\s+# Canonical/)
     const expectedColor = spanColor(app, "Canonical Implementation Plan")
     expect(expectedColor).toBeDefined()
 
@@ -767,7 +1055,7 @@ test("new Write collapsed preview preserves expanded line numbers and syntax col
     // 再次展开验证 preview 驻留不妨碍 BlockTool 重建完整 body。
     await click(app, "Click to expand")
     await waitForFrame(app, (frame) => frame.includes("Click to collapse") && frame.includes("Body line 30"))
-  }, { width: 100, height: 60 })
+  }, { width: tool === "write" ? 100 : 200, height: 60 })
 })
 
 test.each([false, true])("legacy patch card gaps inherit one Part margin: afterText=%s", async (afterText) => {

@@ -1,6 +1,8 @@
 import { createMemo } from "solid-js"
 import { useSync } from "../../context/sync"
 import { DialogSelect } from "../../ui/dialog-select"
+import { DialogConfirm } from "../../ui/dialog-confirm"
+import { useToast } from "../../ui/toast"
 import { useSDK } from "../../context/sdk"
 import { useRoute } from "../../context/route"
 import { useClipboard } from "../../context/clipboard"
@@ -21,6 +23,7 @@ export function DialogMessage(props: {
 }) {
   const sync = useSync()
   const sdk = useSDK()
+  const toast = useToast()
   const message = createMemo(() => sync.data.message[props.sessionID]?.find((x) => x.id === props.messageID))
   const route = useRoute()
 
@@ -48,19 +51,42 @@ export function DialogMessage(props: {
           title: "Revert",
           value: "session.revert",
           description: "undo messages and file changes",
-          onSelect: (dialog: DialogContext) => {
+          onSelect: async (dialog: DialogContext) => {
             const msg = message()
             if (!msg) return
-
-            void sdk.client.session.revert({
-              sessionID: props.sessionID,
-              messageID: msg.id,
-            })
-
-            if (props.setPrompt) {
-              props.setPrompt(extractPromptInfo(msg.id))
+            const target = {
+              sessionID: msg.sessionID,
+              messageID: msg.id
             }
-            dialog.clear()
+            const assistant = msg.role === "assistant"
+            if (assistant) {
+              const confirmed = await DialogConfirm.show(
+                dialog,
+                "Revert message",
+                "Revert this message and all later messages, including their file changes?",
+              )
+              if (!confirmed) return
+            }
+            if (!assistant) {
+              props.setPrompt?.(extractPromptInfo(msg.id))
+              dialog.clear()
+            }
+            await sdk.client.session.revert(target, {
+              throwOnError: true
+            }).then(
+              ({ data }) => {
+                if (assistant && data.revert?.messageID !== target.messageID) {
+                  toast.show({
+                    variant: "error",
+                    message: "Could not revert this message"
+                  })
+                }
+              },
+              () => toast.show({
+                variant: "error",
+                message: "Could not revert messages and file changes"
+              }),
+            )
           },
         },
         {
@@ -145,7 +171,11 @@ export function DialogMessage(props: {
         },
         // #520：先复用原有 option handler 再收窄集合，确保 continuation 没有复制出来的 Revert 实现。
         // Goal continuation 的 synthetic 正文不能 Copy/Retry/Fork；保留同一个 Revert owner，避免第二套回退路径。
-      ].filter((option) => !props.goalContinuation || option.value === "session.revert")}
+      ].filter(
+        (option) =>
+          option.value === "session.revert" ||
+          (!props.goalContinuation && message()?.role === "user")
+      )}
     />
   )
 }
