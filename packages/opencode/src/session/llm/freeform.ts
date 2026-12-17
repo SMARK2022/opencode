@@ -4,6 +4,7 @@ import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-
 import type { Tool } from "ai"
 import type { Provider } from "@/provider/provider"
 import type { Auth } from "@/auth"
+import { isRecord } from "@/util/record"
 
 // 本地 /api.json 不含格式能力，按 models.opencode.ai v2 的 Responses 清单精确匹配。
 const subscription: readonly string[] = [
@@ -60,8 +61,13 @@ export function adapter(tools: Record<string, DirectTool>, supported: readonly F
   return {
     prepare(params: LanguageModelV3CallOptions) {
       if (!provider.endsWith(".responses")) return
+      // SDK 将 allowed_tools 的每个引用固定编码为 function，声明必须同型。
+      const allowed = params.providerOptions?.openai?.allowedTools
+      const names = isRecord(allowed) && Array.isArray(allowed.toolNames)
+        ? allowed.toolNames
+        : []
       if (supported.length) params.tools = params.tools?.map((tool) => {
-        if (tool.type !== "function") return tool
+        if (tool.type !== "function" || names.includes(tool.name)) return tool
         const freeform = tools[tool.name]?.freeform
         if (!freeform) return tool
         const definition = {

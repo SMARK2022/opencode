@@ -115,6 +115,40 @@ describe("OpenAI freeform tools with other parameters", () => {
     expect(parsed(raw, definition)).toMatchObject({ input: { code: "ls", mode: "safe", ratio: 150, cwd: "C:\\src" } })
   })
 
+  const strings = { type: "array", items: { type: "string" } }
+
+  test("describes string array options and preserves array order and escapes", () => {
+    const definition = tool({ inputSchema: schema({ files: strings }), freeform: format })
+    const entry = required(resolve(definition))
+    const args = OpenAIFreeform.args(definition, entry)
+    expect(args.format).toMatchObject({ syntax: "lark", definition: expect.stringContaining('"["') })
+    expect(args.description).toContain("`files` (string[])")
+    expect(args.description).toContain('// @options: {"files": ["..."]}')
+    const header = String.raw`// @options: {"files":[ "C:\\work", "b\"c", "a" ]}`
+    const input = { files: ["C:\\work", 'b"c', "a"], code: "x" }
+    expect(parsed(header + "\nx", entry).input).toEqual(input)
+    expect(OpenAIFreeform.toRaw(entry, input, header)).toBe(header + "\nx")
+    expect(OpenAIFreeform.toRaw(entry, { code: "x", files: [] }, header)).toBe('// @options: {"files":[]}\nx')
+  })
+
+  test("supports either branch order for string or string array options", () => {
+    const single = { type: "string" }
+    for (const anyOf of [[single, strings], [strings, single]]) {
+      const definition = tool({ inputSchema: schema({ files: { anyOf } }), freeform: format })
+      const entry = required(resolve(definition))
+      expect(OpenAIFreeform.description(definition, entry)).toContain("`files` (string | string[])")
+      expect(entry.options?.grammar).toContain('| "["')
+      for (const [raw, files] of [
+        ['// @options: {"files":"*.ts"}\nx', "*.ts"],
+        ['// @options: {"files":["a","b"]}\nx', ["a", "b"]],
+      ] as const) {
+        const input = { code: "x", files }
+        expect(parsed(raw, entry).input).toEqual(input)
+        expect(OpenAIFreeform.toRaw(entry, input)).toBe(raw)
+      }
+    }
+  })
+
   test("requires the line when a parameter is required", () => {
     const definition = required(resolve(
       tool({ inputSchema: schema({ path: { type: "string" } }, ["code", "path"]), freeform: format }),
@@ -157,11 +191,19 @@ describe("OpenAI freeform tools with other parameters", () => {
     expect(resolve(tool({ inputSchema: executeSchema, freeform: { ...format, field: "script" } }))).toBeUndefined()
   })
 
+  test("preserves a literal options prefix without inventing tool parameters", () => {
+    const code = '// @options: {"timeout":1}\nnext'
+    const raw = "// @options: {}\n" + code
+    expect(OpenAIFreeform.toRaw(options, { code })).toBe(raw)
+    expect(parsed(raw)).toEqual({ input: { code }, header: "// @options: {}" })
+    expect(OpenAIFreeform.toRaw(options, { code }, "// @options: { }")).toBe("// @options: { }\n" + code)
+  })
+
   test("sends an order-free grammar and a description built from the schema", () => {
     expect(options.options?.grammar).toBe(
       [
         "start: ff_line ff_body | ff_plain",
-        'ff_line: "// @options:" " "* "{" " "* ff_pair (" "* "," " "* ff_pair)* " "* "}" "\\n"',
+        'ff_line: "// @options:" " "* "{" " "* (ff_pair (" "* "," " "* ff_pair)*)? " "* "}" "\\n"',
         'ff_pair: "\\"timeout\\"" " "* ":" " "* /[1-9][0-9]*/ | "\\"background\\"" " "* ":" " "* ("true" | "false")',
         "ff_body: /[\\s\\S]+/",
         String.raw`ff_plain: /(?:[^\/]|\/[^\/]|\/\/[^ ]|\/\/ [^@]|\/\/ @[^o]|\/\/ @o[^p]|\/\/ @op[^t]|\/\/ @opt[^i]|\/\/ @opti[^o]|\/\/ @optio[^n]|\/\/ @option[^s]|\/\/ @options[^:])[\s\S]*|\/|\/\/|\/\/ |\/\/ @|\/\/ @o|\/\/ @op|\/\/ @opt|\/\/ @opti|\/\/ @optio|\/\/ @option|\/\/ @options/`,
@@ -172,6 +214,7 @@ describe("OpenAI freeform tools with other parameters", () => {
         "Run code",
         "",
         "To set the parameters below, start with a `// @options:` line holding a JSON object of them, then write `code` from the next line. Leave the line out to use the defaults.",
+        "If the body starts with `// @options:` and you need no options, put `// @options: {}` on a separate line first.",
         "- `timeout` (integer): How long to wait.",
         "- `background` (boolean)",
         "For example:",

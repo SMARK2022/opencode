@@ -37,7 +37,7 @@ export const resolve = (tool: Definition, formats: ReadonlyArray<Freeform["type"
     format: tool.freeform,
     options: {
       fields,
-      description: describe(field, fields),
+      description: describe(field, fields, tool.freeform),
       grammar: lark ? lineGrammar(fields, rules, tool.freeform) : undefined,
     },
   }
@@ -54,12 +54,17 @@ function optionsFor(input: JsonSchema, field: string): OptionField[] {
     }))
 }
 
+const allowsEmptyHeader = (fields: ReadonlyArray<OptionField>, format: Freeform) =>
+  format.type === "text" && fields.length > 0 && !fields.some((item) => item.required)
+
 const lineGrammar = (fields: ReadonlyArray<OptionField>, rules: ReadonlyArray<string>, format: Freeform) => {
   const body = format.type === "text" ? "ff_body" : "fb_start"
   const plain = format.type === "text" ? "ff_plain" : body
+  const pairs = 'ff_pair (" "* "," " "* ff_pair)*'
+  const options = allowsEmptyHeader(fields, format) ? `(${pairs})?` : pairs
   return [
     `start: ff_line ${body}${fields.some((item) => item.required) ? "" : ` | ${plain}`}`,
-    `ff_line: ${larkString(PREFIX)} " "* "{" " "* ff_pair (" "* "," " "* ff_pair)* " "* "}" "\\n"`,
+    `ff_line: ${larkString(PREFIX)} " "* "{" " "* ${options} " "* "}" "\\n"`,
     `ff_pair: ${fields.map((item, index) => `${larkString(encodeJson(item.name))} " "* ":" " "* ${rules[index]}`).join(" | ")}`,
     ...(format.type === "text"
       ? ["ff_body: /[\\s\\S]+/", `ff_plain: /${notStartingWith(PREFIX)}/`]
@@ -69,6 +74,21 @@ const lineGrammar = (fields: ReadonlyArray<OptionField>, rules: ReadonlyArray<st
   ].join("\n")
 }
 
+const stringRule = '/"(?:[^"\\\\\\x00-\\x1f]|\\\\["\\\\\\/bfnrt]|\\\\u[0-9a-fA-F]{4})*"/'
+const arrayRule = `"[" " "* (${stringRule} (" "* "," " "* ${stringRule})* " "*)? "]"`
+
+const isStringArray = (schema: unknown) =>
+  isRecord(schema) && schema.type === "array" && isRecord(schema.items) && schema.items.type === "string"
+
+function listOption(schema: JsonSchema) {
+  if (isStringArray(schema)) return { type: "string[]", rule: arrayRule }
+  const choices = schema.anyOf
+  if (!Array.isArray(choices) || choices.length !== 2) return undefined
+  if (!choices.some(isStringArray)) return undefined
+  if (!choices.some((item) => isRecord(item) && item.type === "string")) return undefined
+  return { type: "string | string[]", rule: `(${stringRule} | ${arrayRule})` }
+}
+
 const valueRule = (schema: JsonSchema) => {
   if (Array.isArray(schema.enum))
     return schema.enum.length === 0
@@ -76,8 +96,8 @@ const valueRule = (schema: JsonSchema) => {
       : `(${schema.enum.map((item) => larkString(encodeJson(item))).join(" | ")})`
   if (schema.type === "boolean") return '("true" | "false")'
   if (schema.type === "number") return "/-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/"
-  if (schema.type === "string") return '/"(?:[^"\\\\\\x00-\\x1f]|\\\\["\\\\\\/bfnrt]|\\\\u[0-9a-fA-F]{4})*"/'
-  if (schema.type !== "integer") return undefined
+  if (schema.type === "string") return stringRule
+  if (schema.type !== "integer") return listOption(schema)?.rule
   const lowest = minimum(schema)
   if (lowest >= 1) return "/[1-9][0-9]*/"
   return lowest >= 0 ? "/0|[1-9][0-9]*/" : "/-?(?:0|[1-9][0-9]*)/"
@@ -89,16 +109,24 @@ const minimum = (schema: JsonSchema) =>
     typeof schema.exclusiveMinimum === "number" ? schema.exclusiveMinimum + 1 : -Infinity,
   )
 
-const describe = (field: string, fields: ReadonlyArray<OptionField>) => {
+const describe = (field: string, fields: ReadonlyArray<OptionField>, format: Freeform) => {
   const required = fields.filter((item) => item.required)
   const example = required.length > 0 ? required : [fields.find((item) => item.schema.type === "boolean") ?? fields[0]]
   return [
     required.length === 0
       ? `To set the parameters below, start with a \`${PREFIX}\` line holding a JSON object of them, then write \`${field}\` from the next line. Leave the line out to use the defaults.`
       : `Start with a \`${PREFIX}\` line holding a JSON object of the parameters below, then write \`${field}\` from the next line.`,
+    ...(allowsEmptyHeader(fields, format)
+      ? [`If the body starts with \`${PREFIX}\` and you need no options, put \`${PREFIX} {}\` on a separate line first.`]
+      : []),
     ...fields.map(
-      (item) =>
-        `- \`${item.name}\` (${Array.isArray(item.schema.enum) ? `one of ${item.schema.enum.map((value) => encodeJson(value)).join(", ")}` : String(item.schema.type)}${item.required ? ", required" : ""})${typeof item.schema.description === "string" ? `: ${item.schema.description}` : ""}`,
+      (item) => {
+        const type = Array.isArray(item.schema.enum)
+          ? `one of ${item.schema.enum.map((value) => encodeJson(value)).join(", ")}`
+          : listOption(item.schema)?.type ?? String(item.schema.type)
+        const detail = typeof item.schema.description === "string" ? `: ${item.schema.description}` : ""
+        return `- \`${item.name}\` (${type}${item.required ? ", required" : ""})${detail}`
+      },
     ),
     "For example:",
     `${PREFIX} {${example.map((item) => `${encodeJson(item.name)}: ${encodeJson(sample(item.schema))}`).join(", ")}}`,
@@ -110,6 +138,7 @@ const sample = (schema: JsonSchema) => {
   if (Array.isArray(schema.enum)) return schema.enum[0]
   if (schema.type === "boolean") return true
   if (schema.type === "string") return "..."
+  if (listOption(schema)) return ["..."]
   return Math.max(1, minimum(schema))
 }
 
@@ -135,13 +164,13 @@ export const toRaw = (custom: Custom, input: unknown, header?: unknown) => {
   if (!isRecord(input)) return encodeJson(input ?? {})
   const value = input[custom.field]
   if (typeof value !== "string") return encodeJson(input)
-  const fields = custom.options?.fields ?? []
+  if (!custom.options) return value
+  const fields = custom.options.fields
   const options = encodeJson(pick(fields, input))
-  if (options === "{}") return value
-  if (typeof header === "string") {
-    const saved = Option.getOrUndefined(decodeLine(header))
-    if (saved && encodeJson(pick(fields, saved)) === options) return header + "\n" + value
-  }
+  const reserved = value.startsWith(PREFIX) && allowsEmptyHeader(fields, custom.format)
+  if (options === "{}" && !reserved) return value
+  const saved = Option.getOrUndefined(decodeLine(header))
+  if (saved && encodeJson(pick(fields, saved)) === options) return header + "\n" + value
   return PREFIX + " " + options + "\n" + value
 }
 
@@ -157,7 +186,8 @@ export const parse = (custom: Custom | undefined, raw: string) => {
   return { input: encodeJson({ ...options, [custom.field]: raw.slice(end + 1) }), header }
 }
 
-const decodeLine = (header: string) => decodeArguments(header.slice(PREFIX.length))
+const decodeLine = (header: unknown) =>
+  typeof header === "string" ? decodeArguments(header.slice(PREFIX.length)) : Option.none()
 
 const field = (custom: Custom | undefined) => custom?.field ?? "input"
 

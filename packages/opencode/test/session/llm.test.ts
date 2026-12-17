@@ -5,6 +5,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import path from "path"
 import { APICallError, tool, type ModelMessage } from "ai"
+import { createOpenAI } from "@ai-sdk/openai"
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
+import { FreeformTools } from "@/session/llm/freeform"
 import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import { InstanceRef } from "../../src/effect/instance-ref"
 import { HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
@@ -29,6 +32,39 @@ import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { LayerNodePlatform } from "@opencode-ai/core/effect/app-node-platform"
 import { ProviderError } from "@/provider/error"
+
+test("Freeform keeps SDK allowed_tools function references aligned with declarations", async () => {
+  const model = createOpenAI({
+    apiKey: "test",
+    fetch: Object.assign(
+      async () => new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } }),
+      { preconnect: () => undefined },
+    ),
+  }).responses("gpt-5.4")
+  const fields = { bash: "command", grep: "pattern", execute: "code" }
+  const tools = Object.fromEntries(
+    Object.entries(fields).map(([name, field]) => [
+      name,
+      { inputSchema: z.object({ [field]: z.string() }), freeform: { type: "text" as const, field } },
+    ]),
+  )
+  const params: LanguageModelV3CallOptions = {
+    prompt: [],
+    tools: Object.entries(fields).map(([name, field]) => ({
+      type: "function",
+      name,
+      inputSchema: { type: "object", properties: { [field]: { type: "string" } }, required: [field] },
+    })),
+    providerOptions: { openai: { allowedTools: { mode: "required", toolNames: ["bash", "grep"] } } },
+  }
+  FreeformTools.adapter(tools, ["text", "lark"], model.provider).prepare(params)
+  const result = await model.doStream(params)
+  const functions = [{ type: "function", name: "bash" }, { type: "function", name: "grep" }]
+  expect(result.request?.body).toMatchObject({
+    tools: [...functions, { type: "custom", name: "execute" }],
+    tool_choice: { type: "allowed_tools", mode: "required", tools: functions },
+  })
+})
 
 type ConfigModel = NonNullable<NonNullable<ConfigV1.Info["provider"]>[string]["models"]>[string]
 

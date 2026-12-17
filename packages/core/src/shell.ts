@@ -437,7 +437,7 @@ export function guidance(file: string, platform: NodeJS.Platform) {
   const shell = name(file)
   return [
     `Shell: ${file}`,
-    "JSON decoding happens once; execute native quoting and newlines without extra escaping. Native multiline scripts are allowed.",
+    "JSON arguments are decoded once. Use native quoting and newlines without extra escaping. Native multiline scripts are allowed.",
     // PowerShell 跨平台仍使用自身语法，不能根据 OS 把它误判为 Bash。
     ...(ps(file) ? [
       "Use PowerShell syntax; read environment variables with $env:NAME, not export NAME=...; use $null, not /dev/null.",

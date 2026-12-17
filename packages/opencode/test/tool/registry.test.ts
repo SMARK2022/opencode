@@ -1,5 +1,6 @@
 // 注册表描述与库的公开说明比较，捕获两个提示词出口漂移。
 import { CodeMode } from "@opencode-ai/codemode"
+import { OpenAIFreeform } from "@opencode-ai/llm"
 import { afterEach, describe, expect, spyOn } from "bun:test"
 import path from "path"
 import fs from "fs/promises"
@@ -220,6 +221,70 @@ describe("tool.registry", () => {
       const ids = yield* registry.ids()
 
       expect(ids).toContain("execute")
+    }),
+  )
+
+  const freeform = (name: string) => Effect.gen(function* () {
+    const registry = yield* ToolRegistry.Service
+    const agents = yield* Agent.Service
+    const tools = yield* registry.tools({
+      providerID: ProviderV2.ID.openai,
+      modelID: ModelV2.ID.make("gpt-5.4"),
+      agent: yield* agents.defaultInfo(),
+    })
+    const item = tools.find((entry) => entry.id === name)
+    if (!item) throw new Error(`Missing ${name}`)
+    const definition = {
+      name,
+      description: item.description,
+      inputSchema: { ...ToolJsonSchema.fromTool(item) },
+      freeform: item.freeform,
+    }
+    const custom = OpenAIFreeform.resolve(definition, ["text", "lark"])
+    if (!custom) throw new Error(`Expected Freeform ${name}`)
+    return { custom, args: OpenAIFreeform.args(definition, custom) }
+  })
+
+  withCodeMode.instance("Bash Freeform preserves native multiline commands and shell options", () =>
+    Effect.gen(function* () {
+      const { custom, args } = yield* freeform("bash")
+      expect(args.format).toMatchObject({ type: "grammar", syntax: "lark" })
+      expect(args.description).toContain("JSON arguments are decoded once")
+      const command = String.raw`$path = "C:\src"` + "\r\n" + String.raw`echo "$path\new"`
+      const header = String.raw`// @options: {"workdir":"C:\\src","timeout":5000,"compress_output":false,"description":"Show path"}`
+      const raw = header + "\n" + command
+      const input = {
+        command,
+        workdir: "C:\\src",
+        timeout: 5000,
+        compress_output: false,
+        description: "Show path",
+      }
+      expect(JSON.parse(OpenAIFreeform.parse(custom, raw).input)).toEqual(input)
+      expect(OpenAIFreeform.toRaw(custom, input, header)).toBe(raw)
+    }),
+  )
+
+  withCodeMode.instance("Grep Freeform preserves regexes and string or array filters", () =>
+    Effect.gen(function* () {
+      const { custom, args } = yield* freeform("grep")
+      expect(args.format).toMatchObject({ type: "grammar", syntax: "lark" })
+      expect(args.description).toContain("`include` (string | string[])")
+      expect(args.description).toContain("`exclude` (string | string[])")
+      const pattern = String.raw`\badd\s*\(`
+      const header = '// @options: {"include":["*.ts", "*.js"], "exclude":"build/**", "path":"src", "timeout":5000}'
+      const raw = header + "\n" + pattern
+      const input = {
+        pattern,
+        include: ["*.ts", "*.js"],
+        exclude: "build/**",
+        path: "src",
+        timeout: 5000,
+      }
+      expect(JSON.parse(OpenAIFreeform.parse(custom, raw).input)).toEqual(input)
+      expect(OpenAIFreeform.toRaw(custom, input, header)).toBe(raw)
+      expect(JSON.parse(OpenAIFreeform.parse(custom, pattern).input)).toEqual({ pattern })
+      expect(OpenAIFreeform.toRaw(custom, { pattern: "// @options:" })).toBe("// @options: {}\n// @options:")
     }),
   )
 

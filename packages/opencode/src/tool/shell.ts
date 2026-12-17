@@ -841,6 +841,10 @@ export const ShellTool = Tool.define(
         return {
           description: prompt.description + (compressionGuidance ? "\n\n" + compressionGuidance : ""),
           parameters: prompt.parameters,
+          freeform: {
+            type: "text",
+            field: "command",
+          },
           // 程序按真实退出码分支；模型文本与用户面板的输出各自保留原投影。
           output: Schema.Struct({
             content: Schema.String,

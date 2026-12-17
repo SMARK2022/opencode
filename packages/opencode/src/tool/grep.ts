@@ -51,6 +51,7 @@ export const GrepTool = Tool.define(
     return {
       description: DESCRIPTION,
       parameters: Parameters,
+      freeform: { type: "text", field: "pattern" },
       output: Schema.Struct({
         matches: Schema.Array(Schema.Struct({ path: Schema.String, line: FileSystem.Match.fields.line,
           offset: FileSystem.Match.fields.offset, content: Schema.String,
