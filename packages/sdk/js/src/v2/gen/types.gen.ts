@@ -2097,7 +2097,7 @@ export type ProviderConfig = {
      */
     headerTimeout?: number | false
     /**
-     * Timeout in milliseconds from request dispatch to the first streamed SSE chunk and between subsequent chunks. Each received chunk resets the window. Default is 180000 (3 minutes). Set to false to disable timeout.
+     * Timeout in milliseconds from request dispatch to the first response body bytes and between subsequent chunks, including HTTP and adapted WebSocket responses. Each received chunk resets the window. Default is 180000 (3 minutes). Set to false to disable this idle timeout.
      */
     chunkTimeout?: number | false
     [key: string]:
