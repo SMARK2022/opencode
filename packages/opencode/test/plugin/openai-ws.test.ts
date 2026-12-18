@@ -9,6 +9,36 @@ import { OpenAIWebSocket } from "../../src/plugin/openai/ws"
 import { OpenAIWebSocketPool, TITLE_HEADER } from "../../src/plugin/openai/ws-pool"
 
 describe("plugin.openai.ws", () => {
+  for (const firstEvent of [false, true]) {
+    test(`preserves timeout reasons ${firstEvent ? "after" : "before"} the first websocket event`, async () => {
+      const ready = Promise.withResolvers<void>()
+      await using server = await createWebSocketServer((socket) => {
+        socket.once("message", () => {
+          if (firstEvent) socket.send(JSON.stringify({ type: "response.output_text.delta", delta: "hello" }))
+          ready.resolve()
+        })
+      })
+      const send = OpenAIWebSocketPool.createWebSocketFetch({ url: server.url, streamRetries: 0 })
+      const abort = new AbortController()
+      const reason = new DOMException("Provider deadline expired", "TimeoutError")
+      const pending = send(server.url, streamRequest(undefined, abort.signal))
+      try {
+        await ready.promise
+        if (firstEvent) {
+          const response = await pending
+          abort.abort(reason)
+          expect(await readTextError(response.text())).toBe(reason)
+          return
+        }
+        abort.abort(reason)
+        expect(await pending.catch((error: unknown) => error)).toBe(reason)
+        expect(server.httpRequests).toHaveLength(0)
+      } finally {
+        send.close()
+      }
+    })
+  }
+
   test("derives websocket URLs and sends auth plus protocol headers", async () => {
     let headers: IncomingMessage["headers"] | undefined
     await using server = await createWebSocketServer((_socket, request) => {

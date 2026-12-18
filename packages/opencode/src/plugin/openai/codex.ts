@@ -1,6 +1,7 @@
 import { NetworkProxy } from "@opencode-ai/core/network-proxy"
 import { CodexHeaders } from "@opencode-ai/core/plugin/provider/codex-headers"
 import type { Hooks, PluginInput } from "@opencode-ai/plugin"
+import type { Auth } from "@opencode-ai/sdk/v2"
 import { OAUTH_DUMMY_KEY } from "../../auth"
 import { setTimeout as sleep } from "node:timers/promises"
 import { createServer } from "http"
@@ -276,6 +277,18 @@ function waitForOAuthCallback(pkce: PkceCodes, state: string): Promise<TokenResp
   })
 }
 
+const codexHooks = new WeakSet<Hooks>()
+
+export function isCodexAuthPlugin(hooks: Hooks) {
+  return codexHooks.has(hooks)
+}
+
+export async function BuiltinCodexAuthPlugin(input: PluginInput) {
+  const hooks = await CodexAuthPlugin(input, { experimentalWebSockets: true })
+  codexHooks.add(hooks)
+  return hooks
+}
+
 export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPluginOptions = {}): Promise<Hooks> {
   const issuer = options.issuer ?? ISSUER
   const codexApiEndpoint = options.codexApiEndpoint ?? CODEX_API_ENDPOINT
@@ -333,7 +346,7 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
     },
     auth: {
       provider: "openai",
-      async loader(getAuth) {
+      async loader(getAuth: () => Promise<Auth | undefined>) {
         const auth = await getAuth()
         const websocketFetch = options.experimentalWebSockets
           ? OpenAIWebSocketPool.createWebSocketFetch({
@@ -349,7 +362,7 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
           websocketFetches.push(websocketFetch)
           websocketFetchInstalled = true
         }
-        if (auth.type !== "oauth") return websocketFetch ? { fetch: websocketFetch } : {}
+        if (auth?.type !== "oauth") return websocketFetch ? { fetch: websocketFetch } : {}
 
         let refreshPromise:
           | Promise<{
@@ -377,7 +390,7 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
             }
 
             const currentAuth = await getAuth()
-            if (currentAuth.type !== "oauth")
+            if (currentAuth?.type !== "oauth")
               return websocketFetch ? websocketFetch(requestInput, init) : NetworkProxy.fetch(requestInput, { ...init, purpose: "provider" })
 
             const authWithAccount = currentAuth as typeof currentAuth & { accountId?: string }
@@ -445,11 +458,11 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
             // #169：改写到 Codex API 后强制官方头（含可配置 codexApiEndpoint）
             if (url.href === new URL(codexApiEndpoint).href) {
               Object.entries(CODEX_HEADERS).forEach(([key, value]) => headers.set(key, value))
+              headers.set("accept", "text/event-stream")
             }
 
             const requestInit = {
               ...init,
-              body: init?.body,
               headers,
             }
             if (websocketFetch && parsed.pathname.endsWith("/responses")) return websocketFetch(url, requestInit)

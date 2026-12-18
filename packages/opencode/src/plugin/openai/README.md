@@ -1,6 +1,6 @@
 # OpenAI Responses WebSocket
 
-Enabled by default on `local`, `dev`, and `beta`. On `latest` and `prod`, set `OPENCODE_EXPERIMENTAL_WEBSOCKETS=true`.
+Enabled by default on all release channels. HTTP and WebSocket use the same system proxy and bypass rules.
 
 ## Flow
 
@@ -14,7 +14,8 @@ Enabled by default on `local`, `dev`, and `beta`. On `latest` and `prod`, set `O
 ## Lifetime
 
 - Connect timeout: 15 seconds.
-- Idle timeout: 5 minutes.
+- Active requests use the Provider's `chunkTimeout` and total `timeout`; HTTP fallback has the same response-body protection, independent of Content-Type.
+- Unused connections are pruned after 5 minutes.
 - After a completed response, keep the socket for reuse.
 - Reuse a socket for up to 55 minutes, then replace it on the next request.
 

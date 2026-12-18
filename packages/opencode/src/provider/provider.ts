@@ -8,6 +8,8 @@ import { NoSuchModelError, type Provider as SDK } from "ai"
 import { Npm } from "@opencode-ai/core/npm"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { Plugin } from "../plugin"
+import type { Hooks } from "@opencode-ai/plugin"
+import { isCodexAuthPlugin } from "../plugin/openai/codex"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { type LanguageModelV3 } from "@ai-sdk/provider"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
@@ -118,13 +120,13 @@ function bodyBytes(body: unknown) {
 
 function progressDeadline(
   ms: number, ctl: AbortController,
-  timingInput: FetchTiming, signal: AbortSignal | null,
+  timingInput: FetchTiming, signal: AbortSignal,
 ) {
-  // 该对象覆盖同一个 Provider attempt 的 headers 前等待和 SSE body 读取，避免两个 deadline 之间出现空窗。
+  // 从请求发出到正文结束共用一个进度窗口，心跳字节也会续期。
   // `timeout` 负责整请求绝对上限；这里的 timer 只负责“没有 raw progress”的连续窗口。
   // raw chunk 而不是 AI SDK semantic event 是重置依据，心跳/注释字节也属于真实 transport progress。
   let timer: ReturnType<typeof setTimeout> | undefined
-  // reader 只在拿到 SSE Response 后存在，但 deadline 在 fetch dispatch 前就必须启动。
+  // 响应头到达前也使用同一个进度窗口。
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let readerCanceled = false
   // timeout 可能发生在 reader.read() 等待期间；保存 reject 才能把同一个错误传给 stream consumer。
@@ -137,7 +139,7 @@ function progressDeadline(
   let lastChunkAt = Date.now()
   // 这些计数只用于 timing diagnostics，不参与 deadline 计算，也不改变模型输出。
   const stop = () => {
-    signal?.removeEventListener("abort", stop)
+    signal.removeEventListener("abort", onAbort)
     // 所有终态都经过这里清理 timer；不在每次 read() 创建独立 timer，避免累积或双重窗口。
     // stop() 设计为幂等操作，fetch failure、EOF、consumer cancel 可以按各自路径重复调用。
     if (timer) clearTimeout(timer)
@@ -153,15 +155,29 @@ function progressDeadline(
     await current.cancel(reason)
   }
 
+  const onAbort = () => {
+    stop()
+    const reject = rejectRead
+    rejectRead = undefined
+    reject?.(signal.reason)
+    void cancelReader(signal.reason).catch((error) => {
+      timing(timingInput, "body.error", errorFields(error))
+    })
+  }
+
   const expire = () => {
     timer = undefined
     // 首个 chunk 之前也必须复用 SSE_READ_TIMEOUT，否则 MessageV2 会把同一个无进度失败误判成用户取消。
     // 保留目标的 ResponseStreamError 类型及 retryable transport code，不退化成普通 Error。
     // 先保存 expired 再 abort，确保迟到的 fetch fulfillment 仍会观察到同一个可分类错误。
     // rejectRead 只唤醒当前 pull；cancelReader 负责通知底层 body，二者缺一都会留下悬挂请求。
-    const error = Object.assign(new ProviderError.ResponseStreamError("SSE read timed out"), { code: "SSE_READ_TIMEOUT" })
+    // SDK 的 JSON/错误正文处理器只原样传递标准超时名，实例类型继续供会话分类。
+    const error = Object.assign(new ProviderError.ResponseStreamError("SSE read timed out"), {
+      code: "SSE_READ_TIMEOUT",
+      name: "TimeoutError",
+    })
     expired = error
-    timing(timingInput, "sse.timeout", {
+    timing(timingInput, "body.timeout", {
       chunkTimeoutMs: ms,
       idleMs: Date.now() - lastChunkAt,
       chunkCount,
@@ -169,10 +185,6 @@ function progressDeadline(
       maxGapMs,
     })
     ctl.abort(error)
-    const reject = rejectRead
-    rejectRead = undefined
-    reject?.(error)
-    void cancelReader(error).catch(() => {})
   }
 
   const arm = () => {
@@ -185,8 +197,9 @@ function progressDeadline(
   }
 
   const read = async () => {
+    signal.throwIfAborted()
     // fetch/reader 的 AbortError 必须原样进入已有 error mapping；只有 expire() 产生 SSE_READ_TIMEOUT。
-    if (!reader) throw expired ?? new Error("SSE reader is unavailable")
+    if (!reader) throw expired ?? new Error("Response reader is unavailable")
     if (expired) throw expired
     // currentReader 固定本次 promise 的 owner，避免 cancelReader 清空共享 reader 后读到新状态。
     const currentReader = reader
@@ -210,9 +223,8 @@ function progressDeadline(
   }
 
   const wrap = (res: Response) => {
-    // 非 SSE response 不存在“chunk 间隔”，因此 response headers 到达即完成这条 progress contract。
-    // JSON/error response 继续沿原有 response 处理路径，只有 SSE body 才需要 raw chunk timer。
-    if (ms <= 0 || !res.body || !res.headers.get("content-type")?.includes("text/event-stream")) {
+    signal.throwIfAborted()
+    if (!res.body) {
       stop()
       return res
     }
@@ -221,14 +233,14 @@ function progressDeadline(
     readerCanceled = false
     // cancel同步关闭controller；共享标志阻止在途pull恢复后写入迟到chunk或EOF。
     let released = false
-    // SSE 复用 dispatch 时已经启动的 timer；这里不能重新给 headers 赠送一个完整窗口。
+    // 响应头到达不能为首块等待重新赠送一个完整窗口。
     // 返回新的 Response 只替换 body，保留状态和 headers，避免改变 Provider adapter 的协议行为。
     const body = new ReadableStream<Uint8Array>({
       async pull(ctrl) {
         const part = await read().catch((error) => {
           const fields = errorFields(error)
           if (fields.errorCode !== "SSE_READ_TIMEOUT") {
-            timing(timingInput, "sse.error", { chunkCount, bytes, maxGapMs, ...fields })
+            timing(timingInput, "body.error", { chunkCount, bytes, maxGapMs, ...fields })
           }
           throw error
         })
@@ -237,7 +249,7 @@ function progressDeadline(
           // close 前置位使 done 分支与 cancel() 互斥：任一路径生效后另一路径不得再触碰 controller。
           released = true
           // 正常 EOF 是 progress lifecycle 的终点，不能再让 timer 在 stream close 后触发。
-          timing(timingInput, "sse.end", { chunkCount, bytes, maxGapMs })
+          timing(timingInput, "body.end", { chunkCount, bytes, maxGapMs })
           ctrl.close()
           return
         }
@@ -249,7 +261,7 @@ function progressDeadline(
         chunkCount++
         bytes += part.value.byteLength
         maxGapMs = Math.max(maxGapMs, gapMs)
-        if (chunkCount === 1) timing(timingInput, "sse.first_chunk", { gapMs, bytes: part.value.byteLength })
+        if (chunkCount === 1) timing(timingInput, "body.first_chunk", { gapMs, bytes: part.value.byteLength })
         // enqueue 后才把 raw bytes 交给下游；deadline 的重置点仍是 transport read 完成时刻。
         ctrl.enqueue(part.value)
       },
@@ -269,7 +281,7 @@ function progressDeadline(
       statusText: res.statusText,
     })
   }
-  signal?.addEventListener("abort", stop, { once: true })
+  signal.addEventListener("abort", onAbort, { once: true })
   return { start: arm, stop, wrap }
 }
 
@@ -282,33 +294,31 @@ function timeoutController(ms: number) {
   }
 }
 
-// Applies the `headerTimeout`, `chunkTimeout` (SSE idle) and `timeout` provider options at the
+// Applies the `headerTimeout`, `chunkTimeout` (body idle) and `timeout` provider options at the
 // fetch layer, on top of `options.fetch` when a custom fetch is configured.
 // 共享包装显式接收请求身份与所属日志环境，普通SDK和Gateway不再依赖旧内联闭包。
 function timeoutFetch(options: Record<string, any>, model: { providerID: string; id: string }, bridge: EffectBridge.Shape) {
   const customFetch = options["fetch"]
-        // [local-smark] chunk 空闲超时:两个 SSE body 字节之间无数据达此时长才中止(心跳/注释字节会重置计时器)。
-        // 上游默认 300s 收紧为 180s——挂起连接更早暴露;触发的 SSE_READ_TIMEOUT 同样可重试,显式正值/false 仍可覆盖。
-        const chunkTimeout = options["chunkTimeout"] ?? 180_000
+  const chunkTimeout = options["chunkTimeout"] ?? 180_000
   const headerTimeout = options["headerTimeout"] ?? 300_000
   const timeout = options["timeout"]
 
   return async (input: any, init?: BunFetchRequestInit & { timeout?: false | number }) => {
     const opts = init ?? {}
-    const chunkAbortCtl = typeof chunkTimeout === "number" && chunkTimeout > 0 ? new AbortController() : undefined
+    const chunkAbortCtl = new AbortController()
     const headerTimeoutMs = headerTimeout === false ? undefined : headerTimeout
     const headerTimeoutCtl = typeof headerTimeoutMs === "number" ? timeoutController(headerTimeoutMs) : undefined
     const signals: AbortSignal[] = []
 
     if (opts.signal) signals.push(opts.signal)
-    if (chunkAbortCtl) signals.push(chunkAbortCtl.signal)
+    signals.push(chunkAbortCtl.signal)
     if (headerTimeoutCtl) signals.push(headerTimeoutCtl.signal)
     // 总期限加入既有取消链，显式 false 仍关闭此期限；路由恢复必须保留同一组合信号。
     if (timeout !== false)
       signals.push(AbortSignal.timeout(typeof timeout === "number" ? timeout : DEFAULT_TIMEOUT_MS))
 
-    const combined = signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
-    if (combined) opts.signal = combined
+    const combined = AbortSignal.any(signals)
+    opts.signal = combined
 
           const configuredUserAgent = requestUserAgent(options)
           // #169：配置 UA 无条件覆盖；AI SDK 常追加后缀导致 startsWith 失败
@@ -345,19 +355,18 @@ function timeoutFetch(options: Record<string, any>, model: { providerID: string;
                   ? options["timeout"]
                   : DEFAULT_TIMEOUT_MS,
           })
-          // [local-smark] deadline 仅在 chunk 超时配置时存在——与 chunkAbortCtl 条件同源；
-          // progressDeadline 提供连续进度窗口（首块+块间），arm 内部对 ms<=0 自守护
-          const deadline = chunkAbortCtl
-            ? progressDeadline(chunkTimeout, chunkAbortCtl, timingInput, combined)
-            : undefined
-          deadline?.start()
+          // 关闭空闲期限后，总期限和用户取消仍须中断适配器交付的正文读取。
+          const deadline = progressDeadline(
+            typeof chunkTimeout === "number" ? chunkTimeout : 0, chunkAbortCtl, timingInput, combined,
+          )
+          deadline.start()
           // direct/custom 必须共享同一份 transport policy，否则 adapter 分支会丢失
           // Bun idle timeout 的显式关闭意图，导致同一个 Provider 在不同 route 上出现不同等待上限。
           const transport = { ...opts, purpose: "provider" as const, timeout: false as const }
           const res = await (
             customFetch ? NetworkProxy.fetchWithRoute(customFetch, input, transport) : NetworkProxy.fetch(input, transport)
           ).catch((error) => {
-            deadline?.stop()
+            deadline.stop()
             timing(timingInput, "fetch.error", errorFields(error))
             throw error
           }).finally(() => headerTimeoutCtl?.clear())
@@ -366,11 +375,9 @@ function timeoutFetch(options: Record<string, any>, model: { providerID: string;
           timing(timingInput, "fetch.response", {
             status: res.status,
             contentType,
-            isSSE: contentType?.includes("text/event-stream") ?? false,
+            declaredSSE: contentType?.includes("text/event-stream") ?? false,
           })
 
-          // [local-smark] deadline 仅在配置 chunk 超时时存在；wrap 对非 event-stream / 空 body 响应会停止窗口并原样透传
-          if (!deadline) return res
           return deadline.wrap(res)
   }
 }
@@ -1780,6 +1787,9 @@ const layer = Layer.effect(
           providers[providerID] = mergeDeep(match, provider)
         }
 
+        const canLoadPluginAuth = (hook: Hooks, id: ProviderV2.ID, stored: boolean) =>
+          stored || (isCodexAuthPlugin(hook) && Boolean(providers[id] ?? cfg.provider?.[id]))
+
         // load plugins first so config() hook runs before reading cfg.provider
         const plugins = yield* plugin.list()
 
@@ -2021,7 +2031,7 @@ const layer = Layer.effect(
           if (disabled.has(providerID)) continue
 
           const stored = yield* auth.get(providerID).pipe(Effect.orDie)
-          if (!stored) continue
+          if (!canLoadPluginAuth(plugin, providerID, Boolean(stored))) continue
           if (!plugin.auth.loader) continue
 
           const options = yield* Effect.promise(() =>
@@ -2047,9 +2057,8 @@ const layer = Layer.effect(
             if (disabled.has(aliasProviderID)) continue
             const aliasDB = database[aliasProviderID]
             if (!aliasDB) continue
-            // #114：别名自身无凭证则不跑 loader，避免空 oauth 污染 options
             const stored = yield* auth.get(aliasProviderID).pipe(Effect.orDie)
-            if (!stored) continue
+            if (!canLoadPluginAuth(plugin, aliasProviderID, Boolean(stored))) continue
             if (!plugin.auth.loader) continue
             const options = yield* Effect.promise(() =>
               runWithAlias(aliasID, baseProvider, () =>

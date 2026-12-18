@@ -5,7 +5,7 @@ import WebSocket from "ws"
 import { APICallError } from "ai"
 import { ProviderError } from "@/provider/error"
 import { errorMessage } from "@/util/error"
-import { ProxyEnv } from "@/util/proxy-env"
+import { NetworkProxy } from "@opencode-ai/core/network-proxy"
 import { isRecord } from "@/util/record"
 
 export const PROTOCOL_HEADER = "responses_websockets=2026-02-06"
@@ -69,25 +69,21 @@ export function isAbortError(error: unknown): error is DOMException {
   return error instanceof DOMException && error.name === "AbortError"
 }
 
-export function connectResponsesWebSocket(options: ConnectResponsesWebSocketOptions) {
+export async function connectResponsesWebSocket(options: ConnectResponsesWebSocketOptions) {
+  options.signal?.throwIfAborted()
+  const route = await NetworkProxy.resolveProxyRoute(
+    options.url.replace(/^wss:/, "https:").replace(/^ws:/, "http:"),
+    "provider",
+  )
+  options.signal?.throwIfAborted()
   return new Promise<WebSocket>((resolve, reject) => {
-    if (options.signal?.aborted) {
-      reject(abortError(options.signal))
-      return
-    }
-
     const headers: Record<string, string> = {
       ...options.headers,
       "openai-beta": options.headers["openai-beta"] ?? PROTOCOL_HEADER,
     }
     delete headers["content-length"]
 
-    // Bun does not apply HTTP(S)_PROXY to WebSockets unless the proxy is supplied explicitly.
-    const proxy =
-      typeof Bun === "undefined"
-        ? undefined
-        : ProxyEnv.getProxyForUrl(options.url.replace(/^wss:/, "https:").replace(/^ws:/, "http:"))
-    const connect = { headers, ...(proxy ? { proxy } : {}) }
+    const connect = { headers, ...(route.type === "proxy" ? { proxy: route.proxy } : {}) }
     const socket = new WebSocket(options.url, connect)
     const timeout = options.timeout
       ? setTimeout(() => {
@@ -369,8 +365,8 @@ function cancelError(reason: unknown) {
 
 function abortError(signal: AbortSignal | undefined) {
   const reason = signal?.reason
-  if (isAbortError(reason)) return reason
-  return new DOMException(reason instanceof Error ? reason.message : "Aborted", "AbortError")
+  if (reason instanceof Error) return reason
+  return new DOMException("Aborted", "AbortError")
 }
 
 function closeMessage(message: string, code: number, reason: Buffer) {

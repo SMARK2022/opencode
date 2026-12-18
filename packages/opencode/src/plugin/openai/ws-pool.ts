@@ -28,13 +28,13 @@ const DEFAULT_IDLE_TIMEOUT = 5 * 60 * 1000
 const DEFAULT_MAX_CONNECTION_AGE = 55 * 60 * 1000
 const CONNECTION_LIMIT_REACHED_CODE = "websocket_connection_limit_reached"
 
-export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
-  const httpFetch = options?.httpFetch ?? globalThis.fetch
+export function createWebSocketFetch(options: CreateWebSocketFetchOptions = {}) {
+  const httpFetch = options.httpFetch ?? globalThis.fetch
   const pool = new Map<string, PoolEntry>()
-  const connectTimeout = options?.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT
-  const idleTimeout = options?.idleTimeout ?? DEFAULT_IDLE_TIMEOUT
-  const maxConnectionAge = options?.maxConnectionAge ?? DEFAULT_MAX_CONNECTION_AGE
-  const streamRetries = options?.streamRetries ?? 5
+  const connectTimeout = options.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT
+  const idleTimeout = options.idleTimeout ?? DEFAULT_IDLE_TIMEOUT
+  const maxConnectionAge = options.maxConnectionAge ?? DEFAULT_MAX_CONNECTION_AGE
+  const streamRetries = options.streamRetries ?? 5
   const pruneTimer = setInterval(() => prune(), Math.min(idleTimeout, 60_000))
   if (typeof pruneTimer === "object" && "unref" in pruneTimer && typeof pruneTimer.unref === "function") {
     pruneTimer.unref()
@@ -44,6 +44,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
     const url = input instanceof URL ? input.toString() : typeof input === "string" ? input : input.url
     const internalHeaders = OpenAIWebSocket.normalizeHeaders(init?.headers)
     const httpInit = withoutInternalHeaders(init)
+    const signal = init?.signal ?? undefined
 
     if (init?.method !== "POST" || !new URL(url).pathname.endsWith("/responses")) {
       return httpFetch(input, httpInit)
@@ -84,11 +85,11 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
     try {
       entry.socket = await socket(
         entry,
-        options?.url ?? url,
+        options.url ?? url,
         OpenAIWebSocket.normalizeHeaders(httpInit?.headers),
         connectTimeout,
         maxConnectionAge,
-        init?.signal,
+        signal,
       )
       let resolveFirstEvent: (event: boolean | OpenAIWebSocket.WrappedError) => void = () => {}
       let rejectFirstEvent: (error: Error) => void = () => {}
@@ -99,8 +100,9 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
       const response = OpenAIWebSocket.streamResponsesWebSocket({
         socket: entry.socket,
         body,
-        idleTimeout,
-        signal: init?.signal ?? undefined,
+        // 活动请求由 Provider 的期限保护；池内默认值只用于闲置连接修剪。
+        idleTimeout: options.idleTimeout,
+        signal,
         onFirstEvent: (error) => resolveFirstEvent(error ?? true),
         onTerminal: (event) => {
           entry.busy = false
@@ -144,7 +146,7 @@ export function createWebSocketFetch(options?: CreateWebSocketFetchOptions) {
     } catch (error) {
       entry.busy = false
       entry.lastUsedAt = Date.now()
-      if (OpenAIWebSocket.isAbortError(error)) {
+      if (signal?.aborted || OpenAIWebSocket.isAbortError(error)) {
         entry.streamFailures = 0
         invalidate(entry)
         throw error

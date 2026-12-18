@@ -8,7 +8,8 @@ import { APICallError, tool, type ModelMessage } from "ai"
 import { createOpenAI } from "@ai-sdk/openai"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { FreeformTools } from "@/session/llm/freeform"
-import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { Sse } from "effect/unstable/encoding"
 import { InstanceRef } from "../../src/effect/instance-ref"
 import { HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import z from "zod"
@@ -600,7 +601,7 @@ type Capture = {
 }
 
 const state = {
-  server: null as ReturnType<typeof Bun.serve> | null,
+  server: null as Bun.Server<Request> | null,
   queue: [] as Array<{
     path: string
     response: Response | ((req: Request, capture: Capture) => Response | Promise<Response>)
@@ -679,9 +680,13 @@ function waitStreamingRequest(pathname: string, firstChunkDelayMs = 0) {
 }
 
 beforeAll(() => {
-  state.server = Bun.serve({
+  state.server = Bun.serve<Request>({
     port: 0,
-    async fetch(req) {
+    async fetch(req, server) {
+      if (req.headers.get("upgrade") === "websocket") {
+        server.upgrade(req, { data: req })
+        return undefined
+      }
       const next = state.queue.shift()
       if (!next) {
         return new Response("unexpected request", { status: 500 })
@@ -698,6 +703,30 @@ beforeAll(() => {
       return typeof next.response === "function"
         ? next.response(req, { url, headers: req.headers, body })
         : next.response
+    },
+    websocket: {
+      async message(socket, message) {
+        const next = state.queue.shift()
+        if (!next) throw new Error("Unexpected WebSocket request")
+        const body = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))(message.toString())
+        const req = socket.data
+        const capture = { url: new URL(req.url), headers: req.headers, body }
+        expect(capture.url.pathname.endsWith(next.path)).toBe(true)
+        next.resolve(capture)
+        const response = typeof next.response === "function" ? await next.response(req, capture) : next.response
+        if (!response.body) throw new Error("Expected response body")
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        const parser = Sse.makeParser((event) => {
+          if (event._tag === "Event" && event.data !== "[DONE]") socket.send(event.data)
+        })
+        for (;;) {
+          const part = await reader.read()
+          if (part.done) break
+          parser.feed(decoder.decode(part.value, { stream: true }))
+        }
+        reader.releaseLock()
+      },
     },
   })
 })
@@ -975,10 +1004,10 @@ describe("session.llm.stream", () => {
         yield* Effect.promise(() => Promise.allSettled([request, responseReady.promise, requestAborted.promise]))
         events = providerFetchEvents(logs)
         // 首个 raw chunk 尚未到达时也必须记录同一个 no-progress 失败，不能退回 Bun 的五分钟 idle timeout。
-        expect(events.map((event) => event.phase)).toContain("sse.timeout")
+        expect(events.map((event) => event.phase)).toContain("body.timeout")
         // chunkCount=0 区分 headers 前超时与首 chunk 后 stall；chunkTimeoutMs 断言配置 provenance。
-        expect(events.find((event) => event.phase === "sse.timeout")?.chunkCount).toBe("0")
-        expect(events.find((event) => event.phase === "sse.timeout")?.chunkTimeoutMs).toBe("25")
+        expect(events.find((event) => event.phase === "body.timeout")?.chunkCount).toBe("0")
+        expect(events.find((event) => event.phase === "body.timeout")?.chunkTimeoutMs).toBe("25")
         // abort 必须传播到真实 transport（server handler 的 abort listener 已被触发）。
         expect(requestAborted).toBeDefined()
       })),
@@ -1154,8 +1183,8 @@ describe("session.llm.stream", () => {
         })
         yield* Effect.promise(() => request)
         const events = providerFetchEvents(logs)
-        // 默认 chunk 超时启用 wrapSSE，完整 SSE 里程碑都会出现
-        expect(events.map((event) => event.phase)).toEqual(["fetch.start", "fetch.response", "sse.first_chunk", "sse.end"])
+        // 正文读取记录原始字节进度，独立于协议解析。
+        expect(events.map((event) => event.phase)).toEqual(["fetch.start", "fetch.response", "body.first_chunk", "body.end"])
         // 默认整请求绝对超时 10 分钟（从请求发起计时的硬死线）
         expect(events.find((event) => event.phase === "fetch.start")?.timeoutMs).toBe("600000")
         // 默认 chunk 空闲超时 3 分钟（两个 SSE 字节之间无数据才触发）
@@ -1226,11 +1255,11 @@ describe("session.llm.stream", () => {
         yield* Effect.promise(() => request)
 
         const events = providerFetchEvents(logs)
-        expect(events.map((event) => event.phase)).toEqual(["fetch.start", "fetch.response", "sse.first_chunk", "sse.end"])
+        expect(events.map((event) => event.phase)).toEqual(["fetch.start", "fetch.response", "body.first_chunk", "body.end"])
         expect(events.find((event) => event.phase === "fetch.response")?.status).toBe("200")
-        expect(events.find((event) => event.phase === "fetch.response")?.isSSE).toBe("true")
-        expect(Number(events.find((event) => event.phase === "sse.first_chunk")?.bytes)).toBeGreaterThan(0)
-        expect(Number(events.find((event) => event.phase === "sse.end")?.chunkCount)).toBeGreaterThan(0)
+        expect(events.find((event) => event.phase === "fetch.response")?.declaredSSE).toBe("true")
+        expect(Number(events.find((event) => event.phase === "body.first_chunk")?.bytes)).toBeGreaterThan(0)
+        expect(Number(events.find((event) => event.phase === "body.end")?.chunkCount)).toBeGreaterThan(0)
       })),
     {
       config: () => ({
@@ -1295,13 +1324,12 @@ describe("session.llm.stream", () => {
 
         const events = providerFetchEvents(logs)
         expect(events.map((event) => event.phase)).toContain("fetch.response")
-        // #240：sse.timeout 存在性是本测试的判别核心——wrapSSE 超时分支唯一触发路径
-        expect(events.map((event) => event.phase)).toContain("sse.timeout")
+        expect(events.map((event) => event.phase)).toContain("body.timeout")
         // 断言字符串值：结构化日志字段统一为字符串序列化形态
-        expect(events.find((event) => event.phase === "sse.timeout")?.chunkCount).toBe("1")
+        expect(events.find((event) => event.phase === "body.timeout")?.chunkCount).toBe("1")
         // #240：chunkTimeoutMs 回显配置值 25——证明超时来自该 provider 的配置而非默认
-        expect(events.find((event) => event.phase === "sse.timeout")?.chunkTimeoutMs).toBe("1000")
-        expect(Number(events.find((event) => event.phase === "sse.timeout")?.idleMs)).toBeGreaterThanOrEqual(1000)
+        expect(events.find((event) => event.phase === "body.timeout")?.chunkTimeoutMs).toBe("1000")
+        expect(Number(events.find((event) => event.phase === "body.timeout")?.idleMs)).toBeGreaterThanOrEqual(1000)
       })),
     {
       config: () => ({
@@ -1859,8 +1887,8 @@ describe("session.llm.stream", () => {
         // 等待一个完整 chunkTimeout 周期：若 cancel 未停止 deadline，25ms 定时器此刻必已触发，负断言才有区分力
         yield* Effect.sleep(100)
         const events = providerFetchEvents(logs)
-        // 取消先于 chunkTimeout(25ms) 到达：deadline 不得发出 sse.timeout（否则取消不够 prompt）。
-        expect(events.map((event) => event.phase)).not.toContain("sse.timeout")
+        // 取消先于空闲期限到达时应停止计时。
+        expect(events.map((event) => event.phase)).not.toContain("body.timeout")
       })),
     {
       config: () => ({
@@ -2056,7 +2084,8 @@ describe("session.llm.stream", () => {
 
         expect(capture.url.pathname.endsWith("/responses")).toBe(true)
         expect(body.model).toBe(resolved.api.id)
-        expect(body.stream).toBe(true)
+        expect(body.type).toBe("response.create")
+        expect(body.stream).toBeUndefined()
         expect((body.reasoning as { effort?: string } | undefined)?.effort).toBe("high")
         expect((body.reasoning as { mode?: string } | undefined)?.mode).toBe("pro")
         // 核对实际编码字段；旧模型对照不能被配置定义本身强行加速。

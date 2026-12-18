@@ -2645,7 +2645,7 @@ Array.of("dev", "timestamp", "stderr").forEach((mode) => it.instance(`SSE wrap: 
   const ended = (id: string) =>
     delta
       .split("\n")
-      .filter((line) => line.includes("sse.end") && line.includes(`providerID=${id}`))
+      .filter((line) => line.includes("body.end") && line.includes(`providerID=${id}`))
   expect(ended("race-b")).not.toEqual([])
   expect(ended("race-a")).toEqual([])
 })))
@@ -2716,7 +2716,7 @@ it.instance("provider request byte accounting preserves UTF8 content and stream 
     Effect.scoped,
   )
   const log = yield* Effect.promise(() => Bun.file(logfile).text())
-  expect(log).toContain("sse.end")
+  expect(log).toContain("body.end")
   const line = log
     .split("\n")
     .find((line) => line.includes("fetch.start") && line.includes("bodyBytes="))

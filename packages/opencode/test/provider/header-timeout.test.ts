@@ -2,13 +2,15 @@ import { afterEach, expect } from "bun:test"
 import { createServer, type Server } from "node:http"
 import { getEventListeners } from "node:events"
 import { streamText } from "ai"
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { WebSocketServer } from "ws"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { disposeAllInstances, provideTmpdirInstance } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { awaitWithTimeout, testEffect } from "../lib/effect"
 import { testProviderConfig } from "../lib/test-provider"
 import { Env } from "@/env"
 import { Plugin } from "@/plugin"
@@ -183,6 +185,193 @@ it.live("chunkTimeout can be disabled with false", () =>
     )
   }),
 )
+
+for (const kind of ["headerless", "wrong-mime", "json", "error"] as const) {
+  it.live(`bounds ${kind} response reads with the provider chunk timeout`, () =>
+    Effect.gen(function* () {
+      const server = yield* Effect.acquireRelease(
+        Effect.promise(() => delayedBodyServer(
+          500,
+          kind === "headerless" ? "" : kind === "wrong-mime" ? "text/plain" : "application/json",
+          kind === "error" ? 400 : 200,
+        )),
+        (server) => Effect.sync(() => server.server.close()),
+      )
+      yield* provideTmpdirInstance(() => Effect.gen(function* () {
+        const provider = yield* Provider.Service
+        const model = yield* provider.getModel(ProviderV2.ID.make("test"), ModelV2.ID.make("test-model"))
+        const language = yield* provider.getLanguage(model)
+        const error = yield* Effect.promise(async () => {
+          if (kind === "json") {
+            return Promise.resolve(language.doGenerate({
+              prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+            })).catch((error: unknown) => error)
+          }
+          return firstStreamError(streamText({
+            model: language,
+            maxRetries: 0,
+            onError() {},
+            messages: [{ role: "user", content: "hello" }],
+          }).fullStream)
+        })
+        expect(error).toBeInstanceOf(ProviderError.ResponseStreamError)
+        expect(SessionRetry.retryable(MessageV2.fromError(error, { providerID: model.providerID }), model.providerID))
+          .toEqual({ message: "SSE read timed out" })
+      }), { config: providerConfig(server.url, { chunkTimeout: 50, timeout: 300 }) })
+    }),
+  )
+}
+
+it.live("preserves the deadline when a custom fetch returns a late empty response", () =>
+  provideTmpdirInstance(() => Effect.gen(function* () {
+    const provider = yield* Provider.Service
+    const configured = yield* provider.getProvider(ProviderV2.ID.make("test"))
+    configured.options.fetch = (_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((resolve) => init?.signal?.addEventListener("abort", () => resolve(new Response(null, { status: 204 })), { once: true }))
+    const model = yield* provider.getModel(ProviderV2.ID.make("test"), ModelV2.ID.make("test-model"))
+    const language = yield* provider.getLanguage(model)
+    const error = yield* Effect.promise(() => Promise.resolve(language.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+    })).catch((error: unknown) => error))
+    expect(error).toBeInstanceOf(ProviderError.ResponseStreamError)
+  }), { config: providerConfig("http://127.0.0.1:1", { chunkTimeout: 40 }) }),
+)
+
+for (const mode of ["cancel", "total", "total-no-idle"] as const) {
+  it.live(`settles a custom response reader on ${mode}`, () =>
+    provideTmpdirInstance(() => Effect.gen(function* () {
+      const provider = yield* Provider.Service
+      const configured = yield* provider.getProvider(ProviderV2.ID.make("test"))
+      const abort = new AbortController()
+      const reason = new DOMException("User cancelled", "AbortError")
+      const ready = Promise.withResolvers<void>()
+      configured.options.fetch = async () => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(": heartbeat\n\n"))
+          ready.resolve()
+        },
+      }))
+      const model = yield* provider.getModel(ProviderV2.ID.make("test"), ModelV2.ID.make("test-model"))
+      const language = yield* provider.getLanguage(model)
+      const pending = language.doStream({
+        abortSignal: abort.signal,
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      }).then((result) => firstStreamError(Stream.toAsyncIterable(
+        Stream.fromReadableStream({ evaluate: () => result.stream, onError: (error) => error }),
+      )), (error: unknown) => error)
+      yield* Effect.promise(() => ready.promise)
+      if (mode === "cancel") abort.abort(reason)
+      const error = yield* awaitWithTimeout(Effect.promise(() => pending), "response reader did not settle", 500)
+      if (mode === "cancel") {
+        expect(error).toBe(reason)
+        return
+      }
+      expect(error).toBeInstanceOf(DOMException)
+      expect(error).toHaveProperty("name", "TimeoutError")
+    }), { config: providerConfig("http://127.0.0.1:1", {
+      chunkTimeout: mode === "total-no-idle" ? false : 1000, timeout: mode === "cancel" ? false : 40,
+    }) }),
+  )
+}
+
+for (const contentType of ["", "text/plain"]) {
+  it.live(`parses fragmented SSE and bounds its stalled tail with MIME '${contentType}'`, () =>
+    provideTmpdirInstance(() => Effect.gen(function* () {
+      const provider = yield* Provider.Service
+      const configured = yield* provider.getProvider(ProviderV2.ID.make("test"))
+      configured.options.fetch = async () => new Response(new ReadableStream({
+        start(controller) {
+          const data = ': heartbeat\r\n\r\n' +
+            'data: {"choices":[\r\ndata: {"delta":{"content":"Hi"}}]}\r\n\r\n' +
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}\n\n' +
+            'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'
+          new TextEncoder().encode(data).forEach((byte) => controller.enqueue(Uint8Array.of(byte)))
+        },
+      }), { headers: contentType ? { "content-type": contentType } : {} })
+      const model = yield* provider.getModel(ProviderV2.ID.make("test"), ModelV2.ID.make("test-model"))
+      const language = yield* provider.getLanguage(model)
+      const result = yield* Effect.promise(() => language.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      }))
+      const events: LanguageModelV3StreamPart[] = []
+      const pending = firstStreamError(Stream.toAsyncIterable(Stream.fromReadableStream({
+        evaluate: () => result.stream, onError: (error) => error,
+      }).pipe(Stream.tap((event) => Effect.sync(() => events.push(event))))))
+      const error = yield* awaitWithTimeout(Effect.promise(() => pending), "SSE tail did not time out", 500)
+      expect(error).toBeInstanceOf(ProviderError.ResponseStreamError)
+      expect(events.filter((event) => event.type === "text-delta").map((event) => event.delta).join("")).toBe("Hi")
+      expect(events.find((event) => event.type === "tool-call")).toMatchObject({ toolCallId: "call_1", toolName: "read", input: "{}" })
+    }), { config: providerConfig("http://127.0.0.1:1", { chunkTimeout: 50 }) }),
+  )
+}
+
+for (const credential of ["env", "config", "alias", "fallback"] as const) {
+  it.live(`uses websocket with ${credential} credentials and no stored auth`, () =>
+    withAuthContent(Effect.gen(function* () {
+      const http = yield* Effect.acquireRelease(Effect.sync(() => createServer((_, res) => {
+        if (credential === "fallback") {
+          res.writeHead(200)
+          res.write(": heartbeat\n\n")
+          return
+        }
+        res.writeHead(400, { "content-type": "application/json" })
+        res.end('{"error":{"message":"expected websocket"}}')
+      })), (server) => Effect.sync(() => { server.closeAllConnections(); server.close() }))
+      yield* Effect.promise(() => new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve)))
+      const address = http.address()
+      if (!address || typeof address === "string") throw new Error("No server address")
+      const ws = yield* Effect.acquireRelease(
+        Effect.sync(() => new WebSocketServer({ server: http })),
+        (server) => Effect.sync(() => { for (const socket of server.clients) socket.terminate(); server.close() }),
+      )
+      ws.on("connection", (socket, request) => {
+        expect(request.headers.authorization).toBe("Bearer test-key")
+        socket.once("message", () => {
+          if (credential === "fallback") return socket.close(1009)
+          socket.send(JSON.stringify({
+            type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 0 } },
+          }))
+        })
+      })
+      const id = credential === "alias" ? "openai-copy" : "openai"
+      yield* provideTmpdirInstance(() => Effect.gen(function* () {
+        yield* Env.use.set("OPENAI_API_KEY", credential === "env" ? "test-key" : "")
+        const plugins = yield* Plugin.Service
+        const hooks = yield* plugins.list()
+        hooks.push({ auth: { provider: "openai", methods: [], loader: async (getAuth) =>
+          ({ headers: { "x-auth-kind": (await getAuth()).type } }) } })
+        const provider = yield* Provider.Service
+        const model = yield* provider.getModel(ProviderV2.ID.make(id), ModelV2.ID.make("gpt-5.2"))
+        const language = yield* provider.getLanguage(model)
+        const pending = language.doStream({
+          headers: { "session-id": "test-credential-source" },
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        })
+        if (credential === "fallback") {
+          const error = yield* Effect.promise(() => Promise.resolve(pending).then(
+            (result) => firstStreamError(Stream.toAsyncIterable(Stream.fromReadableStream({
+              evaluate: () => result.stream, onError: (error) => error,
+            }))), (error: unknown) => error,
+          ))
+          expect(error).toBeInstanceOf(ProviderError.ResponseStreamError)
+          return
+        }
+        const result = yield* Effect.promise(() => pending)
+        const events = yield* Stream.runCollect(Stream.fromReadableStream({
+          evaluate: () => result.stream, onError: (error) => error,
+        }))
+        expect(events.some((event) => event.type === "finish")).toBe(true)
+        expect(events.some((event) => event.type === "error")).toBe(false)
+      }), { config: { provider: { [id]: {
+        ...(credential === "alias" ? { extends: "openai" } : {}),
+        options: {
+          baseURL: `http://127.0.0.1:${address.port}/v1`,
+          ...(credential === "env" ? {} : { apiKey: "test-key" }), timeout: 1000, chunkTimeout: 100,
+        },
+      } } } })
+    }), {}),
+  )
+}
 
 it.live("headerTimeout aborts when response headers do not arrive", () =>
   Effect.gen(function* () {
@@ -408,9 +597,11 @@ async function delayedHeaderServer(delay: number): Promise<{ server: Server; url
   return { server, url: `http://127.0.0.1:${address.port}` }
 }
 
-async function delayedBodyServer(delay: number): Promise<{ server: Server; url: string }> {
+async function delayedBodyServer(
+  delay: number, contentType = "text/event-stream", status = 200,
+): Promise<{ server: Server; url: string }> {
   const server = createServer((_, res) => {
-    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.writeHead(status, contentType ? { "content-type": contentType } : {})
     res.flushHeaders()
     setTimeout(() => {
       res.end('data: {"choices":[{"delta":{"content":"late"}}]}\n\ndata: [DONE]\n\n')

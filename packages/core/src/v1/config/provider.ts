@@ -150,14 +150,15 @@ export const Info = Schema.Struct({
         chunkTimeout: Schema.optional(
           Schema.Union([PositiveInt, Schema.Literal(false)]).annotate({
             description:
-              // [local-smark] chunk 空闲超时默认 3 分钟:挂起连接更早暴露;显式正值/false 仍可覆盖。
-              // [local-smark] 文案与 progressDeadline 语义对齐：dispatch 起算、每块重置，
-              // 旧文案只描述块间隔窗口，会误导 provider 集成方对超时行为的预期；false 禁用语义保留
-              "Timeout in milliseconds from request dispatch to the first streamed SSE chunk and between subsequent chunks. Each received chunk resets the window. Default is 180000 (3 minutes). Set to false to disable timeout.",
+              "Timeout in milliseconds from request dispatch to the first response body bytes and between subsequent chunks, " +
+              "including HTTP and adapted WebSocket responses. Each received chunk resets the window. " +
+              "Default is 180000 (3 minutes). Set to false to disable this idle timeout.",
           }),
         ).annotate({
           description:
-              "Timeout in milliseconds from request dispatch to the first streamed SSE chunk and between subsequent chunks. Each received chunk resets the window. Default is 180000 (3 minutes). Set to false to disable timeout.",
+              "Timeout in milliseconds from request dispatch to the first response body bytes and between subsequent chunks, " +
+              "including HTTP and adapted WebSocket responses. Each received chunk resets the window. " +
+              "Default is 180000 (3 minutes). Set to false to disable this idle timeout.",
         }),
       }),
       [Schema.Record(Schema.String, Schema.Any)],
