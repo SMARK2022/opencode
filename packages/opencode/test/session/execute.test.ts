@@ -60,6 +60,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}, http?: HttpClient.HttpCli
   LayerNode.compile(
     LayerNode.group([
       ToolRegistry.node,
+      Provider.node,
       FSUtil.node,
       Agent.node,
       Session.node,
@@ -469,6 +470,76 @@ const resolveTools = Effect.fn("TestExecute.resolveTools")(function* (
   })
   return { tools: tools.tools, instructions: tools.instructions, sessions, session, processor, user, agent }
 })
+
+it.instance("Execute browses and pages the enabled chat model catalog", () => Effect.gen(function* () {
+  const latest = ProviderTest.model({ family: "atlas", name: "Atlas Chat", variants: { high: {}, default: {} } })
+  const other = ProviderTest.info({ name: "Other" })
+  const own = ProviderTest.info({ name: "My Gateway", models: {
+    "vendor/atlas-v2": latest,
+    "vendor/atlas-v1": { ...latest, release_date: "2024-06-01" },
+    "vendor/image": { ...latest, capabilities: { ...latest.capabilities, output: { ...latest.capabilities.output, text: false } } },
+  } })
+  const catalog = ProviderTest.fake({ list: () => Effect.succeed({ gateway: other, openai: own }) })
+  const fixture = yield* resolveTools().pipe(Effect.provide(catalog.layer))
+  expect(fixture.tools.models).toBeUndefined()
+  const execute = fixture.tools.execute?.execute
+  if (!execute) throw new Error("Expected native Execute")
+  const result = yield* Effect.promise(() => Promise.resolve(execute({ code: `
+    const browse = await tools.$opencode.models({});
+    const first = await tools.$opencode.models({provider:"My Gateway",query:"atlas CHAT",limit:1});
+    const last = await tools.$opencode.models({provider:"OPENAI",all:true,offset:first.next});
+    const empty = await tools.$opencode.models({query:"unknown"});
+    return {browse:browse.providers.map(p=>p.models.map(m=>m.id)),first,last,empty};
+  ` }, { toolCallId: "discover-models", abortSignal: new AbortController().signal, messages: [] })))
+  const data = JSON.parse(scriptResult(result).output)
+  expect(data.browse).toEqual([["openai/vendor/atlas-v2"], ["gateway/gpt-5.2"]])
+  expect(data.first).toEqual({ total: 2, next: 1, providers: [{ id: "openai", name: "My Gateway", models: [{
+    id: "openai/vendor/atlas-v2", name: "Atlas Chat", released: Date.UTC(2025, 0, 1), variants: ["high", "default"],
+    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } }, status: "active",
+  }] }] })
+  expect(data.last).toMatchObject({ total: 2, next: null, providers: [{ models: [{ id: "openai/vendor/atlas-v1" }] }] })
+  expect(data.empty).toEqual({ total: 0, next: null, providers: [] })
+}))
+
+it.instance("a Session rule revokes an advertised models leaf before its invocation", () => Effect.gen(function* () {
+  const fixture = yield* resolveTools()
+  const execute = fixture.tools.execute?.execute
+  if (!execute) throw new Error("Expected native Execute")
+  yield* fixture.sessions.setPermission({
+    sessionID: fixture.session.id, permission: [{ permission: "models", pattern: "*", action: "deny" }],
+  })
+  const result = yield* Effect.tryPromise(() => Promise.resolve(execute({ code: "return await tools.$opencode.models({})" }, {
+    toolCallId: "revoked-models", messages: [],
+  }))).pipe(Effect.exit)
+  expect(Exit.isFailure(result)).toBe(true)
+  const parts = (yield* fixture.sessions.messages({ sessionID: fixture.session.id })).flatMap(message => message.parts)
+  expect(parts.some(part => part.type === "tool" && part.tool === "models")).toBe(false)
+}))
+
+for (const name of ["models", "execute"]) {
+  it.instance(`a custom ${name} keeps its own tool surface`, () => Effect.gen(function* () {
+    const instance = yield* TestInstance
+    const directory = path.join(instance.directory, ".opencode", "tool")
+    yield* Effect.promise(() => mkdir(directory, { recursive: true }))
+    yield* Effect.promise(() => Bun.write(path.join(directory, name + ".ts"),
+      'export default {description:"custom fixture",args:{},async execute(){return "custom"}}'))
+    const fixture = yield* resolveTools()
+    const direct = fixture.tools[name]?.execute
+    if (!direct) throw new Error("Expected custom tool")
+    expect(yield* Effect.promise(() => Promise.resolve(direct({}, { toolCallId: "custom", messages: [] })))).toMatchObject({ output: "custom" })
+    if (name === "execute") {
+      expect(fixture.tools.models).toBeUndefined()
+      expect(fixture.instructions).toEqual([])
+      return
+    }
+    const execute = fixture.tools.execute?.execute
+    if (!execute) throw new Error("Expected native Execute")
+    const result = yield* Effect.promise(() => Promise.resolve(execute({ code: "return await tools.$opencode.models({})" }, {
+      toolCallId: "custom-models", messages: [],
+    })))
+    expect(scriptResult(result).output).toBe("custom")
+  }))
+}
 
 it.instance("input block regular expressions reach the native grep tool intact", () =>
   Effect.gen(function* () {
@@ -2288,6 +2359,8 @@ for (const input of [
       const mode = yield* configuration(input.config)
       const enabled = mode.enabled
       const retained = !enabled || mode.keepTools
+      expect(fixture.tools.models).toBeUndefined()
+      expect(yield* registry.ids()).not.toContain("models")
       expect(Boolean(fixture.tools.execute)).toBe(enabled)
       expect(Boolean(fixture.tools.read)).toBe(retained)
       expect((yield* registry.ids()).includes("execute")).toBe(enabled)
@@ -2301,7 +2374,7 @@ for (const input of [
         sessionID: fixture.session.id,
         model: provider.model,
         agent: fixture.agent,
-        system: ['return tools.$opencode.read("mode.txt").then(page => page.content)'],
+        system: ['return [(await tools.$opencode.read("mode.txt")).content, (await tools.$opencode.models({})).providers[0].models[0].id]'],
         messages: [],
         tools: fixture.tools,
       })
@@ -2310,7 +2383,7 @@ for (const input of [
         .find((p) => p.type === "tool" && p.tool === "execute")
       expect(parent?.type === "tool" && parent.state.status).toBe("completed")
       if (parent?.type === "tool" && parent.state.status === "completed")
-        expect(parent.state.output).toContain("mode succeeds")
+        expect(JSON.parse(scriptResult(parent.state).output)).toEqual(["mode succeeds", "openai/gpt-5.2"])
       // 会话权限禁用 Execute 后，用户选择的原工具显示模式保持不变。
       yield* fixture.sessions.setPermission({
         sessionID: fixture.session.id,
@@ -2318,6 +2391,8 @@ for (const input of [
       })
       const denied = yield* resolveTools(provider.model, undefined, undefined, fixture.session.id)
       expect(denied.tools.execute).toBeUndefined()
+      expect(denied.tools.models).toBeUndefined()
+      expect(denied.instructions).toEqual([])
       expect(Boolean(denied.tools.read)).toBe(retained)
       // 禁用 read 同时从目录移除它，脚本猜到路径也不能绕过真实权限。
       const noRead = yield* resolveTools(provider.model, { read: false })

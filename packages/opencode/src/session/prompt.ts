@@ -365,7 +365,7 @@ const layer = Layer.effect(
       return {
         cancel: cancelSession,
         resolvePromptParts: (template: string) => resolvePromptParts(template),
-        prompt: (input: PromptInput) => prompt(input).pipe(Effect.catch(Effect.die)),
+        prompt: (input: PromptInput) => prompt(input, Boolean(input.model)).pipe(Effect.catch(Effect.die)),
       } satisfies TaskPromptOps
     })
 
@@ -1083,13 +1083,7 @@ const layer = Layer.effect(
         .where(eq(SessionTable.id, sessionID))
         .get()
         .pipe(Effect.orDie)
-      if (current?.model) {
-        return {
-          providerID: ProviderV2.ID.make(current.model.providerID),
-          modelID: ModelV2.ID.make(current.model.id),
-          ...(current.model.variant && current.model.variant !== "default" ? { variant: current.model.variant } : {}),
-        }
-      }
+      if (current?.model) return Session.promptModel(current.model)
       const match = yield* sessions
         // #493：model fallback predicate 只依赖 role/model 热字段——扫描旧 session 不为 summary.diffs 或 Parts 预热。
         .findMessage(sessionID, (info) => info.role === "user" && !!info.model)
@@ -1098,7 +1092,10 @@ const layer = Layer.effect(
       return yield* provider.defaultModel().pipe(Effect.orDie)
     })
 
-    const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (input: PromptInput) {
+    const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
+      input: PromptInput,
+      exactModel: boolean,
+    ) {
       const agentName = input.agent
       const ag = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
       if (!ag) {
@@ -1110,14 +1107,7 @@ const layer = Layer.effect(
       }
 
       const model = input.model ?? ag.model ?? (yield* currentModel(input.sessionID))
-      const same = ag.model && model.providerID === ag.model.providerID && model.modelID === ag.model.modelID
-      const full =
-        !input.variant && ag.variant && same
-          ? yield* provider
-              .getModel(model.providerID, model.modelID)
-              .pipe(Effect.catchIf(Provider.ModelNotFoundError.isInstance, () => Effect.succeed(undefined)))
-          : undefined
-      const variant = input.variant ?? (ag.variant && full?.variants?.[ag.variant] ? ag.variant : undefined)
+      const variant = input.variant ?? (exactModel ? undefined : yield* Agent.modelVariant(ag, model, provider))
 
       const info: SessionV1.User = {
         id: input.messageID ?? MessageID.ascending(),
@@ -1527,12 +1517,15 @@ const layer = Layer.effect(
       return { info, parts }
     }, Effect.scoped)
 
-    const prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn(
+    const prompt: (
+      input: PromptInput,
+      exactModel?: boolean,
+    ) => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn(
       "SessionPrompt.prompt",
-    )(function* (input: PromptInput) {
+    )(function* (input: PromptInput, exactModel = false) {
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       yield* revert.cleanup(session)
-      const message = yield* createUserMessage(input)
+      const message = yield* createUserMessage(input, exactModel)
       // begin 位于用户消息保存之后，读取插件处理及默认模型解析后的真实消息描述。
       const reqUsage = Option.getOrUndefined(yield* Effect.serviceOption(SessionRequestUsage.Service))
       if (reqUsage) {
@@ -1631,6 +1624,8 @@ const layer = Layer.effect(
               }).pipe(
                 Effect.provideService(Plugin.Service, plugin),
                 Effect.provideService(Permission.Service, permission),
+                Effect.provideService(Agent.Service, agents),
+                Effect.provideService(Provider.Service, provider),
                 Effect.provideService(ToolRegistry.Service, registry),
                 Effect.provideService(MCP.Service, mcp),
                 Effect.provideService(Truncate.Service, truncate),
@@ -2267,6 +2262,8 @@ const layer = Layer.effect(
                 }).pipe(
                   Effect.provideService(Plugin.Service, plugin),
                   Effect.provideService(Permission.Service, permission),
+                  Effect.provideService(Agent.Service, agents),
+                  Effect.provideService(Provider.Service, provider),
                   Effect.provideService(ToolRegistry.Service, registry),
                   Effect.provideService(MCP.Service, mcp),
                   Effect.provideService(Truncate.Service, truncate),

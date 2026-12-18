@@ -1,4 +1,5 @@
 import * as Tool from "./tool"
+import { ModelV2 } from "@opencode-ai/core/model"
 import { TaskPrompt } from "@opencode-ai/core/tool/task-prompt"
 import { ToolJsonSchema } from "./json-schema"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -10,10 +11,11 @@ import { Agent } from "../agent/agent"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
-import { Effect, Exit, Schema, Scope } from "effect"
+import { Effect, Exit, Option, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Permission } from "@/permission"
+import { Provider } from "@/provider/provider"
 import { Database } from "@opencode-ai/core/database/database"
 import { InstanceState } from "@/effect/instance-state"
 import { FileEvidence } from "@opencode-ai/core/session/file-evidence"
@@ -65,6 +67,10 @@ const BaseParameterFields = {
   description: Schema.String.annotate({ description: "A short (3-5 words) description of the task" }),
   prompt: Schema.String.annotate({ description: "The task for the agent to perform" }),
   subagent_type: Schema.String.annotate({ description: "The type of specialized agent to use for this task" }),
+  model: Schema.optional(Schema.String).annotate({
+    description:
+      "Only set this when the user explicitly requests a model or variant. Use providerID/modelID or providerID/modelID#variant. Look up chat models in Code Mode with tools.$opencode.models.",
+  }),
   task_id: Schema.optional(Schema.String).annotate({
     description:
       "This should only be set if you mean to resume a previous task (you can pass a prior task_id and the task will continue the same subagent session as before instead of creating a fresh one)",
@@ -109,12 +115,50 @@ function renderOutput(input: {
   ].join("\n")
 }
 
+const requestedModel = Effect.fn("TaskTool.requestedModel")(function* (
+  provider: Provider.Interface,
+  requested: string,
+) {
+  const ref = yield* Effect.try({
+    try: () => ModelV2.Ref.parse(requested),
+    catch: () => new Error(`Invalid model reference: ${requested}. Use providerID/modelID or providerID/modelID#variant.`),
+  })
+  const full = yield* provider.getModel(ref.providerID, ref.id).pipe(
+    Effect.mapError(() => new Error(`Model "${ref.providerID}/${ref.id}" is not available.`)),
+  )
+  if (!full.capabilities.output.text)
+    return yield* Effect.fail(new Error(`Model "${requested}" is not a chat model.`))
+  if (ref.variant !== undefined && !Object.hasOwn(full.variants ?? {}, ref.variant))
+    return yield* Effect.fail(new Error(`Variant "${ref.variant}" is not available for "${ref.providerID}/${ref.id}".`))
+  return { providerID: ref.providerID, modelID: ref.id, variant: ref.variant }
+})
+
+const resumedModel = Effect.fn("TaskTool.resumedModel")(function* (
+  sessions: Session.Interface,
+  sessionID: SessionID,
+  model: NonNullable<Session.Info["model"]>,
+) {
+  const saved = Session.promptModel(model)
+  if (model.variant !== "default") return saved
+  // 存储把“无档”和具名 default 都记作 default，最近一条子消息仍保留原选择。
+  const latest = yield* sessions.findMessage(sessionID, (info) => info.role === "user")
+  const user = Option.getOrUndefined(latest)?.info
+  if (
+    user?.role === "user" &&
+    user.model.providerID === saved.providerID &&
+    user.model.modelID === saved.modelID &&
+    user.model.variant === "default"
+  ) return user.model
+  return saved
+})
+
 export const TaskTool = Tool.define(
   id,
   Effect.gen(function* () {
     const agent = yield* Agent.Service
     const background = yield* BackgroundJob.Service
     const config = yield* Config.Service
+    const provider = yield* Provider.Service
     const sessions = yield* Session.Service
     const scope = yield* Scope.Scope
     const flags = yield* RuntimeFlags.Service
@@ -244,16 +288,6 @@ export const TaskTool = Tool.define(
             ),
         ),
       ])
-      // 每次恢复都重算权限；新建与恢复记录同一个实际执行子代理。
-      const nextSession = session
-        ? { ...session, agent: next.name, permission: nextPermission }
-        : yield* sessions.create({
-            parentID: ctx.sessionID,
-            title: params.description + ` (@${next.name} subagent)`,
-            agent: next.name,
-            permission: nextPermission,
-          })
-
       const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
         Effect.provideService(Database.Service, database),
         Effect.orDie,
@@ -261,28 +295,42 @@ export const TaskTool = Tool.define(
       if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
       const variant = msg.info.variant
 
-      const model = next.model ?? {
-        modelID: msg.info.modelID,
-        providerID: msg.info.providerID,
-      }
+      const inherited = { modelID: msg.info.modelID, providerID: msg.info.providerID, variant }
+      const selection = yield* Effect.gen(function* () {
+        const requested = params.model
+        if (requested !== undefined) return yield* requestedModel(provider, requested)
+        if (session?.model && (session.agent === next.name || !next.model))
+          return yield* resumedModel(sessions, session.id, session.model)
+        if (next.model) return { ...next.model, variant: yield* Agent.modelVariant(next, next.model, provider) }
+        return inherited
+      })
+      const { variant: childVariant, ...model } = selection
+      const stored = { id: model.modelID, providerID: model.providerID, variant: childVariant ?? "default" }
+      // 每次恢复都重算权限；新建与恢复记录同一个实际执行子代理。
+      const nextSession = session
+        ? { ...session, agent: next.name, permission: nextPermission }
+        : yield* sessions.create({
+            parentID: ctx.sessionID,
+            title: params.description + ` (@${next.name} subagent)`,
+            agent: next.name,
+            model: stored,
+            permission: nextPermission,
+          })
+
       if (session) {
         // setAgentModel 要求本轮模型；连同权限经同一 Session owner 回写，不依赖 promptOps 的副作用。
         yield* sessions.setPermission({ sessionID: session.id, permission: nextPermission })
         yield* sessions.setAgentModel({
           sessionID: session.id,
           agent: next.name,
-          model: {
-            id: model.modelID,
-            providerID: model.providerID,
-            variant: next.model ? undefined : variant,
-          },
+          model: stored,
           time: Date.now(),
         })
       }
       const metadata = {
         parentSessionId: ctx.sessionID,
         sessionId: nextSession.id,
-        model,
+        model: selection,
         ...(runInBackground ? { background: true } : {}),
       }
 
@@ -328,11 +376,8 @@ export const TaskTool = Tool.define(
         const result = yield* ops.prompt({
           messageID: MessageID.ascending(),
           sessionID: nextSession.id,
-          model: {
-            modelID: model.modelID,
-            providerID: model.providerID,
-          },
-          variant: next.model ? undefined : variant,
+          model,
+          variant: childVariant,
           agent: next.name,
           parts: parentContext
             ? [...parts, { type: "text" as const, text: `<parent_context>\n${parentContext}\n</parent_context>` }]
@@ -350,8 +395,8 @@ export const TaskTool = Tool.define(
           const retry = yield* ops.prompt({
             messageID: MessageID.ascending(),
             sessionID: nextSession.id,
-            model: { modelID: model.modelID, providerID: model.providerID },
-            variant: next.model ? undefined : variant,
+            model,
+            variant: childVariant,
             agent: next.name,
             parts: [{ type: "text" as const, text: NO_OUTPUT_NUDGE, synthetic: true }],
           })

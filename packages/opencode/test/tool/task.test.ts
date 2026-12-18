@@ -9,6 +9,7 @@ import { BackgroundJob } from "@/background/job"
 import { Permission } from "../../src/permission"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Config } from "@/config/config"
+import { Provider } from "@/provider/provider"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Session } from "@/session/session"
@@ -42,6 +43,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
       BackgroundJob.node,
       EventV2Bridge.node,
       Config.node,
+      Provider.node,
       CrossSpawnSpawner.node,
       Session.node,
       SessionProjector.node,
@@ -245,6 +247,77 @@ describe("tool.task", () => {
           },
         },
       },
+    },
+  )
+
+  it.instance(
+    "selects the child model from Markdown YAML or task.model and keeps it on resume",
+    () => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat, assistant } = yield* seed()
+      const def = yield* (yield* TaskTool).init()
+      const seen: SessionPrompt.PromptInput[] = []
+      const ctx = {
+        sessionID: chat.id,
+        messageID: assistant.id,
+        agent: "build",
+        abort: new AbortController().signal,
+        extra: { promptOps: stubOps({ text: "", onPrompt: (input) => seen.push(input) }) },
+        messages: [],
+        metadata: () => Effect.void,
+        ask: () => Effect.void,
+      }
+      const run = (options: { task_id?: string; model?: string; subagent_type?: string } = {}) =>
+        def.execute({ description: "inspect model", prompt: "identify selected model", subagent_type: "reviewer", ...options }, ctx)
+      const check = Effect.fnUntraced(function* (sessionID: SessionID, id: string, variant?: string) {
+        const turns = seen.splice(0)
+        expect(turns.map(({ model, variant }) => ({ ...model, variant }))).toEqual(
+          Array(2).fill({ providerID: "test", modelID: id, variant }),
+        )
+        expect(turns[1].parts[0]).toMatchObject({ synthetic: true })
+        expect((yield* sessions.get(sessionID)).model).toEqual({ providerID: ref.providerID, id: ModelV2.ID.make(id), variant: variant ?? "default" })
+      })
+      const child = (yield* run()).metadata.sessionId
+      yield* check(child, "vendor/model", "high")
+      // 独立 variant 优先；被禁用的角色档位沿用默认选项。
+      yield* run({ task_id: child, subagent_type: "disabled" })
+      yield* check(child, "vendor/model")
+      const receipt = (yield* run({ model: "test/vendor/model#low" })).metadata
+      expect(receipt.model).toMatchObject({ providerID: "test", modelID: "vendor/model", variant: "low" })
+      const chosen = receipt.sessionId
+      yield* check(chosen, "vendor/model", "low")
+      yield* run({ task_id: chosen })
+      yield* check(chosen, "vendor/model", "low")
+      yield* run({ task_id: chosen, model: "test/vendor/model" })
+      yield* check(chosen, "vendor/model")
+      yield* run({ task_id: chosen })
+      yield* check(chosen, "vendor/model")
+      for (const model of ["invalid", "test/vendor/model#unavailable", "test/missing", "test/image"]) {
+        expect(Exit.isFailure(yield* run({ model }).pipe(Effect.exit))).toBe(true)
+      }
+      expect(yield* sessions.children(chat.id)).toHaveLength(2)
+    }),
+    {
+      config: {
+        provider: {
+          test: {
+            name: "Test",
+            npm: "@ai-sdk/openai-compatible",
+            options: { apiKey: "test", baseURL: "http://127.0.0.1:1" },
+            models: {
+              "vendor/model": { name: "Model", variants: { high: {}, low: {}, unavailable: { disabled: true } } },
+              image: { name: "Image", modalities: { input: ["text"], output: ["image"] } },
+            },
+          },
+        },
+      },
+      init: (dir) => Effect.promise(async () => {
+        for (const name of ["reviewer", "disabled"]) {
+          const variant = name === "disabled" ? "variant: unavailable\n" : ""
+          await Bun.write(`${dir}/.opencode/agent/${name}.md`,
+            `---\ndescription: Model fixture\nmode: subagent\nmodel: test/vendor/model#high\n${variant}---\nReview the model.\n`)
+        }
+      }),
     },
   )
 

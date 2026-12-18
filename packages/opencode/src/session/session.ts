@@ -164,6 +164,14 @@ const Revert = Schema.Struct({
   revertedPaths: optional(Schema.Array(Schema.String)),
 })
 
+export function promptModel(model: NonNullable<SessionRow["model"]>) {
+  return {
+    providerID: ProviderV2.ID.make(model.providerID),
+    modelID: ModelV2.ID.make(model.id),
+    ...(model.variant && model.variant !== "default" ? { variant: model.variant } : {}),
+  }
+}
+
 const Model = Schema.Struct({
   id: ModelV2.ID,
   providerID: ProviderV2.ID,
