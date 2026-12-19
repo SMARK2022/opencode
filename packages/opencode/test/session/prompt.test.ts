@@ -453,6 +453,7 @@ function makePrompt(input?: { mcpInstructions?: MCP.ServerInstructions[]; proces
 }
 
 function makeHttp(input?: {
+  native?: boolean
   mcpInstructions?: MCP.ServerInstructions[]
   processor?: "blocking"
   image?: "unavailable" | "counting"
@@ -508,7 +509,7 @@ function makeHttp(input?: {
     [SessionSummary.node, summary],
     [LSP.node, lsp],
     [MCP.node, makeMcp(input?.mcpInstructions)],
-    [RuntimeFlags.node, runtimeFlags],
+    [RuntimeFlags.node, input?.native ? RuntimeFlags.layer({ experimentalEventSystem: true, experimentalNativeLlm: true }) : runtimeFlags],
     ...(input?.image === "unavailable" ? [[Image.node, unavailableImage] as const] : []),
     ...(input?.image === "counting" ? [[Image.node, countingImage] as const] : []),
     ...(input?.plugin === "mutate" ? [[Plugin.node, mutatingPlugin] as const] : []),
@@ -863,6 +864,367 @@ const useServerConfig = Effect.fn("test.useServerConfig")(function* (config: (ur
   yield* writeConfig(dir, config(llm.url))
   return { dir, llm }
 })
+
+const astra = { providerID: ProviderV2.ID.make("smark-codex-aff"), modelID: ModelV2.ID.make("astra") }
+function astraConfig(url: string) {
+  return {
+    ...providerCfg(url),
+    provider: {
+      ...providerCfg(url).provider,
+      "smark-codex-aff": {
+        npm: "@ai-sdk/openai",
+        options: { baseURL: url, apiKey: "offline" },
+        models: {
+          astra: {
+            id: "gpt-6.3-astra",
+            reasoning: true,
+            limit: { context: 100000, output: 10000 },
+            options: { reasoningEffort: "xhigh" },
+          },
+        },
+      },
+    },
+  }
+}
+
+it.instance("Astra catalog offers Persistent on Responses aliases and respects variant selection", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(url => {
+      const base = astraConfig(url).provider["smark-codex-aff"]
+      return {
+        provider: {
+          [astra.providerID]: {
+            ...base,
+            models: {
+              ...base.models,
+              "gpt-6-sol": base.models.astra,
+              sol: { id: "gpt-6-sol" },
+              off: { ...base.models.astra, variants: { persistent: { disabled: true } } },
+              limited: { ...base.models.astra, reasoning_options: [{ type: "effort", values: ["high"] }] },
+              empty: { ...base.models.astra, reasoning_options: [] },
+              explicit: { ...base.models.astra, variants: { persistent: { reasoningEffort: "high" } } },
+            },
+          },
+          derived: { extends: astra.providerID, options: base.options },
+        },
+      }
+    })
+    const providers = yield* ProviderSvc.Service
+    const list = yield* providers.list()
+    for (const id of [astra.providerID, ProviderV2.ID.make("derived")]) {
+      const models = list[id].models
+      expect(Object.entries(models).filter(([, model]) => model.variants?.persistent).map(([key]) => key).sort())
+        .toEqual(["astra", "explicit", "gpt-6-sol"])
+      expect(models.astra.variants?.persistent).toEqual({
+        reasoningEffort: "disabled",
+        reasoningSummary: "auto",
+        include: ["reasoning.encrypted_content"],
+      })
+    }
+  }),
+)
+
+it.instance("Astra Persistent sends a deadline, retires it and freezes the first effort across switches", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(astraConfig)
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* sessions.create({ title: "Astra" })
+    for (const variant of ["persistent", "high", "persistent"]) {
+      yield* llm.text("ok")
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        model: astra,
+        variant,
+        parts: [{ type: "text", text: variant }],
+      })
+    }
+    const [first, second, third] = yield* llm.inputs
+    expect(first).toMatchObject({
+      reasoning: { effort: "disabled", summary: "auto" },
+      include: ["reasoning.encrypted_content"],
+    })
+    expect(first.input).toContainEqual({ role: "developer", content: expect.stringContaining("<persistent_mode>") })
+    expect(JSON.stringify(first.input)).toMatch(/The task deadline is .*? UTC\..*<current_time_reminder>/)
+    expect(second.reasoning).toMatchObject({ effort: "disabled" })
+    expect(second.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } })
+    expect(JSON.stringify(second.input)).toContain("The previous reasoning budget and deadline no longer apply.")
+    expect(third.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "disabled" } })
+  }),
+)
+
+it.instance("Astra compression keeps Persistent on the task, never on the summary", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(astraConfig)
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* sessions.create({ title: "Astra compaction" })
+    yield* llm.push(reply().text("working").usage({ input: 99000, output: 50 }).stop())
+    yield* llm.text("summary")
+    yield* llm.text("done")
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      model: astra,
+      variant: "persistent",
+      parts: [{ type: "text", text: "work" }],
+    })
+    const [first, summary, resumed] = yield* llm.inputs
+    expect([first, summary, resumed].map(body => body?.reasoning)).toMatchObject([
+      { effort: "disabled" },
+      { effort: "xhigh" },
+      { effort: "disabled" },
+    ])
+    const deadline = JSON.stringify(first.input).match(/The task deadline is [\d :-]+ UTC/)
+    expect(deadline).not.toBeNull()
+    expect(JSON.stringify(resumed.input)).toContain(deadline?.[0] ?? "missing deadline")
+  }),
+)
+
+it.instance("Astra slash subtask does not reinterpret a parent's ordinary variant as Persistent", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(url => {
+      const providers = astraConfig(url).provider
+      const target = providers["smark-codex-aff"]
+      return {
+        provider: {
+          test: {
+            ...providers.test,
+            models: {
+              "test-model": {
+                ...providers.test.models["test-model"],
+                variants: { persistent: { reasoningEffort: "high" } },
+              },
+            },
+          },
+          "smark-codex-aff": {
+            ...target,
+            models: {
+              astra: {
+                ...target.models.astra,
+                variants: { persistent: { reasoningEffort: "disabled" } },
+              },
+            },
+          },
+        },
+        command: { inspect: { agent: "general", subtask: true, model: "smark-codex-aff/astra", template: "inspect" } },
+      }
+    })
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* sessions.create({ title: "subtask" })
+    yield* llm.text("inspected")
+    yield* llm.text("continued")
+    yield* prompt.command({
+      sessionID: chat.id,
+      command: "inspect",
+      arguments: "",
+      model: "test/test-model",
+      variant: "persistent",
+    })
+    const [request] = yield* llm.inputs
+    expect(request.reasoning).toMatchObject({ effort: "xhigh" })
+  }),
+)
+
+it.instance("Astra Goal continuation retains Persistent", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(url => ({ ...astraConfig(url), goal_max_turns: 1 }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const goals = yield* SessionGoal.Service
+    const chat = yield* sessions.create({ title: "Astra goal" })
+    yield* goals.set(chat.id, { objective: "finish the experiment" })
+    yield* llm.push(reply().text("working").stop(), reply().text("next").stop())
+    yield* prompt.prompt({ sessionID: chat.id, model: astra, variant: "persistent", parts: [{ type: "text", text: "start" }] })
+    const [continuation] = continuationParts(yield* MessageV2.filterCompactedEffect(chat.id))
+    const message = yield* MessageV2.get({ sessionID: chat.id, messageID: continuation.messageID })
+    expect(message.info.role === "user" && message.info.model.variant).toBe("persistent")
+    expect((yield* llm.inputs)[1].reasoning).toMatchObject({ effort: "disabled" })
+  }),
+)
+
+it.instance("Astra switch freezes the effective plugin effort", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(astraConfig)
+    const plugin = yield* Plugin.Service
+    const hooks = yield* plugin.list()
+    const hook = {
+      "chat.params": async (_: unknown, output: { options: Record<string, unknown> }) => {
+        if (output.options.reasoningEffort === "high") output.options.reasoningEffort = "low"
+      },
+    }
+    hooks.push(hook)
+    yield* Effect.addFinalizer(() => Effect.sync(() => void hooks.splice(hooks.indexOf(hook), 1)))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* sessions.create({ title: "Astra cache" })
+    for (const variant of ["high", "persistent"]) {
+      yield* llm.text("ok")
+      yield* prompt.prompt({ sessionID: chat.id, model: astra, variant, parts: [{ type: "text", text: variant }] })
+    }
+    const [first, second] = yield* llm.inputs
+    expect([first.reasoning, second.reasoning]).toMatchObject([{ effort: "low" }, { effort: "low" }])
+    expect(second.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "disabled" } })
+  }),
+)
+
+for (const variant of ["persistent", "high"]) {
+  it.instance(`Astra handoff follows ${variant} submitted before compaction`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(url => ({ ...astraConfig(url), compaction: { tail_turns: 0 } }))
+      const sessions = yield* Session.Service
+      const prompt = yield* SessionPrompt.Service
+      const chat = yield* sessions.create({ title: "handoff" })
+      const gate = yield* Deferred.make<void>()
+      yield* llm.push(reply().wait(deferredAsPromise(gate)).text("working").usage({ input: 99000, output: 50 }).stop())
+      yield* llm.text("summary")
+      yield* llm.text("done")
+      const input = { sessionID: chat.id, agent: "build", model: astra }
+      const first = yield* prompt.prompt({ ...input, variant: variant === "high" ? "persistent" : "high",
+        parts: [{ type: "text", text: "original" }] }).pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      yield* prompt.prompt({ ...input, noReply: true, variant, parts: [{ type: "text", text: "switch-now" }] })
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(first)
+      const next = (yield* llm.inputs).at(-1)
+      expect(next?.reasoning).toMatchObject({ effort: variant === "persistent" ? "disabled" : "high" })
+      expect(JSON.stringify(next?.input)).toContain("switch-now")
+    }),
+  )
+}
+
+it.instance("Astra decide ends an oversized required handoff when only the summary model can fit it", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(url => {
+      const base = astraConfig(url)
+      const working = base.provider["smark-codex-aff"]
+      return {
+        provider: { ...base.provider, "smark-codex-aff": { ...working, models: {
+          astra: { ...working.models.astra, limit: { input: 8000, output: 5000, context: 13000 } },
+        } } },
+        agent: { compaction: { model: "test/test-model" } },
+        compaction: { tail_turns: 0, reserved: 0 },
+      }
+    })
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* sessions.create({ title: "oversize" })
+    yield* llm.text("compressed")
+    yield* llm.text("lost the original")
+    const result = yield* prompt.prompt({ sessionID: chat.id, model: astra, variant: "persistent", agent: "decide",
+      parts: [{ type: "text", text: "a".repeat(70000) }] })
+    expect(result.info.role === "assistant" && result.info.error?.name).toBe("ContextOverflowError")
+  }),
+)
+
+it.instance("Astra decide reports one handoff overflow and answers a new request that joined it", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(url => ({ ...astraConfig(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const usage = yield* SessionRequestUsage.Service
+    const events = yield* EventV2Bridge.Service
+    const chat = yield* sessions.create({ title: "joining" })
+    const errors: string[] = []
+    const off = yield* events.listen(event => Effect.sync(() => {
+      if (event.type !== Session.Event.Error.type) return
+      const data = Schema.decodeUnknownSync(Schema.toType(Session.Event.Error.data))(event.data)
+      if (data.sessionID === chat.id && data.error) errors.push(data.error.name)
+    }))
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(reply().text("first").usage({ input: 99000, output: 50 }).stop(), reply().text("handoff").stop(),
+      httpError(413, { error: { message: "request entity too large" } }, deferredAsPromise(gate)), reply().text("answered").stop())
+    const input = { sessionID: chat.id, model: astra, agent: "decide" }
+    const first = yield* prompt.prompt({ ...input, variant: "persistent", parts: [{ type: "text", text: "required-goal" }] })
+      .pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    const messageID = MessageID.ascending()
+    const second = yield* prompt.prompt({ ...input, variant: "high", messageID, parts: [{ type: "text", text: "second" }] })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(usage.get({ sessionID: chat.id, requestID: messageID }).pipe(
+      Effect.map(request => request?.status === "running" ? true : undefined),
+    ), "second request was not admitted")
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.join(first)
+    const result = yield* Fiber.join(second)
+    yield* off
+    expect(JSON.stringify((yield* llm.inputs)[2].input)).toContain("required-goal")
+    expect(errors).toEqual(["ContextOverflowError"])
+    expect(result.info.role === "assistant" && result.info.parentID).toBe(messageID)
+    expect((yield* usage.get({ sessionID: chat.id, requestID: messageID }))?.status).toBe("completed")
+  }),
+)
+
+testEffect(makeHttp({ native: true })).instance("Astra native does not pin a rejected max before Persistent", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(url => ({ provider: { openai: {
+      npm: "@ai-sdk/openai", options: { baseURL: url, apiKey: "offline" },
+      models: { astra: { ...astraConfig(url).provider["smark-codex-aff"].models.astra,
+        variants: { max: { reasoningEffort: "max" } } } },
+    } } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* sessions.create({ title: "native" })
+    const model = { ...astra, providerID: ProviderV2.ID.openai }
+    const input = { sessionID: chat.id, model, parts: [{ type: "text" as const, text: "start" }] }
+    const rejected = yield* prompt.prompt({ ...input, variant: "max" })
+    if (rejected.info.role !== "assistant" || !rejected.info.error) throw new Error("expected native max rejection")
+    yield* llm.text("working")
+    yield* llm.text("done")
+    yield* prompt.prompt({ ...input, variant: "persistent" })
+    yield* prompt.prompt({ ...input, variant: "high" })
+    const [active, ordinary] = yield* llm.inputs
+    expect(active?.reasoning).toMatchObject({ effort: "disabled" })
+    expect(ordinary?.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } })
+  }),
+)
+
+it.instance("Astra consecutive overflows retain the replay and the newer choice through tail shrink", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(url => ({ ...astraConfig(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* sessions.create({ title: "overflow" })
+    const input = { sessionID: chat.id, model: astra, agent: "build" }
+    const gate = yield* Deferred.make<void>()
+    const tooLarge = { error: { message: "request entity too large" } }
+    yield* llm.text("started")
+    yield* prompt.prompt({ ...input, variant: "high", parts: [{ type: "text", text: "context" }] })
+    yield* llm.push(httpError(413, tooLarge), httpError(413, tooLarge, deferredAsPromise(gate)),
+      reply().text("first summary").stop(), httpError(413, tooLarge), reply().text("second summary").stop(),
+      reply().text("done").stop(), reply().text("switched").stop())
+    const work = yield* prompt.prompt({ ...input, variant: "high", parts: [{ type: "text", text: "keep-original" }] })
+      .pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    yield* prompt.prompt({ ...input, variant: "persistent", noReply: true, parts: [{ type: "text", text: "change-effort" }] })
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.join(work)
+    yield* prompt.prompt({ ...input, variant: "high", parts: [{ type: "text", text: "switch-back" }] })
+    const hits = yield* llm.inputs
+    for (const request of [hits[4], hits[6]]) {
+      expect(request?.reasoning).toMatchObject({ effort: "disabled" })
+      expect(JSON.stringify(request?.input)).toContain("keep-original")
+    }
+    const prefix = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(hits[6].input)
+    expect(Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(hits[7].input).slice(0, prefix.length)).toEqual([...prefix])
+    expect(hits[7].input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } })
+  }),
+)
+
+it.instance("Astra decide finishes the required handoff at the usage threshold", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(url => ({ ...astraConfig(url), compaction: { tail_turns: 0 } }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* sessions.create({ title: "threshold" })
+    yield* llm.push(reply().text("first").usage({ input: 99000, output: 50 }).stop(), reply().text("handoff").stop(),
+      reply().text("final decision").usage({ input: 99000, output: 50 }).stop())
+    const result = yield* prompt.prompt({ sessionID: chat.id, model: astra, variant: "persistent", agent: "decide",
+      parts: [{ type: "text", text: "decide-this" }] })
+    expect(JSON.stringify((yield* llm.inputs)[2].input)).toContain("decide-this")
+    expect(result.parts.some(part => part.type === "text" && part.text === "final decision")).toBe(true)
+  }),
+)
 
 const seedGitContext = (sessionID: SessionID, git: string) => Effect.gen(function* () {
   // 只控制Git采集边界；真实environment、epoch读写及prompt装配都继续执行生产路径。

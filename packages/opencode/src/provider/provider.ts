@@ -1659,7 +1659,8 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
     variants: {},
   }
 
-  const variants = ProviderTransform.reasoningVariants(model, base) ?? ProviderTransform.variants(base)
+  const configured = ProviderTransform.reasoningVariants(model, base)
+  const variants = configured ? ProviderTransform.catalogVariants(base, configured) : ProviderTransform.variants(base)
 
   return {
     ...base,
@@ -1948,8 +1949,8 @@ const layer = Layer.effect(
             const variants =
               model.reasoning_options !== undefined
                 ? (ProviderTransform.reasoningVariants(model, parsedModel) ?? ProviderTransform.variants(parsedModel))
-                : existingModel?.api.npm === parsedModel.api.npm
-                  ? (existingModel.variants ?? ProviderTransform.variants(parsedModel))
+                : existingModel?.api.npm === parsedModel.api.npm && existingModel.variants
+                  ? ProviderTransform.catalogVariants(parsedModel, existingModel.variants, existingModel)
                   : ProviderTransform.variants(parsedModel)
             const merged = mergeDeep(variants, model.variants ?? {})
             parsedModel.variants = mapValues(

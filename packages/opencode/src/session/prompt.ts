@@ -43,6 +43,7 @@ import { ToolProgress } from "@/tool/progress"
 import { Permission } from "@/permission"
 import { SessionStatus } from "./status"
 import { LLM } from "./llm"
+import { ProviderTransform } from "../provider/transform"
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellID } from "@/tool/shell/id"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -181,6 +182,31 @@ function sanitizeDecideMessages(messages: SessionV1.WithParts[]) {
       return part
     }),
   }))
+}
+
+function adoptUserVariant(user: SessionV1.User, source: SessionV1.Info | undefined) {
+  if (!source || source.role !== "user") return user
+  if (source.model.variant !== "persistent" && user.model.variant !== "persistent") return user
+  if (source.id === user.goalTurnID && source.model.variant === user.model.variant &&
+    source.model.modelID === user.model.modelID && source.model.providerID === user.model.providerID) return user
+  return { ...user, model: source.model, goalTurnID: source.id }
+}
+
+function goalVariant(variant?: string) {
+  return variant === "persistent" ? variant : undefined
+}
+
+function minimumDecideMessages(messages: SessionV1.WithParts[], limit: number, handoff?: number) {
+  if (limit <= 0) return messages
+  if (handoff !== undefined) return messages.slice(handoff)
+  return undefined
+}
+
+function stopOutcome(message: SessionV1.Assistant, handoff?: number) {
+  if (handoff !== undefined && SessionV1.ContextOverflowError.isInstance(message.error)) return "continue" as const
+  if (message.error && (SessionV1.APIError.isInstance(message.error) || NamedError.Unknown.isInstance(message.error)))
+    return "terminal-error" as const
+  return "break" as const
 }
 
 // @ts-ignore
@@ -664,7 +690,7 @@ const layer = Layer.effect(
         sessionID,
         mode: task.agent,
         agent: task.agent,
-        variant: lastUser.model.variant,
+        variant: ProviderTransform.inheritedVariant(model, lastUser.model.variant),
         path: { cwd: ctx.directory, root: ctx.worktree },
         cost: 0,
         tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
@@ -719,7 +745,7 @@ const layer = Layer.effect(
           sessionID,
           abort: taskAbort.signal,
           callID: part.callID,
-          extra: { bypassAgentCheck: true, promptOps },
+          extra: { bypassAgentCheck: true, promptOps, model: taskModel },
           messages: msgs,
           metadata: (val: {
             title?: string
@@ -1683,11 +1709,14 @@ const layer = Layer.effect(
       model: Provider.Model
       systemText: string
       contextReminders: string
+      handoff?: number
     }) {
       const sanitized = sanitizeDecideMessages(input.messages)
       const limit = usable({ cfg: yield* config.get(), model: input.model })
       // limit<=0：无上下文预算时原样返回消毒后全量
-      if (limit <= 0) return sanitized
+      // 技术续接本身没有任务正文，最小窗口要覆盖来源或压缩交接。
+      const minimum = minimumDecideMessages(sanitized, limit, input.handoff)
+      if (minimum) return minimum
 
       // 仅从非 compaction 的 user 消息作为窗口起点，自新到旧
       const starts = sanitized
@@ -1735,7 +1764,11 @@ const layer = Layer.effect(
       const at = (type: "before" | "after" | "end", id?: MessageID) => updates
         .filter(update => update.placement.type === type &&
           (update.placement.type === "end" || update.placement.id === id))
-        .map(update => reminderMessage(update.text))
+        .map((update): ModelMessage => update.astra ? {
+          role: "system",
+          content: update.text,
+          providerOptions: { openai: { persistentMode: true, ...(update.astra.effort && { effortUpdate: update.astra.effort }) } },
+        } : reminderMessage(update.text))
       return [...messages.slice(0, limit).flatMap((message, index) => [
         ...at("before", message.info.id), ...blocks[index], ...at("after", message.info.id),
       ]), ...(limit < messages.length
@@ -1745,9 +1778,10 @@ const layer = Layer.effect(
     const compactionMessages = Effect.fnUntraced(function* (
       messages: SessionV1.WithParts[], model: Provider.Model,
       agent: Agent.Info, session: Session.Info, system: string[],
-      updates: readonly SessionContextEpoch.Update[], tail: MessageID[],
+      history: readonly SessionContextEpoch.Update[], tail: MessageID[],
       extra: readonly ModelMessage[] = [],
     ) {
+      const updates = history.filter(update => !update.astra)
       const msgs = yield* SessionReminders.apply({ messages: structuredClone(messages), agent, session }).pipe(
         Effect.provideService(RuntimeFlags.Service, flags),
         Effect.provideService(FSUtil.Service, fsys),
@@ -1780,6 +1814,14 @@ const layer = Layer.effect(
           canonicalIDs: messages.map(message => message.info.id),
           retainedIDs: new Set(requestMsgs.map(message => message.info.id)),
         }), boundary < 0 ? requestMsgs.length : boundary, extra)
+    })
+
+    const workingUser = Effect.fn("SessionPrompt.workingUser")(function* (user: SessionV1.User) {
+      if (!user.goalTurnID) return user
+      const source = Option.getOrUndefined(yield* sessions.findMessage(user.sessionID, info =>
+        info.role === "user" && !info.goalTurnID && !info.hidden && MessageV2.compareChronology(info, user) <= 0,
+      ).pipe(Effect.orDie))
+      return adoptUserVariant(user, source?.info)
     })
 
     const runLoop: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.run")(
@@ -1874,9 +1916,11 @@ const layer = Layer.effect(
           )
           let msgs = canonical
 
-          const { user: lastUser, assistant: lastAssistant, finished: lastFinished, tasks } = MessageV2.latest(msgs)
+          const { user, assistant: lastAssistant, tasks } = MessageV2.latest(msgs)
 
-          if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
+          if (!user) throw new Error("No user message found in stream. This should never happen.")
+          // 压缩期间可以提交新输入。技术消息仍拥有账本与授权，但不能用旧档位覆盖后到的选择。
+          const lastUser = yield* workingUser(user)
           const modelKey = `${lastUser.model.providerID}/${lastUser.model.modelID}/${lastUser.model.variant ?? ""}`
           // #557：model identity 改变 reasoning/media conversion，raw canonical 仍可复用但 chunks 必须清空。
           const nextEntry = {
@@ -2044,6 +2088,7 @@ const layer = Layer.effect(
                     noReply: true,
                     source: "system_continue",
                     agent: lastUser.agent,
+                    variant: goalVariant(lastUser.model.variant),
                     model: { providerID: lastUser.model.providerID, modelID: lastUser.model.modelID },
                     parts: [
                       {
@@ -2122,6 +2167,7 @@ const layer = Layer.effect(
                   noReply: true,
                   source: "system_continue",
                   agent: lastUser.agent,
+                  variant: goalVariant(lastUser.model.variant),
                   model: { providerID: lastUser.model.providerID, modelID: lastUser.model.modelID },
                   parts: [
                     {
@@ -2299,7 +2345,8 @@ const layer = Layer.effect(
 
             // decide 跳过 skills/MCP 指令，只保留 env + instructions
             // canonical在插件改写前已捕获，epoch不把临时wire裁剪当作持久历史删除。
-            const epochHistory = { boundary: proof.boundary, messageIDs: canonical.map(message => message.info.id) }
+            const astra = ProviderTransform.isAstra(model) ? `${model.providerID}/${model.id}` : null
+            const epochHistory = { boundary: proof.boundary, messageIDs: canonical.map(message => message.info.id), astra }
             const [skills, env, instructions, mcpInstructions] = yield* Effect.all([
               decide ? Effect.succeed(undefined) : sys.skills(agent),
               sys.environment({ sessionID, model, history: epochHistory }).pipe(Effect.orDie),
@@ -2318,9 +2365,18 @@ const layer = Layer.effect(
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
             // 只选择发送窗口，原始历史和 prepared 统计仍由各自 owner 管理。
             const systemText = [(agent.prompt ? [agent.prompt] : SystemPrompt.provider(model)).join("\n"), ...system, lastUser.system ?? ""].join("\n")
-            const contextReminders = env.updates.map(update => reminderMessage(update.message.text).content)
+            const contextReminders = env.updates.map(update => update.astra ? update.message.text : reminderMessage(update.message.text).content)
+            const handoff = (() => {
+              if (!decide || !lastUser.goalTurnID || !astra) return undefined
+              if (user.model.variant !== "persistent" && lastUser.model.variant !== "persistent") return undefined
+              const marker = msgs.findLastIndex(m => m.parts.some(part => part.type === "compaction"))
+              if (marker < 0) return undefined
+              if (lastUser === user && !currentUserMessage.parts.some(part => part.type === "text" && part.metadata?.compaction_continue)) return undefined
+              const origin = msgs.findIndex(m => m.info.id === lastUser.goalTurnID)
+              return origin < 0 ? marker : origin
+            })()
             const requestMsgs = decide
-              ? yield* selectDecideMessages({ messages: msgs, model, systemText, contextReminders: contextReminders.join("\n") })
+              ? yield* selectDecideMessages({ messages: msgs, model, systemText, contextReminders: contextReminders.join("\n"), handoff })
               : msgs
             const blocks = decide
               ? yield* MessageV2.toModelMessageChunksEffect(requestMsgs, model)
@@ -2343,11 +2399,13 @@ const layer = Layer.effect(
                   ]
                 })
             // 按完整转换块插入，不能拆开tool-call/result；稳定块继续复用原缓存。
-            const modelMsgs = projectMessages(requestMsgs, blocks,
-              SessionContextEpoch.projectUpdates({ updates: env.updates,
+            const project = (updates: readonly SessionContextEpoch.Update[]) => projectMessages(requestMsgs, blocks,
+              SessionContextEpoch.projectUpdates({ updates,
                 canonicalIDs: epochHistory.messageIDs,
                 retainedIDs: new Set(requestMsgs.map(message => message.info.id)),
               }))
+            const modelMsgs = project(env.updates)
+            const projected = modelMsgs.length
             // 复用上一轮真实 prepared 快照作轻量预警；本轮硬溢出仍由 processor 的唯一准备入口判断。
             if (!isLastStep) {
               const prior = msgs.findLast(message => message.info.role === "assistant" && message.info.inputEstimate)?.info
@@ -2373,6 +2431,17 @@ const layer = Layer.effect(
             if (isLastStep) modelMsgs.push({ role: "assistant", content: MAX_STEPS_PROMPT })
             const result = yield* handle.process({
               history: canonical,
+              requiredHandoff: handoff !== undefined,
+              astra: astra ? selection => Effect.gen(function* () {
+                const updates = yield* SessionContextEpoch.advanceAstra({
+                  ...selection, sessionID, model: astra, anchor: canonical[canonical.length - 1].info.id,
+                  root: !session.parentID, turn: lastUser.goalTurnID ?? lastUser.id,
+                }).pipe(Effect.provideService(Database.Service, database))
+                return {
+                  messages: [...project(updates), ...modelMsgs.slice(projected)],
+                  updates: updates.flatMap(update => update.astra?.effort ? [update.astra] : []),
+                }
+              }) : undefined,
               user: lastUser,
               agent,
               permission: session.permission,
@@ -2445,14 +2514,7 @@ const layer = Layer.effect(
               //（Abort/Auth/Overflow/StructuredOutput）仍返回普通 break。
               // APIError 覆盖 provider API 终止错误，UnknownError 覆盖
               // cyber_policy 等未分类错误
-              const err = handle.message.error
-              if (
-                err &&
-                (SessionV1.APIError.isInstance(err) || NamedError.Unknown.isInstance(err))
-              ) {
-                return "terminal-error" as const
-              }
-              return "break" as const
+              return stopOutcome(handle.message, handoff)
             }
             if (result === "compact") {
               nearOverflowNotified = false
@@ -2466,10 +2528,10 @@ const layer = Layer.effect(
                 overflow: !handle.message.finish,
                 prepare: (request) => Effect.gen(function* () {
                   return {
-                    user: lastUser, agent, system, tools, permission: session.permission,
+                    user: { ...lastUser, model: request.user.model }, agent, system, tools, permission: session.permission,
                     messages: yield* compactionMessages(request.messages, request.model,
                       agent, session, system, env.updates, request.tail,
-                      modelMsgs.slice(blocks.reduce((sum, block) => sum + block.length, 0) + env.updates.length)),
+                      modelMsgs.slice(projected)),
                   }
                 }),
               })

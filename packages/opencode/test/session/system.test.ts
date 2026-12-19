@@ -247,6 +247,13 @@ describe("session.system", () => {
     expect(SystemContextBuiltIns.OUTPUT_GUIDANCE.includes("recovery attempts are exhausted")).toBe(false)
   })
 
+  test.each(["gpt-6.3-astra", "openai/gpt-6-3-astra-fast", "gpt-63-astra", "gpt-6.4-astra", "gpt-astra-latest"])(
+    "Astra 6.3 prompt for %s",
+    id => {
+      expect(SessionPrompts.provider(id, "smark-codex-aff")).toContain("# Independent judgment")
+    },
+  )
+
   test("ASTRA template carries permission semantics woven into existing sections", () => {
     // 权限语义仅织入ASTRA既有Autonomy段，避免污染其他模型；收尾是残余报告而非停摆请示门禁。
     expect(PROMPT_ASTRA).toContain("User authorization persists across turns")
@@ -398,6 +405,29 @@ describe("session.system", () => {
     expect((yield* prepareContext(secondID, "after.ts")).baseline).toContain("after.ts")
     expect((yield* prepareContext(firstID, "later.ts")).baseline).toBe(first.baseline)
   }))
+  contextIt.effect("Astra budget renews after twelve hours and survives a new context epoch", () => Effect.gen(function* () {
+    yield* setTime(Date.parse("2026-12-01T00:00:00Z"))
+    const sessionID = SessionID.make("ses_astra_clock")
+    yield* seedContextSession(sessionID, "/context")
+    yield* prepareContext(sessionID, "git")
+    const turn = contextHistory.messageIDs[0]
+    const advance = SessionContextEpoch.advanceAstra({
+      sessionID, turn, model: "openai/astra", anchor: turn, root: true, active: true, effort: "disabled", freeze: true,
+    })
+    const initial = yield* advance
+    expect(initial.map(u => u.message.text).join("\n")).toContain("The task deadline is 2026-12-02 00:00:00 UTC.")
+    yield* adjust(999)
+    expect(yield* advance).toEqual(initial)
+    yield* adjust(1)
+    expect((yield* advance).at(-1)?.message.text).toContain("2026-12-01 00:00:01 UTC")
+    yield* adjust(43_199_000)
+    expect((yield* advance).at(-2)?.message.text).toContain("2026-12-02 12:00:00 UTC. This replaces")
+    yield* adjust(5000)
+    yield* SessionContextEpoch.prepare({ sessionID, now: yield* DateTime.nowAsDate, captureGit: Effect.succeed("git"),
+      history: { ...contextHistory, boundary: "compacted", astra: "openai/astra" } })
+    expect((yield* advance).at(-2)?.message.text).toEndWith("The task deadline is 2026-12-02 12:00:00 UTC.")
+  }))
+
   contextIt.effect("session context: appends one durable date update without rewriting baseline", () => Effect.gen(function* () {
     yield* setTime(Date.parse("2026-09-11T12:00:00Z"))
     const id = SessionID.make("ses_context_date")

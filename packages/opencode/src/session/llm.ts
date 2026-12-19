@@ -45,6 +45,7 @@ export type StreamInput = {
   permission?: PermissionV1.Ruleset
   system: string[]
   messages: ModelMessage[]
+  astra?: LLMRequestPrep.Astra
   small?: boolean
   tools: Record<string, Tool>
   retries?: number
@@ -117,6 +118,7 @@ const live: Layer.Layer<
         auth: info,
         plugin,
         flags,
+        native: nativeAstra(input, flags, item, info),
         isWorkflow,
       })
 
@@ -463,6 +465,16 @@ const live: Layer.Layer<
 )
 
 export const hasToolCalls = LLMRequestPrep.hasToolCalls
+
+function nativeAstra(
+  input: StreamInput,
+  flags: RuntimeFlags.Info,
+  provider: Provider.Info,
+  auth: Auth.Info | undefined,
+) {
+  return !!input.astra && flags.experimentalNativeLlm &&
+    LLMNativeRuntime.status({ model: input.model, provider, auth }).type === "supported"
+}
 
 export function streamErrorSummary(error: unknown) {
   // provider-controlled message/URL/body/cause 都不得落盘；原始 error 仍由 fullStream 交给 processor。

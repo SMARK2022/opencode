@@ -10,6 +10,7 @@ import {
   type FinishReason,
   type JsonSchema,
   type LLMRequest,
+  type Message,
   type ProviderMetadata,
   type ReasoningPart,
   type TextPart,
@@ -77,6 +78,8 @@ const OpenAIResponsesFunctionCallOutput = Schema.Union([
 ])
 
 const OpenAIResponsesInputItem = Schema.Union([
+  Schema.Struct({ role: Schema.tag("developer"), content: Schema.String }),
+  Schema.Struct({ type: Schema.tag("configuration_update"), reasoning: Schema.Struct({ effort: Schema.String }) }),
   Schema.Struct({ role: Schema.tag("system"), content: Schema.String }),
   Schema.Struct({ role: Schema.tag("user"), content: Schema.Array(OpenAIResponsesInputContent) }),
   Schema.Struct({ role: Schema.tag("assistant"), content: Schema.Array(OpenAIResponsesOutputText) }),
@@ -161,7 +164,7 @@ const OpenAIResponsesCoreFields = {
   include: optionalArray(OpenAIOptions.OpenAIResponseIncludable),
   reasoning: Schema.optional(
     Schema.Struct({
-      effort: Schema.optional(OpenAIOptions.OpenAIReasoningEffort),
+      effort: Schema.optional(Schema.Union([OpenAIOptions.OpenAIReasoningEffort, Schema.Literal("disabled")])),
       summary: Schema.optional(Schema.Literal("auto")),
     }),
   ),
@@ -403,14 +406,7 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
 
   for (const message of request.messages) {
     if (message.role === "system") {
-      const part = yield* ProviderShared.wrappedSystemUpdate("OpenAI Responses", message)
-      const previous = input.at(-1)
-      if (previous && "role" in previous && previous.role === "user")
-        input[input.length - 1] = {
-          role: "user",
-          content: [...previous.content, { type: "input_text", text: part.text }],
-        }
-      else input.push({ role: "user", content: [{ type: "input_text", text: part.text }] })
+      yield* lowerSystemUpdate(request.model.id, message, input)
       continue
     }
 
@@ -513,13 +509,46 @@ const lowerMessages = Effect.fn("OpenAIResponses.lowerMessages")(function* (requ
     : input
 })
 
+const lowerSystemUpdate = Effect.fn("OpenAIResponses.lowerSystemUpdate")(function* (
+  model: string, message: Message, input: OpenAIResponsesInputItem[],
+) {
+  const options = message.native?.openai
+  if (model === "gpt-6.3-astra" && ProviderShared.isRecord(options) && options.persistentMode === true) {
+    if (typeof options.effortUpdate === "string") appendEffort(input, options.effortUpdate)
+    input.push(...message.content.flatMap((part): OpenAIResponsesInputItem[] =>
+      part.type === "text" && part.text ? [{ role: "developer", content: part.text }] : [],
+    ))
+    return
+  }
+  const part = yield* ProviderShared.wrappedSystemUpdate("OpenAI Responses", message)
+  const previous = input.at(-1)
+  if (previous && "role" in previous && previous.role === "user")
+    input[input.length - 1] = {
+      role: "user",
+      content: [...previous.content, { type: "input_text", text: part.text }],
+    }
+  else input.push({ role: "user", content: [{ type: "input_text", text: part.text }] })
+})
+
+function appendEffort(input: OpenAIResponsesInputItem[], effort: string) {
+  const last = input.at(-1)
+  if (last && "type" in last && last.type === "configuration_update") input.pop()
+  input.push({ type: "configuration_update", reasoning: { effort } })
+}
+
+const responsesEffort = Effect.fn("OpenAIResponses.reasoningEffort")(function* (request: LLMRequest) {
+  const effort = request.model.id === "gpt-6.3-astra" && request.providerOptions?.openai?.reasoningEffort === "disabled"
+    ? "disabled" : OpenAIOptions.reasoningEffort(request)
+  if (effort && effort !== "disabled" && !OpenAIOptions.isReasoningEffort(effort))
+    return yield* invalid(`OpenAI Responses does not support reasoning effort ${effort}`)
+  return effort
+})
+
 const lowerOptions = Effect.fn("OpenAIResponses.lowerOptions")(function* (request: LLMRequest) {
   const store = OpenAIOptions.store(request)
   const parallelToolCalls = OpenAIOptions.parallelToolCalls(request)
   const promptCacheKey = OpenAIOptions.promptCacheKey(request)
-  const effort = OpenAIOptions.reasoningEffort(request)
-  if (effort && !OpenAIOptions.isReasoningEffort(effort))
-    return yield* invalid(`OpenAI Responses does not support reasoning effort ${effort}`)
+  const effort = yield* responsesEffort(request)
   const summary = OpenAIOptions.reasoningSummary(request)
   const include = OpenAIOptions.include(request)
   const verbosity = OpenAIOptions.textVerbosity(request)
@@ -532,7 +561,7 @@ const lowerOptions = Effect.fn("OpenAIResponses.lowerOptions")(function* (reques
     ...(parallelToolCalls !== undefined ? { parallel_tool_calls: parallelToolCalls } : {}),
     ...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
     ...(include ? { include } : {}),
-    ...(effort || summary ? { reasoning: { effort, summary } } : {}),
+    ...(effort || summary ? { reasoning: { effort, summary } as const } : {}),
     ...(verbosity ? { text: { verbosity } } : {}),
     ...(serviceTier ? { service_tier: serviceTier } : {}),
   }

@@ -913,6 +913,39 @@ describe("session.llm-native.request", () => {
     }),
   )
 
+  it.effect("Astra native preserves ordered developer instructions and adjacent effort changes", () =>
+    Effect.gen(function* () {
+      const request = LLMNative.request({
+        model: { ...baseModel, api: { ...baseModel.api, id: "gpt-6.3-astra" } },
+        apiKey: "fixture",
+        providerOptions: { openai: { reasoningEffort: "disabled", reasoningSummary: "auto" } },
+        messages: [
+          { role: "user", content: "run" },
+          { role: "system", content: "budget", providerOptions: { openai: { persistentMode: true } } },
+          {
+            role: "system",
+            content: "",
+            providerOptions: { openai: { persistentMode: true, effortUpdate: "low" } },
+          },
+          {
+            role: "system",
+            content: "end",
+            providerOptions: { openai: { persistentMode: true, effortUpdate: "high" } },
+          },
+        ],
+      })
+      expect((yield* LLMClient.prepare(request)).body).toMatchObject({
+        reasoning: { effort: "disabled", summary: "auto" },
+        input: [
+          { role: "user" },
+          { role: "developer", content: "budget" },
+          { type: "configuration_update", reasoning: { effort: "high" } },
+          { role: "developer", content: "end" },
+        ],
+      })
+    }),
+  )
+
   it.effect("prepares Freeform declarations directly from the native request tool set", () =>
     Effect.gen(function* () {
       const query = {

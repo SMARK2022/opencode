@@ -7,6 +7,7 @@ import { Cause, Deferred, Effect, Exit, Layer, Context, Option, Scope, Schema, S
 import * as Stream from "effect/Stream"
 import { Agent } from "@/agent/agent"
 import { Config } from "@/config/config"
+import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
 import { Snapshot } from "@/snapshot"
@@ -162,7 +163,7 @@ export interface Handle {
     },
   ) => Effect.Effect<void>
   readonly process: (
-    streamInput: LLM.StreamInput & { history?: readonly MessageV2.WithParts[] }
+    streamInput: LLM.StreamInput & { history?: readonly MessageV2.WithParts[]; requiredHandoff?: boolean }
   ) => Effect.Effect<Result>
 }
 
@@ -195,6 +196,7 @@ interface ProcessorContext extends Input {
   snapshotActive: boolean
   blocked: boolean
   needsCompaction: boolean
+  requiredHandoff?: boolean
   currentText: SessionV1.TextPart | undefined
   reasoningMap: Record<string, SessionV1.ReasoningPart>
   // 当前 attempt 内全部 Text Part 的累计正文字符数；retry 入口与 process 起点重置。
@@ -206,6 +208,10 @@ interface ProcessorContext extends Input {
   hasText: boolean
   hasReasoning: boolean
   hasToolCall: boolean
+}
+
+function shouldCompact(ctx: ProcessorContext, cfg: ConfigV1.Info, tokens: SessionV1.Assistant["tokens"]) {
+  return !ctx.requiredHandoff && isOverflow({ cfg, tokens, model: ctx.model })
 }
 
 type StreamEvent = LLMEvent
@@ -916,7 +922,7 @@ const layer = Layer.effect(
               .pipe(Effect.ignore, Effect.forkIn(scope))
             if (
               !ctx.assistantMessage.summary &&
-              isOverflow({ cfg: yield* config.get(), tokens: usage.tokens, model: ctx.model })
+              shouldCompact(ctx, yield* config.get(), usage.tokens)
             ) {
               ctx.needsCompaction = true
             }
@@ -1080,6 +1086,12 @@ const layer = Layer.effect(
           : Effect.interruptible(publishAssistant(ctx.assistantMessage, events)))
       })
 
+      const finishOverflow = Effect.fnUntraced(function* (error: NonNullable<SessionV1.Assistant["error"]>) {
+        ctx.assistantMessage.error = error
+        ctx.assistantMessage.finish = "error"
+        yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+      })
+
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown) {
         yield* Effect.logError("process", {
           "session.id": input.sessionID,
@@ -1089,10 +1101,12 @@ const layer = Layer.effect(
         })
         const error = parse(e)
         if (SessionV1.ContextOverflowError.isInstance(error)) {
+          if (ctx.requiredHandoff) {
+            yield* finishOverflow(error)
+            return
+          }
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
-            ctx.assistantMessage.error = error
-            ctx.assistantMessage.finish = "error"
-            yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+            yield* finishOverflow(error)
             yield* status.set(ctx.sessionID, { type: "idle" })
             return
           }
@@ -1122,6 +1136,7 @@ const layer = Layer.effect(
           agent: streamInput.agent.name,
         })
         ctx.needsCompaction = false
+        ctx.requiredHandoff = streamInput.requiredHandoff
         // 仅本次准备请求触发的内部转移，不能吞掉真实失败或用户中断。
         const preflightCompaction = Symbol("preflight-compaction")
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
@@ -1210,8 +1225,8 @@ const layer = Layer.effect(
                 cfg: yield* config.get(), model: ctx.model,
                 tokens: { input: ctx.assistantMessage.inputEstimate.input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
               })) {
-                ctx.needsCompaction = true
-                return yield* Effect.die(preflightCompaction)
+                ctx.needsCompaction = !ctx.requiredHandoff
+                yield* Effect.die(preflightCompaction)
               }
               yield* publishAssistant(ctx.assistantMessage, events)
             }) })
@@ -1250,7 +1265,10 @@ const layer = Layer.effect(
           }).pipe(
             // 转入已有 compact 结果，保留 cleanup 且不发布虚构的 provider 错误。
             Effect.catchCauseIf(
-              (cause) => Cause.squash(cause) === preflightCompaction, () => Effect.void,
+              (cause) => Cause.squash(cause) === preflightCompaction,
+              () => ctx.requiredHandoff
+                ? finishOverflow(new SessionV1.ContextOverflowError({ message: "Compacted task exceeds the model context window" }).toObject())
+                : Effect.void,
             ),
             // #214：SessionRetry.retry 封装替代 Effect.retry(SessionRetry.policy(...))
             // #214：processor 和 reviewer 子代理流共享同一重试策略和分类逻辑

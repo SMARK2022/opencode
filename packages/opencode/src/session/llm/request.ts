@@ -19,7 +19,14 @@ import { isOpenaiOauthByModelNpm } from "@/provider/alias"
 
 const USER_AGENT = `opencode/${InstallationVersion}`
 
+export type Astra = (input: { active: boolean; effort?: string; freeze: boolean }) => Effect.Effect<{
+  messages: ModelMessage[]
+  updates: readonly { previous?: string; effort?: string }[]
+}>
+
 type PrepareInput = {
+  readonly astra?: Astra
+  readonly native?: boolean
   readonly user: SessionV1.User
   readonly sessionID: string
   readonly parentSessionID?: string
@@ -111,19 +118,6 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   }
   if (isOpenaiOauth) options.instructions = system.join("\n")
 
-  const messages =
-    isOpenaiOauth || input.isWorkflow
-      ? input.messages
-      : [
-          ...system.map(
-            (x): ModelMessage => ({
-              role: "system",
-              content: x,
-            }),
-          ),
-          ...input.messages,
-        ]
-
   const params = yield* input.plugin.trigger(
     "chat.params",
     {
@@ -143,6 +137,19 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
       options,
     },
   )
+
+  const history = yield* Effect.gen(function* () {
+    if (!input.astra) return input.messages
+    const effort = params.options.reasoningEffort
+    const result = yield* input.astra(astraSelection(input, params.options))
+    if (result.updates.length && result.updates.at(-1)?.effort === (effort ?? "medium")) {
+      params.options.reasoningEffort = result.updates[0].previous
+    }
+    return result.messages
+  })
+  const messages = isOpenaiOauth || input.isWorkflow
+    ? history
+    : [...system.map((content): ModelMessage => ({ role: "system", content })), ...history]
 
   const { headers } = yield* input.plugin.trigger(
     "chat.headers",
@@ -225,6 +232,17 @@ function resolveTools(input: Pick<PrepareInput, "tools" | "agent" | "permission"
   return ToolSelection.filter(input.tools, input.agent.permission, input.permission, input.user.tools)
 }
 
+function astraSelection(
+  input: PrepareInput,
+  options: { reasoningEffort?: string; reasoningMode?: string },
+) {
+  const effort = options.reasoningEffort
+  const active = effort === "disabled" && ProviderTransform.isPersistent(input.model, input.user.model.variant)
+  const freeze = options.reasoningMode !== "pro" &&
+    (effort === undefined || active || ["low", "medium", "high", "xhigh", "none", "minimal"].includes(effort) ||
+      (effort === "max" && !input.native))
+  return { active, effort: freeze ? effort : undefined, freeze }
+}
 export function hasToolCalls(messages: ModelMessage[]): boolean {
   for (const msg of messages) {
     if (!Array.isArray(msg.content)) continue

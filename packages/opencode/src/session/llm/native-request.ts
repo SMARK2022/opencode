@@ -106,9 +106,16 @@ const content = (value: ModelMessage["content"]) =>
   typeof value === "string" ? [{ type: "text" as const, text: value }] : value.map(contentPart)
 
 const messages = (input: readonly ModelMessage[]) => {
-  const system = input.flatMap((message) => (message.role === "system" ? [SystemPart.make(message.content)] : []))
+  const system: SystemPart[] = []
   const messages = input.flatMap((message) => {
-    if (message.role === "system") return []
+    if (message.role === "system") {
+      const openai = message.providerOptions?.openai
+      if (openai?.persistentMode === true) {
+        return [Message.make({ role: "system", content: message.content, native: { openai } })]
+      }
+      system.push(SystemPart.make(message.content))
+      return []
+    }
     return [
       Message.make({
         role: message.role,

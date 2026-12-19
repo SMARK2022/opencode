@@ -7,6 +7,7 @@ import { Session } from "@/session/session"
 import { SessionID, MessageID } from "../session/schema"
 import { MessageV2 } from "../session/message-v2"
 import { Agent } from "../agent/agent"
+import { ProviderTransform } from "@/provider/transform"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
@@ -34,6 +35,11 @@ export interface TaskPromptOps {
   cancel(sessionID: SessionID, closingJobID?: string): Effect.Effect<void>
   resolvePromptParts(template: string): Effect.Effect<SessionPrompt.PromptInput["parts"]>
   prompt(input: SessionPrompt.PromptInput): Effect.Effect<SessionV1.WithParts>
+}
+
+function inheritedTaskVariant(agent: Agent.Info, extra: Tool.Context["extra"], variant?: string) {
+  if (agent.model) return undefined
+  return ProviderTransform.inheritedVariant(extra?.model, variant)
 }
 
 const id = "task"
@@ -260,6 +266,7 @@ export const TaskTool = Tool.define(
       )
       if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
       const variant = msg.info.variant
+      const inherited = inheritedTaskVariant(next, ctx.extra, variant)
 
       const model = next.model ?? {
         modelID: msg.info.modelID,
@@ -274,7 +281,7 @@ export const TaskTool = Tool.define(
           model: {
             id: model.modelID,
             providerID: model.providerID,
-            variant: next.model ? undefined : variant,
+            variant: inherited,
           },
           time: Date.now(),
         })
@@ -332,7 +339,7 @@ export const TaskTool = Tool.define(
             modelID: model.modelID,
             providerID: model.providerID,
           },
-          variant: next.model ? undefined : variant,
+          variant: inherited,
           agent: next.name,
           parts: parentContext
             ? [...parts, { type: "text" as const, text: `<parent_context>\n${parentContext}\n</parent_context>` }]
@@ -351,7 +358,7 @@ export const TaskTool = Tool.define(
             messageID: MessageID.ascending(),
             sessionID: nextSession.id,
             model: { modelID: model.modelID, providerID: model.providerID },
-            variant: next.model ? undefined : variant,
+            variant: inherited,
             agent: next.name,
             parts: [{ type: "text" as const, text: NO_OUTPUT_NUDGE, synthetic: true }],
           })
@@ -383,7 +390,8 @@ export const TaskTool = Tool.define(
           .prompt({
             sessionID: ctx.sessionID,
             agent: currentParent.agent ?? ctx.agent,
-            variant,
+            variant: variant === "persistent" || currentParent.model?.variant === "persistent"
+              ? currentParent.model?.variant : variant,
             parts: [
               {
                 type: "text",

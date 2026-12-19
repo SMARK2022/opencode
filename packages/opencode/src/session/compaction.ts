@@ -5,6 +5,7 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { Session } from "./session"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
+import { ProviderTransform } from "@/provider/transform"
 import { MessageV2 } from "./message-v2"
 // #194：改用 TokenEstimate 统一上传估算
 import { TokenEstimate } from "@/token/estimate"
@@ -417,6 +418,7 @@ const layer = Layer.effect(
       const model = agent.model
         ? yield* provider.getModel(agent.model.providerID, agent.model.modelID).pipe(Effect.orDie)
         : yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
+      const variant = ProviderTransform.inheritedVariant(model, userMessage.model.variant)
       const cfg = yield* config.get()
 
       const requestUsage = Option.getOrUndefined(yield* Effect.serviceOption(SessionRequestUsage.Service))
@@ -431,7 +433,7 @@ const layer = Layer.effect(
           // compaction agent 可选择不同模型，账本必须保存已解析的实际 provider/model。
           providerID: model.providerID,
           modelID: model.id,
-          variant: userMessage.model.variant,
+          variant,
         })
       const own = yield* SessionProcessor.ownAssistant({ sessionID: input.sessionID, requestID: input.parentID }, { events, db })
       const rawHistory = withoutMarker(messages)
@@ -472,7 +474,7 @@ const layer = Layer.effect(
         sessionID: input.sessionID,
         mode: "compaction",
         agent: "compaction",
-        variant: userMessage.model.variant,
+        variant,
         summary: true,
         path: {
           cwd: ctx.directory,
@@ -504,7 +506,9 @@ const layer = Layer.effect(
         ...withoutMarker(input.messages).slice(messages.length),
       ].map(message => message.info.id)
       const attempt = (cut: MessageID[]) => input.prepare({
-        user: userMessage, model, processor,
+        user: { ...userMessage, model: { ...userMessage.model, variant } },
+        model,
+        processor,
         messages: MessageV2.filterCompacted(withoutMarker(input.messages)),
         tail: cut,
       }).pipe(Effect.flatMap(prepared => processor.process({

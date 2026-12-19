@@ -248,6 +248,36 @@ describe("tool.task", () => {
     },
   )
 
+  it.instance("Astra Persistent is not inherited on child creation, resumption or nudge", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat, assistant } = yield* seed()
+      yield* sessions.updateMessage({ ...assistant, variant: "persistent" })
+      const model = {
+        api: { npm: "@ai-sdk/openai", id: "gpt-6.3-astra" },
+        variants: { persistent: { reasoningEffort: "disabled" } },
+      }
+      const seen: SessionPrompt.PromptInput[] = []
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const ctx = {
+        sessionID: chat.id,
+        messageID: assistant.id,
+        agent: "build",
+        abort: new AbortController().signal,
+        extra: { model, promptOps: stubOps({ text: "", onPrompt: input => seen.push(input) }) },
+        messages: [],
+        metadata: () => Effect.void,
+        ask: () => Effect.void,
+      }
+      const args = { description: "child", prompt: "inspect", subagent_type: "general" }
+      const child = yield* def.execute(args, ctx)
+      yield* def.execute({ ...args, task_id: child.metadata.sessionId }, ctx)
+      expect(seen.map(input => input.variant)).toEqual([undefined, undefined, undefined, undefined])
+      expect((yield* sessions.get(child.metadata.sessionId)).model?.variant).not.toBe("persistent")
+    }),
+  )
+
   it.instance("execute resumes an existing task session from task_id", () =>
     Effect.gen(function* () {
       const sessions = yield* Session.Service

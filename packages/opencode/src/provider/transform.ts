@@ -5,6 +5,7 @@ import type * as Provider from "./provider"
 import type * as ModelsDev from "@opencode-ai/core/models-dev"
 import { iife } from "@/util/iife"
 import { ProviderV2 } from "@opencode-ai/core/provider"
+import { isRecord } from "@/util/record"
 
 type Modality = NonNullable<ModelsDev.Model["modalities"]>["input"][number]
 
@@ -834,7 +835,32 @@ function googleThinkingVariants(model: Provider.Model): Record<string, Record<st
   )
 }
 
-export function variants(model: Provider.Model): Record<string, Record<string, any>> {
+const persistent = { reasoningEffort: "disabled", reasoningSummary: "auto", include: INCLUDE_ENCRYPTED_REASONING }
+
+export function isAstra(model: unknown) {
+  return isRecord(model) && isRecord(model.api) && model.api.npm === "@ai-sdk/openai" && model.api.id === "gpt-6.3-astra"
+}
+
+export function isPersistent(model: unknown, variant?: string) {
+  return variant === "persistent" && isAstra(model) && isRecord(model) && isRecord(model.variants) &&
+    isRecord(model.variants.persistent) && model.variants.persistent.reasoningEffort === "disabled"
+}
+
+export function inheritedVariant(model: unknown, variant?: string) {
+  return isPersistent(model, variant) ? undefined : variant
+}
+
+export function catalogVariants(model: Provider.Model, values: NonNullable<Provider.Model["variants"]>, source?: Provider.Model) {
+  if (source && source.api.id === model.api.id) return values
+  if (isAstra(model) && !values.persistent) return { ...values, persistent }
+  if (isPersistent(source, "persistent")) {
+    const { persistent: _, ...rest } = values
+    return rest
+  }
+  return values
+}
+
+export function variants(model: Provider.Model): NonNullable<Provider.Model["variants"]> {
   if (!model.capabilities.reasoning) return {}
 
   const id = model.id.toLowerCase()
@@ -1077,7 +1103,7 @@ export function variants(model: Provider.Model): Record<string, Record<string, a
       }
       // https://v5.ai-sdk.dev/providers/ai-sdk-providers/openai
       const efforts = openaiReasoningEfforts(model.api.id, model.release_date)
-      return Object.fromEntries(
+      return catalogVariants(model, Object.fromEntries(
         efforts.map((effort) => [
           effort,
           {
@@ -1086,7 +1112,7 @@ export function variants(model: Provider.Model): Record<string, Record<string, a
             include: INCLUDE_ENCRYPTED_REASONING,
           },
         ]),
-      )
+      ))
     }
 
     case "@ai-sdk/anthropic":
@@ -1412,7 +1438,7 @@ export function options(input: {
 }
 
 export function smallOptions(model: Provider.Model) {
-  const small = Object.values(model.variants ?? {})[0] ?? {}
+  const small = Object.entries(model.variants ?? {}).filter(([id]) => !isPersistent(model, id)).map(([, value]) => value)[0] ?? {}
   if (
     model.providerID === "openai" ||
     model.api.npm === "@ai-sdk/openai" ||
@@ -1767,7 +1793,7 @@ function effortVariants(model: Provider.Model, values: readonly unknown[]) {
         if (typeof value === "string") return value
       })()
       if (id === undefined) return []
-      const settings = reasoningEffort(model, id)
+      const settings = id === "persistent" && isAstra(model) ? persistent : reasoningEffort(model, id)
       return settings ? [[id, settings]] : []
     }),
   )

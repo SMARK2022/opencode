@@ -6,6 +6,7 @@ import PROMPT_BEAST from "./prompt/beast.txt"
 import PROMPT_GEMINI from "./prompt/gemini.txt"
 import PROMPT_GPT from "./prompt/gpt.txt"
 import PROMPT_ASTRA from "./prompt/gpt-astra.txt"
+import PROMPT_ASTRA_6_3 from "./prompt/gpt-astra-6.3.txt"
 import PROMPT_KIMI from "./prompt/kimi.txt"
 import PROMPT_META from "./prompt/meta.txt"
 import PROMPT_CODEX from "./prompt/codex.txt"
@@ -24,12 +25,7 @@ export function provider(id: string, providerID: string) {
   }
   // 保留上游选择优先级，不能先匹配宽泛GPT分支改变已有模型的模板。
   if (id.includes("gpt-4") || id.includes("o1") || id.includes("o3")) return PROMPT_BEAST
-  if (id.includes("gpt")) {
-    // 与上游保持路由优先级：GPT-6（含 Codex 名称）使用本地 Astra 模板。
-    if (id.includes("gpt-6")) return PROMPT_ASTRA
-    if (id.includes("codex")) return PROMPT_CODEX
-    return PROMPT_GPT
-  }
+  if (id.includes("gpt")) return gpt(id)
   if (id.includes("gemini-")) return PROMPT_GEMINI
   if (id.includes("claude")) return PROMPT_ANTHROPIC
   if (id.toLowerCase().includes("trinity")) return PROMPT_TRINITY
@@ -40,6 +36,16 @@ export function provider(id: string, providerID: string) {
   if (id.toLowerCase().includes("kimi") || ["kimi-for-coding", "moonshotai", "moonshotai-cn"].includes(providerID))
     return PROMPT_KIMI
   return PROMPT_DEFAULT
+}
+
+function gpt(id: string) {
+  const match = id.match(/gpt-(\d)(?:[.-]?(\d+))?-astra\b/) ?? []
+  const major = Number(match[1])
+  const modern = major > 6 || (major === 6 && Number(match[2] ?? 0) >= 3)
+  if (id.includes("gpt-astra-latest") || modern) return PROMPT_ASTRA_6_3
+  if (id.includes("gpt-6")) return PROMPT_ASTRA
+  if (id.includes("codex")) return PROMPT_CODEX
+  return PROMPT_GPT
 }
 
 export const plan = PROMPT_PLAN

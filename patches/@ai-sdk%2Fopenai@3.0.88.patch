@@ -78,7 +78,20 @@ index 5fc82d7ca0f5fba1da3b24c15bb714f51b5aa178..16aa13f852706e88ae1e80617e6b22f1
      const {
        tools: openaiTools2,
        toolChoice: openaiToolChoice,
-@@ -4798,7 +4782,7 @@ var openaiLanguageModelResponsesOptionsSchema = (0, import_provider_utils28.lazy
+@@ -3008,6 +2992,12 @@
+   for (const { role, content, providerOptions } of prompt) {
+     switch (role) {
+       case "system": {
++        const update = providerOptions?.openai?.effortUpdate;
++        if (typeof update === "string") {
++          if (input.at(-1)?.type === "configuration_update") input.pop();
++          input.push({ type: "configuration_update", reasoning: { effort: update } });
++          if (!content) break;
++        }
+         switch (systemMessageMode) {
+           case "system": {
+             const promptCacheBreakpoint = getPromptCacheBreakpoint2(
+@@ -4798,7 +4788,7 @@ var openaiLanguageModelResponsesOptionsSchema = (0, import_provider_utils28.lazy
         *
         * Defaults to 'auto'.
         */
@@ -87,7 +100,7 @@ index 5fc82d7ca0f5fba1da3b24c15bb714f51b5aa178..16aa13f852706e88ae1e80617e6b22f1
        /**
         * Whether to store the generation. Defaults to `true`.
         */
-@@ -5454,22 +5438,6 @@ var OpenAIResponsesLanguageModel = class {
+@@ -5454,22 +5444,6 @@ var OpenAIResponsesLanguageModel = class {
          });
        }
      }
@@ -146,7 +159,20 @@ index 589c4f76955bee692b8af36ea1d9a15121695d4a..7c471df4d4c01e0fd4a68b6a0774b072
      const {
        tools: openaiTools2,
        toolChoice: openaiToolChoice,
-@@ -4899,7 +4883,7 @@ var openaiLanguageModelResponsesOptionsSchema = lazySchema21(
+@@ -3103,6 +3087,12 @@
+   for (const { role, content, providerOptions } of prompt) {
+     switch (role) {
+       case "system": {
++        const update = providerOptions?.openai?.effortUpdate;
++        if (typeof update === "string") {
++          if (input.at(-1)?.type === "configuration_update") input.pop();
++          input.push({ type: "configuration_update", reasoning: { effort: update } });
++          if (!content) break;
++        }
+         switch (systemMessageMode) {
+           case "system": {
+             const promptCacheBreakpoint = getPromptCacheBreakpoint2(
+@@ -4899,7 +4889,7 @@ var openaiLanguageModelResponsesOptionsSchema = lazySchema21(
         *
         * Defaults to 'auto'.
         */
@@ -155,7 +181,7 @@ index 589c4f76955bee692b8af36ea1d9a15121695d4a..7c471df4d4c01e0fd4a68b6a0774b072
        /**
         * Whether to store the generation. Defaults to `true`.
         */
-@@ -5557,22 +5541,6 @@ var OpenAIResponsesLanguageModel = class {
+@@ -5557,22 +5547,6 @@ var OpenAIResponsesLanguageModel = class {
          });
        }
      }
