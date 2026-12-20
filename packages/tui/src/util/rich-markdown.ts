@@ -1,5 +1,7 @@
 import {
+  TextBuffer,
   TextRenderable,
+  type WidthMethod,
   type ColorInput,
   type MarkdownOptions,
   type MarkdownSyntax,
@@ -7,6 +9,7 @@ import {
   type RenderContext,
 } from "@opentui/core"
 import { render } from "lovely-mermaid"
+import { withToolRows } from "./collapse-tool-output"
 import {
   renderLatex,
 } from "@earendil-works/pi-tui"
@@ -146,19 +149,19 @@ export function richMarkdown(
     },
   }
   const renderNode: MarkdownOptions["renderNode"] = (token) => {
-    const math = token.type === "mathBlock"
-    if (!math && token.type !== "code") return
+    if (token.type === "mathBlock") {
+      const text = token.pending ? undefined : renderMath(token.text, true)
+      return fitText(ctx, fg(), token.raw, text)
+    }
+    if (token.type !== "code") return undefined
     const lang = token.lang
       ?.trim()
       .split(/\s+/, 1)[0]
       ?.toLowerCase()
-    if (!math && lang !== "mermaid") return
-    const text = math
-      ? token.pending ? undefined
-        : renderMath(token.text, true)
-      : renderMermaid(token.text)
-    const raw = math ? token.raw : token.text
-    return fitText(ctx, fg(), raw, text)
+    if (lang !== "mermaid") return undefined
+    const source = token.text
+    const draw = source.length > 20_000 ? undefined : (width: number) => renderMermaid(source, width, ctx.widthMethod)
+    return fitText(ctx, fg(), source, draw)
   }
   return { syntax, renderNode }
 }
@@ -167,7 +170,7 @@ function fitText(
   ctx: RenderContext,
   fg: ColorInput,
   raw: string,
-  text: string | undefined,
+  text: string | undefined | ((width: number) => ReturnType<typeof renderMermaid>),
 ) {
   const node = new TextRenderable(ctx, {
     content: raw,
@@ -177,6 +180,28 @@ function fitText(
     flexShrink: 0,
   })
   if (text === undefined) return node
+  if (typeof text === "function") {
+    // 测量时就预留完整图高。侧栏切换时复用两种宽度，缓存随节点释放。
+    const frames = new Map<number, { content: string; height: number }>()
+    const at = (cols: number) => {
+      const prev = frames.get(cols)
+      if (prev) return prev
+      if (frames.size === 2) frames.delete([...frames.keys()][0])
+      const frame = text(cols) ?? { content: raw, height: withToolRows(cols, ctx.widthMethod, (rows) => rows(raw)) }
+      frames.set(cols, frame)
+      return frame
+    }
+    node.getLayoutNode().setMeasureFunc((width) => ({ width, height: at(Math.floor(width)).height }))
+    let painted = raw
+    node.on("line-info-change", () => {
+      const content = at(node.width).content
+      if (content === painted) return
+      painted = content
+      node.wrapMode = content === raw ? "word" : "none"
+      node.content = content
+    })
+    return node
+  }
   const columns = Math.max(...text.split("\n")
     .map((line) => Bun.stringWidth(line)))
   let fitted = false
@@ -203,12 +228,27 @@ function renderMath(
   }
 }
 
-function renderMermaid(source: string) {
-  if (source.length > 20_000) return
+function renderMermaid(source: string, maxWidth: number, mode: WidthMethod) {
+  let buffer: TextBuffer | undefined
+  const widths = new Map<string, number>()
   try {
-    return render(source)?.plain.join("\n")
+    const lines = render(source, {
+      maxWidth,
+      measure(text) {
+        const cached = widths.get(text)
+        if (cached !== undefined) return cached
+        buffer ??= TextBuffer.create(mode)
+        buffer.setText(text)
+        const width = buffer.length
+        widths.set(text, width)
+        return width
+      },
+    })?.plain
+    return lines && { content: lines.join("\n"), height: lines.length }
   } catch {
     return undefined
+  } finally {
+    buffer?.destroy()
   }
 }
 

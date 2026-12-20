@@ -1,0 +1,1130 @@
+diff --git a/dist/bounded.js b/dist/bounded.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea87d37978a71d4035748f5fa6cf64f85b090301
+--- /dev/null
++++ b/dist/bounded.js
+@@ -0,0 +1,177 @@
++import { measured, stringWidth } from './width.js';
++export const cells = stringWidth;
++let words;
++// 标记硬断点，不能让解析器把它当作新的语句。
++export class Layout {
++    constructor(width) {
++        this.width = width;
++        // stripControls 和实体解码都排除了该控制符，原文无法与硬断点碰撞。
++        this.break = '\x01';
++        this.tokens = new Map();
++        this.widths = new Map();
++    }
++    prepare(text) { return text.replace(/<br[ \t]*\/?>/gi, this.break); }
++    minimum(text) {
++        if (!/[\ud800-\udfff\u200d]/.test(text)) return 2;
++        return Math.max(2, ...Array.from(measured(text), ([, w]) => w));
++    }
++    measure(text) {
++        if (!this.widths.has(text)) this.widths.set(text, text.includes(this.break)
++            ? Math.max(...text.split(this.break).map(cells)) : cells(text));
++        return this.widths.get(text);
++    }
++    wrap(text, limit = this.width) {
++        const width = Math.max(2, Math.min(limit, this.width));
++        if (this.measure(text) <= width) return text.includes(this.break) ? text.split(this.break) : [text];
++        return text.split(this.break).flatMap(line => {
++            if (this.measure(line) <= width) return [line];
++            let parts = this.tokens.get(line);
++            if (!parts) {
++                parts = /^[\x20-\x7e]+$/.test(line)
++                    ? line.match(/[\w]+| +|./g).map(t => [t, t.length])
++                    : Array.from((words ??= new Intl.Segmenter('zh', { granularity: 'word' })).segment(line),
++                        ({ segment }) => [segment, this.measure(segment)]);
++                this.tokens.set(line, parts);
++            }
++            const units = parts.every(p => p[1] <= width) ? parts
++                : parts.flatMap(p => p[1] <= width ? [p] : [...measured(p[0])]);
++            const rows = [];
++            let total = units.reduce((n, u) => n + u[1], 0);
++            let start = 0;
++            while (start < units.length) {
++                let used = 0, end = start, score = Infinity, stop = start;
++                while (end < units.length && used + units[end][1] <= width) {
++                    const [word, size] = units[end++];
++                    used += size;
++                    const next = units[end]?.[0] ?? '';
++                    const punctuation = /[，。；：、,.:;!?]$/u.test(word);
++                    const penalty = /^[，。；：、！？）】,.:;!?)]/u.test(next) ? 1000
++                        : punctuation ? 0 : /\s/u.test(word + next) ? 3 : 7;
++                    const orphan = total - used < width * 0.3 ? width : 0;
++                    const cost = width - used + penalty + orphan + (punctuation ? 0 : width * 0.25);
++                    if (cost <= score) {
++                        score = cost;
++                        stop = end;
++                    }
++                }
++                if (end === units.length) stop = end;
++                stop = Math.max(stop, start + 1);
++                const row = units.slice(start, stop).map(([s]) => s).join('');
++                const content = row.trim();
++                if (content === row) this.widths.set(content, units.slice(start, stop).reduce((sum, u) => sum + u[1], 0));
++                rows.push(content);
++                while (stop < units.length && /^\s+$/u.test(units[stop][0])) stop++;
++                while (start < stop) total -= units[start++][1];
++            }
++            return rows;
++        });
++    }
++
++    // 同列更宽却不减少换行的候选无需进入下一轮分配。
++    allocate(columns, budget = this.width) {
++        const minimum = columns.reduce((n, c) => n + c.min, 0);
++        if (minimum > budget) return null;
++        const lengths = columns.map(c => c.texts.map(t => typeof t === 'number' ? t : this.measure(t)));
++        const ideals = columns.map((c, i) => Math.max(c.min, Math.max(0, ...lengths[i]) + c.pad));
++        if (ideals.reduce((sum, n) => sum + n, 0) <= budget) return ideals;
++        if (columns.length === 1) return [budget];
++        const spare = budget - minimum;
++        let states = new Map([[0, { score: 0, sizes: [] }]]);
++        for (const [i, { min, pad }] of columns.entries()) {
++            const options = [];
++            const max = Math.min(ideals[i], min + spare);
++            const step = Math.max(1, Math.ceil((max - min) / 64));
++            for (let size = min; ; size = Math.min(max, size + step)) {
++                const score = lengths[i].reduce((sum, n) => sum + Math.ceil(n / (size - pad)) ** 2, 0);
++                if (!options.length || score < options.at(-1).score) options.push({ size, score });
++                if (size === max) break;
++            }
++            const next = new Map();
++            for (const [used, state] of states) {
++                for (const opt of options) {
++                    const extra = used + opt.size - min;
++                    if (extra > spare) break;
++                    const score = state.score + opt.score;
++                    if (!next.has(extra) || score < next.get(extra).score)
++                        next.set(extra, { score, sizes: [...state.sizes, opt.size] });
++                }
++            }
++            states = next;
++        }
++        const [used, best] = [...states].sort(([a, x], [b, y]) => x.score - y.score || a - b)[0];
++        for (let left = spare - used; left > 0; left--) {
++            let i = 0;
++            for (let j = 1; j < columns.length; j++)
++                if (best.sizes[j] / ideals[j] < best.sizes[i] / ideals[i]) i = j;
++            if (best.sizes[i] >= ideals[i]) break;
++            best.sizes[i]++;
++        }
++        return best.sizes;
++    }
++}
++
++// 已定位的文本段无需再逐格绘制和重新聚合。
++export function drawRows(rows, layout) {
++    const plain = [], styled = [];
++    let width = 0;
++    for (const row of rows) {
++        let x = 0, line = '';
++        const spans = [];
++        for (const [at, text, role = 'text'] of row.sort((a, b) => a[0] - b[0])) {
++            if (!text) continue;
++            if (at > x) {
++                const gap = ' '.repeat(at - x);
++                spans.push({ text: gap, role: 'none' });
++                line += gap;
++            }
++            spans.push({ text, role });
++            line += text;
++            x = at + (layout ? layout.measure(text) : cells(text));
++        }
++        width = Math.max(width, x);
++        if (width * rows.length > 1 << 21) return null;
++        plain.push(line);
++        styled.push(spans);
++    }
++    return { toLines: () => ({ plain, styled, width }) };
++}
++export function bars(layout, rows, title, eighths) {
++    const spans = title === null ? [] : layout.wrap(title).map(t => [[0, t, 'title']]);
++    const tail = Math.max(...rows.map(row => cells(row.suffix)));
++    const barWidth = Math.min(20, Math.max(3, Math.floor(layout.width / 3)), Math.max(1, layout.width - tail - 1));
++    const labelWidth = Math.min(Math.max(...rows.map(row => layout.measure(row.label))), layout.width - barWidth - tail - 3);
++    const x = labelWidth < 6 ? 0 : labelWidth + 2;
++    for (const row of rows) {
++        const labels = layout.wrap(row.label, x ? labelWidth : layout.width);
++        for (const line of labels) spans.push([[0, line]]);
++        if (!x) spans.push([]);
++        const ticks = Math.min(8 * barWidth, Math.max(row.value ? 1 : 0, Math.round(row.share * barWidth * 8)));
++        const bar = '█'.repeat(ticks >> 3) + eighths[ticks % 8];
++        spans.at(-1).push([x, bar + '░'.repeat(barWidth - bar.length), 'edge']);
++        if (tail + barWidth + 1 > layout.width) {
++            for (const line of layout.wrap(row.suffix.trim())) spans.push([[0, line, 'edgeLabel']]);
++        } else spans.at(-1).push([x + barWidth + 1, row.suffix, 'edgeLabel']);
++    }
++    return drawRows(spans);
++}
++
++export function periods(layout, rows, title) {
++    const spans = title === null ? [] : layout.wrap(title).map(t => [[0, t, 'title']]);
++    const split = Math.min(Math.max(...rows.map(r => layout.measure(r.period))), Math.floor(layout.width / 3));
++    for (const r of rows) {
++        if (r.section || layout.width < 9) {
++            for (const line of layout.wrap([r.period, r.event].filter(Boolean).join(' ')))
++                spans.push([[0, line, r.section ? 'title' : 'text']]);
++            continue;
++        }
++        const left = layout.wrap(r.period, split);
++        const right = layout.wrap(r.event, layout.width - split - 3);
++        for (let i = 0; i < Math.max(left.length, right.length); i++) {
++            const row = [[0, left[i] ?? '']];
++            if (!i && r.event) row.push([split + 1, '─', 'edge']);
++            if (right[i]) row.push([split + 3, right[i], 'edgeLabel']);
++            spans.push(row);
++        }
++    }
++    return drawRows(spans);
++}
+diff --git a/dist/diagrams/class.js b/dist/diagrams/class.js
+index 48259371f4a472bc53df8bd6387362c7a38da660..677af46b4c80a90900e5f65bb2efaa43c1a0871b 100644
+--- a/dist/diagrams/class.js
++++ b/dist/diagrams/class.js
+@@ -10,2 +10,2 @@
+-import { layoutClass } from '../layout.js';
++import { fitGraph } from '../fit-graph.js';
+ import { firstWord, headerKind, nonEmpty, parseClassAssign, parseClassDef, parseHref, quoteMask, splitColon, splitOnce, statementsOf, takeTags, words, } from '../statements.js';
+@@ -15,6 +15,6 @@
+-    render(src) {
+-        const graph = parseClass(src);
++    render(src, layout) {
++        const graph = parseClass(src, layout);
+         if (graph === null)
+             return null;
+-        const canvas = layoutClass(graph);
++        const canvas = fitGraph(graph, layout, true);
+         if (canvas === null)
+@@ -43,2 +43,2 @@
+-export function parseClass(src) {
++export function parseClass(src, layout) {
+     const statements = statementsOf(src);
+@@ -66,2 +66,4 @@
+-    for (const st of statements.slice(1)) {
++    for (const raw of statements.slice(1)) {
++        const first = curClass === null ? asciiLower(firstWord(raw)) : '';
++        const st = layout && first !== 'link' && first !== 'click' ? layout.prepare(raw) : raw;
+         if (curClass !== null) {
+@@ -71,5 +73,4 @@
+-                pushMember(graph.nodes[curClass], st);
++                pushMember(graph.nodes[curClass], st, layout);
+             continue;
+         }
+-        const first = asciiLower(firstWord(st));
+         if (first === 'direction') {
+@@ -185,2 +186,2 @@
+-                        pushMember(graph.nodes[idx], text);
++                        pushMember(graph.nodes[idx], text, layout);
+                 }
+@@ -204,2 +205,2 @@
+-export function pushMember(node, raw) {
++export function pushMember(node, raw, layout) {
+     const sections = node.sections;
+@@ -214,2 +215,2 @@
+-    if (list.length < MAX_MEMBERS)
++    if (layout || list.length < MAX_MEMBERS)
+         list.push(member);
+diff --git a/dist/diagrams/er.js b/dist/diagrams/er.js
+index a669ecf5d43c3b06c53ddc980ee7a8551b2b398d..806b415b2933727e4229cb7221c40ad1c1346a66 100644
+--- a/dist/diagrams/er.js
++++ b/dist/diagrams/er.js
+@@ -10,17 +10,17 @@
+-import { layoutClass } from '../layout.js';
++import { fitGraph } from '../fit-graph.js';
+ import { headerKind, nonEmpty, splitOnce, statementsOf, words } from '../statements.js';
+ export const er = {
+     kind: 'er',
+     headers: ['erdiagram'],
+-    render(src) {
+-        const graph = parseEr(src);
++    render(src, layout) {
++        const graph = parseEr(src, layout);
+         if (graph === null)
+             return null;
+-        const canvas = layoutClass(graph);
++        const canvas = fitGraph(graph, layout, true);
+         if (canvas === null)
+             return null;
+         return { canvas, warnings: graph.warnings, classDefs: graph.classDefs };
+     },
+ };
+-export function parseEr(src) {
++export function parseEr(src, layout) {
+     const statements = statementsOf(src);
+@@ -38,2 +38,2 @@
+-                pushErAttribute(graph.nodes[curEntity], st);
++                pushErAttribute(graph.nodes[curEntity], st, layout);
+             continue;
+@@ -185,2 +185,2 @@
+-export function pushErAttribute(node, raw) {
++export function pushErAttribute(node, raw, layout) {
+     const attrs = node.sections[1];
+@@ -196,2 +196,2 @@
+-    if (attrs.length < MAX_MEMBERS)
++    if (layout || attrs.length < MAX_MEMBERS)
+         attrs.push(line);
+diff --git a/dist/diagrams/flowchart.js b/dist/diagrams/flowchart.js
+index c725db8edafcce9ff00b88f2b6ad84c447b7f04a..7e73a55d43b02ce0882cad96d8b4da329b1d050e 100644
+--- a/dist/diagrams/flowchart.js
++++ b/dist/diagrams/flowchart.js
+@@ -11,2 +11,2 @@
+-import { layoutFlowchart, layoutGrouped } from '../layout.js';
++import { fitGraph } from '../fit-graph.js';
+ import { firstWord, headerKind, nonEmpty, parseClassAssign, parseClassDef, parseHref, splitOnce, splitTop, statementsOf, words, } from '../statements.js';
+@@ -16,6 +16,6 @@
+-    render(src) {
+-        const graph = parseGraph(src);
++    render(src, layout) {
++        const graph = parseGraph(src, layout);
+         if (graph === null)
+             return null;
+-        const canvas = graph.groups.length === 0 ? layoutFlowchart(graph) : layoutGrouped(graph);
++        const canvas = fitGraph(graph, layout);
+         if (canvas === null)
+@@ -26,2 +26,2 @@
+-export function parseGraph(src) {
++export function parseGraph(src, layout) {
+     const statements = statementsOf(src);
+@@ -38,3 +38,5 @@
+-    for (const st of statements.slice(1)) {
+-        switch (asciiLower(firstWord(st))) {
++    for (const raw of statements.slice(1)) {
++        const word = asciiLower(firstWord(raw));
++        const st = layout && word !== 'click' ? layout.prepare(raw) : raw;
++        switch (word) {
+             case 'subgraph': {
+diff --git a/dist/diagrams/gitgraph.js b/dist/diagrams/gitgraph.js
+index 6227892afe13533651812b11bc67db0e1fbf477d..a15f25a13a8bf309954173a345818f7ebe89d54b 100644
+--- a/dist/diagrams/gitgraph.js
++++ b/dist/diagrams/gitgraph.js
+@@ -17,4 +17,4 @@
+     headers: ['gitgraph', 'gitgraph:'],
+-    render(src) {
+-        const model = parseGitGraph(src);
++    render(src, layout) {
++        const model = parseGitGraph(src, layout);
+         if (model === null)
+@@ -28,3 +28,3 @@
+         });
+-        const rows = [];
++        let rows = [];
+         const used = branches.map((_, lane) => commits.some((c) => c.lane === lane || c.mergeFrom === lane) || lane === 0);
+@@ -43,5 +43,7 @@
+         }
+-        const laneX = (lane) => lane * 2;
+-        const graphW = laneCount * 2;
+-        const labels = rows.map((row) => {
++        const pitch = layout && laneCount * 2 + 4 > layout.width ? 1 : 2;
++        const capacity = layout && laneCount + 4 > layout.width ? Math.max(1, Math.floor(layout.width / 2)) : laneCount;
++        const laneX = lane => (lane % capacity) * pitch;
++        const graphW = capacity * pitch;
++        let labels = rows.map((row) => {
+             if (row.kind !== 'commit')
+@@ -58,2 +60,39 @@
+         });
++        if (layout) {
++            const expanded = [], wrapped = [];
++            const room = layout.width - graphW;
++            if (room < 2) return null;
++            // 跨带连接在两端保留对方分支名和方向；每个提交只属于一个带。
++            for (let start = 0; start < laneCount; start += capacity) {
++                const local = lane => lane >= start && lane < start + capacity;
++                if (start) {
++                    expanded.push({ kind: 'separator' });
++                    wrapped.push(null);
++                }
++                rows.forEach((row, i) => {
++                    let label, first = row;
++                    if (row.kind === 'commit') {
++                        if (!local(commits[row.at].lane)) return;
++                        label = labels[i].map(([text]) => text).join(' ');
++                    } else {
++                        const parent = local(row.parent), child = local(row.lane);
++                        if (parent && child) {
++                            expanded.push(row);
++                            wrapped.push(null);
++                            return;
++                        }
++                        if (!parent && !child) return;
++                        const incoming = parent === (row.kind === 'open');
++                        label = (incoming ? '◄ ' : '► ') + branches[parent ? row.lane : row.parent];
++                        first = { kind: 'cross', lane: parent ? row.parent : row.lane, close: child && row.kind === 'close' };
++                    }
++                    layout.wrap(label, room).forEach((line, j) => {
++                        expanded.push(j ? { kind: 'continuation' } : first);
++                        wrapped.push([[line, 'text']]);
++                    });
++                });
++            }
++            rows = expanded;
++            labels = wrapped;
++        }
+         const width = graphW +
+@@ -66,2 +105,16 @@
+         rows.forEach((row, y) => {
++            if (row.kind === 'separator') {
++                live.clear();
++                return;
++            }
++            if (row.kind === 'cross' || row.kind === 'continuation') {
++                for (const lane of live) canvas.addBits(laneX(lane), y, U | D);
++                if (row.kind === 'cross') {
++                    canvas.set(laneX(row.lane), y, '├', 'edge');
++                    if (row.close) live.delete(row.lane);
++                    else live.add(row.lane);
++                }
++                drawText(canvas, labels[y][0][0], graphW, y, 'text');
++                return;
++            }
+             if (row.kind === 'commit') {
+@@ -108,3 +161,3 @@
+ };
+-function parseGitGraph(src) {
++function parseGitGraph(src, layout) {
+     const statements = statementsOf(src);
+@@ -130,3 +183,3 @@
+         if (first === 'commit') {
+-            const attrs = commitAttrs(rest);
++            const attrs = commitAttrs(rest, layout);
+             heads[cur] = commits.length;
+@@ -164,3 +217,3 @@
+             // what it is, and an invented id would collide with authored ones.
+-            const attrs = commitAttrs(after);
++            const attrs = commitAttrs(after, layout);
+             heads[cur] = commits.length;
+@@ -169,3 +222,3 @@
+         else if (first === 'cherry-pick') {
+-            const attrs = commitAttrs(rest);
++            const attrs = commitAttrs(rest, layout);
+             heads[cur] = commits.length;
+@@ -197,6 +250,6 @@
+ /** `id: "x" tag: "v1" …` key/value pairs trailing a commit or merge. */
+-function commitAttrs(rest) {
++function commitAttrs(rest, layout) {
+     const out = { id: null, tag: null };
+     for (const m of rest.matchAll(/(id|tag)\s*:\s*"([^"]*)"/gi)) {
+-        out[m[1].toLowerCase()] = fitLabel(cleanLabel(m[2]), MAX_LABEL);
++        out[m[1].toLowerCase()] = layout ? cleanLabel(m[2]) : fitLabel(cleanLabel(m[2]), MAX_LABEL);
+     }
+diff --git a/dist/diagrams/mindmap.js b/dist/diagrams/mindmap.js
+index 9a2ba66226be4b5298d5a96ec28cf4d6cf36f897..d7f97ce9c8563f11b4e32511481510d17d64b7e6 100644
+--- a/dist/diagrams/mindmap.js
++++ b/dist/diagrams/mindmap.js
+@@ -10,2 +10,3 @@
+ import { stringWidth } from '../width.js';
++import { drawRows } from '../bounded.js';
+ export const mindmap = {
+@@ -13,4 +14,4 @@
+     headers: ['mindmap'],
+-    render(src) {
+-        const parsed = parseMindmap(src);
++    render(src, layout) {
++        const parsed = parseMindmap(src, layout);
+         if (parsed === null)
+@@ -21,10 +22,17 @@
+         const walk = (node, prefix, childPrefix) => {
+-            rows.push([prefix, node.text]);
++            const lines = layout ? layout.wrap(node.text, layout.width - prefix.length) : [node.text];
++            lines.forEach((line, i) => rows.push([i ? childPrefix : prefix, line]));
+             node.children.forEach((child, i) => {
+                 const last = i === node.children.length - 1;
+-                walk(child, childPrefix + (last ? '└── ' : '├── '), childPrefix + (last ? '    ' : '│   '));
++                const bend = last ? '└' : '├';
++                if (layout && childPrefix.length + 14 > layout.width) {
++                    // 续画时把同一父节点放在出口和入口，返回兄弟子树时沿原前缀继续。
++                    rows.push([childPrefix + bend, '↳']);
++                    layout.wrap(node.text, layout.width - 2).forEach(t => rows.push(['↳ ', t]));
++                    walk(child, '└── ', '    ');
++                } else walk(child, childPrefix + bend + '── ', childPrefix + (last ? '    ' : '│   '));
+             });
+         };
+-        for (const root of roots)
+-            walk(root, '', '');
++        for (const root of roots) walk(root, '', '');
++        if (layout) return { canvas: drawRows(rows.map(([p, t]) => [[0, p, 'edge'], [stringWidth(p), t]]), layout), warnings, classDefs: {} };
+         const width = Math.max(...rows.map(([p, t]) => stringWidth(p) + stringWidth(t)));
+@@ -38,3 +46,3 @@
+ };
+-function parseMindmap(src) {
++function parseMindmap(src, layout) {
+     const lines = srcLines(src).slice(frontmatterEnd(srcLines(src)));
+@@ -68,3 +76,3 @@
+         count++;
+-        const node = { text: fitLabel(text, WRAP_WIDTH), children: [] };
++        const node = { text: layout ? text : fitLabel(text, WRAP_WIDTH), children: [] };
+         while (stack.length > 0 && stack[stack.length - 1].indent >= indent)
+diff --git a/dist/diagrams/pie.js b/dist/diagrams/pie.js
+index 106e1eee8f7dbb80c9aa8713a50346f32a9cb77a..7af9892d805d360c13a9047072b6ec7d842c70c7 100644
+--- a/dist/diagrams/pie.js
++++ b/dist/diagrams/pie.js
+@@ -14,2 +14,3 @@
+ const EIGHTHS = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
++import { bars } from '../bounded.js';
+ export const pie = {
+@@ -17,4 +18,4 @@
+     headers: ['pie'],
+-    render(src) {
+-        const parsed = parsePie(src);
++    render(src, layout) {
++        const parsed = parsePie(src, layout);
+         if (parsed === null)
+@@ -30,2 +31,3 @@
+         });
++        if (layout) return { canvas: bars(layout, rows, title, EIGHTHS), warnings, classDefs: {} };
+         const barX = labelW + 2;
+@@ -54,3 +56,3 @@
+ };
+-function parsePie(src) {
++function parsePie(src, layout) {
+     const statements = statementsOf(src);
+@@ -72,3 +74,3 @@
+         }
+-        const slice = parseSlice(st);
++        const slice = parseSlice(st, layout);
+         if (slice === null) {
+@@ -88,3 +90,3 @@
+ /** `"Label" : 42.5` — the label may be unquoted as long as it has no colon. */
+-function parseSlice(st) {
++function parseSlice(st, layout) {
+     const chars = [...st];
+@@ -94,3 +96,4 @@
+         return null;
+-    const label = fitLabel(cleanLabel(chars.slice(0, colon).join('')), 24);
++    const name = cleanLabel(chars.slice(0, colon).join(''));
++    const label = layout ? name : fitLabel(name, 24);
+     const value = Number(chars
+diff --git a/dist/diagrams/sequence.js b/dist/diagrams/sequence.js
+index dceb79ecc4799dbd036962c2b31a03104ba85180..e4608d633273eb616a4c246be29215296fe6415c 100644
+--- a/dist/diagrams/sequence.js
++++ b/dist/diagrams/sequence.js
+@@ -12,1 +12,2 @@
++import { fitSequence } from '../fit-sequence.js';
+ export const sequence = {
+@@ -15,2 +16,2 @@
+-    render(src) {
++    render(src, layout) {
+         const seq = parseSequence(src);
+@@ -19,2 +20,2 @@
+-        const canvas = layoutSequence(seq);
++        const canvas = layout ? fitSequence(seq, layout) : layoutSequence(seq);
+         if (canvas === null)
+diff --git a/dist/diagrams/state.js b/dist/diagrams/state.js
+index 4a365fe38468f90c2469da50e72780abb02b7f2d..0b8d5db5c7fed0d8262638009a324ce126724e6c 100644
+--- a/dist/diagrams/state.js
++++ b/dist/diagrams/state.js
+@@ -13,2 +13,2 @@
+-import { layoutFlowchart, layoutGrouped } from '../layout.js';
++import { fitGraph } from '../fit-graph.js';
+ import { firstWord, headerKind, nonEmpty, parseClassAssign, parseClassDef, splitColon, splitOnce, statementsOf, takeTags, words, } from '../statements.js';
+@@ -18,2 +18,2 @@
+-    render(src) {
++    render(src, layout) {
+         const graph = parseState(src);
+@@ -22,2 +22,2 @@
+-        const canvas = graph.groups.length === 0 ? layoutFlowchart(graph) : layoutGrouped(graph);
++        const canvas = fitGraph(graph, layout);
+         if (canvas === null)
+diff --git a/dist/diagrams/timeline.js b/dist/diagrams/timeline.js
+index d77c1c03eb5173f62e9dbdfb06227ee9f58202c7..d44933edbaa81334d691a087d5c6f5843a820102 100644
+--- a/dist/diagrams/timeline.js
++++ b/dist/diagrams/timeline.js
+@@ -10,2 +10,3 @@
+ import { stringWidth } from '../width.js';
++import { periods } from '../bounded.js';
+ export const timeline = {
+@@ -13,4 +14,4 @@
+     headers: ['timeline'],
+-    render(src) {
+-        const parsed = parseTimeline(src);
++    render(src, layout) {
++        const parsed = parseTimeline(src, layout);
+         if (parsed === null)
+@@ -18,2 +19,3 @@
+         const { title, rows, warnings } = parsed;
++        if (layout) return { canvas: periods(layout, rows, title), warnings, classDefs: {} };
+         const periodW = Math.max(...rows.map((r) => (r.section ? 0 : stringWidth(r.period))));
+@@ -44,3 +46,4 @@
+ };
+-function parseTimeline(src) {
++function parseTimeline(src, layout) {
++    const clean = (s) => layout ? decodeHtmlEntities(s.trim()) : fitLabel(decodeHtmlEntities(s.trim()), MAX_LABEL);
+     const statements = statementsOf(src);
+@@ -97,3 +100,2 @@
+ }
+-const clean = (s) => fitLabel(decodeHtmlEntities(s.trim()), MAX_LABEL);
+ //# sourceMappingURL=timeline.js.map
+diff --git a/dist/fit-graph.js b/dist/fit-graph.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d4ba2846cfd230b7a2ba6a98b79151e404ba736
+--- /dev/null
++++ b/dist/fit-graph.js
+@@ -0,0 +1,217 @@
++import { cells, drawRows } from './bounded.js';
++import { Canvas, drawText, L, R, STY_DOT, STY_SOLID, STY_THICK } from './canvas.js';
++import { drawBox, layoutClass, layoutFlowchart, layoutGrouped, MAX_CANVAS_CELLS } from './layout.js';
++
++const centered = (s, n) => {
++    const left = Math.floor((n - cells(s)) / 2);
++    return ' '.repeat(left) + s + ' '.repeat(n - cells(s) - left);
++};
++const heads = { arrow: '▶', circle: '○', cross: '×', triangle: '▷', diamondFill: '◆', diamondOpen: '◇', none: '' };
++const stroke = edge => edge.line === 'dotted' ? '╌' : edge.line === 'thick' ? '═' : '─';
++const sections = node => node.sections ?? [[node.label]];
++const caption = edge => [edge.cardFrom, edge.label, edge.cardTo].filter(Boolean).join(' ');
++
++export function fitGraph(graph, layout, compartments = false) {
++    const draw = compartments ? layoutClass : graph.groups.length ? layoutGrouped : layoutFlowchart;
++    if (!layout) return draw(graph);
++    const { nodes, edges } = graph;
++    const paths = edges.some(e => e.label || e.cardFrom || e.cardTo || e.from === e.to);
++    if (graph.dir === 'right' && !compartments && !graph.groups.length && nodes.length > 1 &&
++        nodes.every(n => n.shape === 'rect' && !n.href && !n.classes?.length) &&
++        edges.every(e => e.headFrom === 'none' && e.headTo === 'arrow' && e.from !== e.to && e.line !== 'thick')) {
++        const main = Array(nodes.length - 1).fill(null);
++        const top = [], bottom = [];
++        for (const e of edges) {
++            if (e.to === e.from + 1 && !main[e.from]) main[e.from] = e;
++            else (e.from > e.to ? top : bottom).push(e);
++        }
++        if (!main.includes(null) && top.length <= 1 && bottom.length <= 1) {
++            const column = (text, min, pad) => ({ min: Math.max(min, layout.minimum(text) + pad), pad, texts: [text] });
++            const columns = nodes.flatMap((node, i) => {
++                const box = column(node.label, 7, 2), edge = main[i];
++                return edge ? [box, column(caption(edge), edge.label ? 6 : 3, 1)] : [box];
++            });
++            const widths = layout.allocate(columns);
++            if (widths) return horizontal(columns, widths, main, top, bottom, layout);
++        }
++    }
++    // 标签、组和回路需要独占端口，不能等共享总线画好再从字符画猜边的归属。
++    // 子图 ID 是组端口；连接落在成员框的组标题区，不额外画一个同 ID 的节点。
++    if (graph.groups.length) {
++        const proxies = new Map();
++        graph.groups.forEach((group, i) => {
++            const id = graph.index.get(group.id);
++            if (id !== undefined) proxies.set(id, i);
++        });
++        const targets = new Map();
++        graph.nodeGroup.forEach((group, i) => {
++            if (proxies.has(i)) return;
++            for (let j = group; j != null; j = graph.groups[j].parent)
++                if (!targets.has(j)) targets.set(j, i);
++        });
++        const ids = nodes.map((_, i) => i).filter(i => !targets.has(proxies.get(i)));
++        const group = i => targets.has(proxies.get(i)) ? proxies.get(i) : undefined;
++        const at = i => ids.indexOf(targets.get(proxies.get(i)) ?? i);
++        return lanes({ ...graph, nodeGroup: ids.map(i => graph.nodeGroup[i]),
++            nodes: ids.map(i => proxies.has(i) ? { ...nodes[i], label: graph.groups[proxies.get(i)].label } : nodes[i]),
++            edges: edges.map(e => ({ ...e, from: at(e.from), to: at(e.to),
++                fromGroup: group(e.from), toGroup: group(e.to) })) }, layout);
++    }
++    if (paths) return lanes(graph, layout);
++    const limit = Math.min(24, layout.width - 6);
++    for (const node of nodes) {
++        if (compartments) node.sections = sections(node).map(section =>
++            section.flatMap(text => layout.wrap(text, limit)));
++        else node.lines = layout.wrap(node.label, limit);
++    }
++    graph.maxWidth = layout.width;
++    graph.planBands = () => lanes(graph, layout);
++    return draw(graph);
++}
++
++function horizontal(columns, widths, main, top, bottom, layout) {
++    const lines = columns.map((col, i) => layout.wrap(col.texts[0], widths[i] - col.pad));
++    const height = Math.max(...lines.map(v => v.length));
++    const rows = Array.from({ length: height + 2 }, () => []);
++    const centers = [];
++    let x = 0;
++    lines.forEach((block, i) => {
++        const w = widths[i], node = i >> 1;
++        if (i % 2) {
++            block.forEach((t, j) => rows[height - block.length + j].push([x, centered(t, w), 'edgeLabel']));
++            rows[height].push([x, stroke(main[node]).repeat(w - 1) + '▶', 'edge']);
++        } else {
++            centers.push(x + (w >> 1));
++            const rule = '─'.repeat(w - 2);
++            const border = (edge, join) => edge?.from === node
++                ? rule.slice(0, (w >> 1) - 1) + join + rule.slice(w >> 1) : rule;
++            rows[0].push([x, '┌' + border(top[0], '┴') + '┐', 'border']);
++            for (let y = 1; y <= height; y++) {
++                const t = block[y - 1 - ((height - block.length) >> 1)] ?? '';
++                rows[y].push([x, '│' + centered(t, w - 2) + (y === height && main[node] ? '├' : '│')]);
++            }
++            rows.at(-1).push([x, '└' + border(bottom[0], '┬') + '┘', 'border']);
++        }
++        x += w;
++    });
++    const bridge = (edge, above) => {
++        if (!edge) return [];
++        const a = centers[edge.from], b = centers[edge.to];
++        const left = Math.min(a, b), span = Math.abs(a - b) - 1;
++        const v = edge.line === 'dotted' ? '╎' : '│';
++        const legs = [[left, above ? '▼' : v], [left + span + 1, above ? v : '▲']];
++        const track = [[left, (above ? '┌' : '└') + stroke(edge).repeat(span) + (above ? '┐' : '┘'), 'edge']];
++        const text = caption(edge);
++        const inside = text ? layout.wrap(text, span - 2).map(t =>
++            [[left, v], [left + 1, centered(t, span), 'edgeLabel'], [left + span + 1, v]]) : [];
++        return above ? [track, ...inside, legs] : [legs, ...inside, track];
++    };
++    return drawRows([...bridge(top[0], true), ...rows, ...bridge(bottom[0], false)]);
++}
++
++// 按可用通道分带，共用同一端口布局；跨带的端点重画，边只画一次。
++function lanes(graph, layout) {
++    // 一条通道、两列线头、四列框边和两侧最长单字素必须同时放下。
++    const nodeMin = Math.max(2, ...graph.nodes.flatMap(n => sections(n).flat().map(t => layout.minimum(t))), ...graph.groups.map(g => layout.minimum(g.label)));
++    const edgeMin = Math.max(2, ...graph.edges.map(e => layout.minimum(caption(e))));
++    const capacity = Math.max(1, layout.width - 8 - nodeMin - edgeMin);
++    graph.nodeMin = nodeMin;
++    graph.edgeMin = edgeMin;
++    if (graph.edges.length <= capacity) return stacked(graph, layout);
++    const covered = new Set(), pages = [];
++    let height = 0, width = 0;
++    for (let i = 0; i < graph.edges.length; i += capacity) {
++        const edges = graph.edges.slice(i, i + capacity);
++        const ids = new Set(edges.flatMap(e => [e.from, e.to]));
++        for (const id of ids) covered.add(id);
++        if (i + capacity >= graph.edges.length) graph.nodes.forEach((_, j) => { if (!covered.has(j)) ids.add(j); });
++        const list = [...ids], at = new Map(list.map((id, j) => [id, j]));
++        const page = stacked({ ...graph, nodes: list.map(j => graph.nodes[j]), nodeGroup: list.map(j => graph.nodeGroup[j]),
++            edges: edges.map(e => ({ ...e, from: at.get(e.from), to: at.get(e.to) })) }, layout);
++        if (!page) return null;
++        width = Math.max(width, page.w);
++        height += page.h + 1;
++        if (width * height > MAX_CANVAS_CELLS) return null;
++        pages.push(page);
++    }
++    const canvas = new Canvas(width, height - 1);
++    let y = 0;
++    for (const page of pages) {
++        canvas.blit(page, 0, y);
++        y += page.h + 1;
++    }
++    return canvas;
++}
++
++function stacked(graph, layout) {
++    const ports = graph.nodes.map(() => []);
++    const routes = graph.edges.map(edge => {
++        const from = { label: caption(edge), head: edge.headFrom, group: edge.fromGroup };
++        const to = { label: '', head: edge.headTo, group: edge.toGroup };
++        ports[edge.from].push(from);
++        ports[edge.to].push(to);
++        return { edge, from, to };
++    });
++    const ends = [];
++    routes.sort((a, b) => Math.min(a.edge.from, a.edge.to) - Math.min(b.edge.from, b.edge.to));
++    for (const route of routes) {
++        const { from, to } = route.edge;
++        const free = ends.findIndex(last => last < Math.min(from, to));
++        route.lane = free < 0 ? ends.length : free;
++        ends[route.lane] = Math.max(from, to);
++    }
++    const gutter = ends.length + 2;
++    const available = layout.width - gutter;
++    const labels = routes.map(r => r.from.label).filter(Boolean);
++    const space = labels.length ? Math.max(graph.edgeMin + 2, Math.min(available - graph.nodeMin - 4,
++        Math.floor(available / 2), Math.max(...labels.map(t => layout.measure(t))) + 2)) : 0;
++    const x = gutter + space;
++    const inner = layout.width - x - 4;
++    if (inner < 2 || (space && space < 4)) return null;
++    let y = 0;
++    const boxes = graph.nodes.map((node, i) => {
++        const lines = [], groups = [];
++        for (let j = graph.nodeGroup[i]; j != null; j = graph.groups[j].parent) groups.unshift(j);
++        function append(group, labels) {
++            if (!labels.length) return;
++            if (lines.length) lines.push('─'.repeat(inner));
++            let row = lines.length;
++            for (const port of ports[i]) {
++                if (port.group !== group) continue;
++                port.lines = port.label ? layout.wrap(port.label, space - 2) : [];
++                row += port.lines.length;
++                port.y = y + 1 + row++;
++            }
++            for (const label of labels) lines.push(...layout.wrap(label, inner));
++            while (lines.length < row) lines.push('');
++        }
++        for (const j of groups) append(j, [graph.groups[j].label]);
++        for (const [k, labels] of sections(node).entries()) append(k ? null : undefined, labels);
++        const h = lines.length + 2;
++        y += h + 1;
++        return { y: y - h - 1, h, lines, node };
++    });
++    const w = 4 + Math.max(...boxes.map(b => Math.max(0, ...b.lines.map(cells))));
++    if ((x + w) * y > MAX_CANVAS_CELLS) return null;
++    const canvas = new Canvas(x + w, y - 1);
++    for (const box of boxes) {
++        canvas.curTag = box.node.classes?.join(' ');
++        canvas.curHref = box.node.href;
++        drawBox(canvas, { x, y: box.y, w, h: box.h }, box.lines, box.node.shape);
++    }
++    canvas.curTag = canvas.curHref = undefined;
++    for (const { edge, lane, from, to } of routes) {
++        canvas.curStyle = edge.line === 'dotted' ? STY_DOT : edge.line === 'thick' ? STY_THICK : STY_SOLID;
++        canvas.segV(lane, from.y, to.y);
++        for (const port of [from, to]) {
++            canvas.segH(port.y, lane, x - 1);
++            if (port.head === 'none') {
++                canvas.addBits(x - 1, port.y, R);
++                canvas.junction(x, port.y, L);
++            } else canvas.set(x - 1, port.y, heads[port.head], 'edge');
++            port.lines.forEach((text, j) => drawText(canvas, text, gutter, port.y - port.lines.length + j, 'edgeLabel'));
++        }
++    }
++    canvas.finalizeMask();
++    return canvas;
++}
+diff --git a/dist/fit-sequence.js b/dist/fit-sequence.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f5a8efdcb3a33c96a75ab0262cab1b96ec3ef34
+--- /dev/null
++++ b/dist/fit-sequence.js
+@@ -0,0 +1,216 @@
++import { cells, drawRows } from './bounded.js';
++
++const widest = rows => rows.reduce((n, r) => Math.max(n, cells(r)), 0);
++
++// 同一间隙的注释在不同的行，只需为最宽的一条留位。切段和实际绘制共用这些边界。
++function geometry(sizes, sides, width) {
++    const left = Math.max(sizes[0] >> 1, sides[0][0]);
++    const right = Math.max(Math.ceil(sizes.at(-1) / 2), sides.at(-1)[1] + 1);
++    const gaps = sizes.slice(1).map((w, i) => 1 + Math.max(Math.ceil(sizes[i] / 2) + (w >> 1), sides[i][1], sides[i + 1][0]));
++    return gaps.reduce((sum, gap) => sum + gap, left + right) <= width ? [left + 1, ...gaps, right] : null;
++}
++function noteRange(a) {
++    const gap = a.kind === 'right' ? a.at + 1 : a.at;
++    return a.kind === 'over' ? [a.from, a.to + 1] : [gap, gap];
++}
++function reserveNote(sides, note, layout) {
++    const a = note.anchor, natural = layout.measure(note.text) + 4;
++    const min = Math.min(natural, layout.minimum(note.text) + 4);
++    if (a.kind === 'over') {
++        // 两个不同的生命线中心至少相距六列；余下框宽分摊到首尾外侧。
++        const extra = min - (a.from === a.to ? 0 : 6);
++        sides[a.from][0] = Math.max(sides[a.from][0], extra >> 1);
++        sides[a.to][1] = Math.max(sides[a.to][1], (extra - 1) >> 1);
++        return;
++    }
++    const row = sides[a.at], side = Number(a.kind === 'right');
++    row[side] = Math.max(row[side], min, Math.min(natural, Math.floor(layout.width / 3)));
++}
++export function fitSequence(seq, layout, offset = null) {
++    const { width } = layout;
++    if (offset === null && seq.labels.length * 6 - 1 > width) return panels(seq, layout);
++    const requests = Array.from({ length: seq.labels.length + 1 }, () => []);
++    const sides = seq.labels.map(() => [0, 0]);
++    for (const m of seq.items) {
++        if (m.kind === 'note') {
++            reserveNote(sides, m, layout);
++            const [start, end] = noteRange(m.anchor);
++            requests[end].push([start, layout.measure(m.text) + 4]);
++        } else if (m.kind === 'message' && m.text && m.from !== m.to) {
++            requests[Math.max(m.from, m.to)].push([Math.min(m.from, m.to) + 1, layout.measure(m.text)]);
++        }
++    }
++    let names, sizes, minimum;
++    for (let cap = Math.max(2, Math.min(24, width - 4)); cap >= 2; cap--) {
++        names = seq.labels.map(text => layout.wrap(text, cap));
++        sizes = names.map(lines => widest(lines) + 4);
++        minimum = geometry(sizes, sides, width);
++        if (minimum) break;
++    }
++    if (!minimum) return offset === null ? panels(seq, layout) : null;
++    // 同一段间距可供不同行的消息和注释共用，右端只需补齐前面尚未提供的宽度。
++    const prefix = [0];
++    const columns = minimum.map((min, i) => {
++        const texts = requests[i].map(([start, need]) => Math.max(0, need - (prefix[i] - prefix[start])));
++        prefix.push(prefix[i] + Math.max(min, 1 + Math.max(0, ...texts)));
++        return { min, pad: 1, texts };
++    });
++    const gaps = layout.allocate(columns, width + 1);
++    const x = [gaps[0] - 1];
++    for (let i = 1; i < seq.labels.length; i++) x.push(x[i - 1] + gaps[i]);
++    const rows = [];
++    const height = Math.max(...names.map(lines => lines.length));
++    if (((offset ?? 0) + 2 * (height + 2)) * (x.at(-1) + Math.ceil(sizes.at(-1) / 2)) > 1 << 21) return null;
++    function header(top) {
++        for (let y = 0; y <= height + 1; y++) {
++            const row = [];
++            x.forEach((cx, i) => {
++                const w = sizes[i], at = cx - (w >> 1);
++                if (y === 0 || y > height) {
++                    const joint = y === 0 ? (top ? '─' : '┴') : (top ? '┬' : '─');
++                    const rule = '─'.repeat(cx - at - 1) + joint + '─'.repeat(w - (cx - at) - 2);
++                    row.push([at, y === 0 ? '┌' + rule + '┐' : '└' + rule + '┘', 'border']);
++                    return;
++                }
++                const t = names[i][y - 1 - ((height - names[i].length) >> 1)] ?? '';
++                row.push([at, '│', 'border'], [at + ((w - cells(t)) >> 1), t], [at + w - 1, '│', 'border']);
++            });
++            rows.push(row);
++        }
++    }
++    header(true);
++    const arrowRows = [], ends = [];
++    function line(at, text, role = 'text') {
++        const end = at + cells(text);
++        const row = [];
++        for (const cx of x) if (cx < at || cx >= end) row.push([cx, '│', 'edge']);
++        row.push([at, text, role]);
++        rows.push(row);
++    }
++    for (const [index, item] of seq.items.entries()) {
++        arrowRows[index] = rows.length;
++        if (item.kind === 'divider') {
++            for (const text of layout.wrap(item.text, width - 4)) {
++                const pad = (width - cells(text) - 2) >> 1;
++                rows.push([[0, '─'.repeat(pad) + ' ' + text + ' ' +
++                    '─'.repeat(width - pad - 2 - cells(text)), 'edgeLabel']]);
++            }
++        } else if (item.kind === 'note') {
++            const a = item.anchor;
++            const first = a.from ?? a.at, last = a.to ?? a.at;
++            const [start, end] = noteRange(a);
++            const lo = (x[start - 1] ?? -1) + 1, hi = x[end] ?? width;
++            const room = hi - lo;
++            const lines = layout.wrap(item.text, room - 4);
++            const w = Math.min(room, Math.max(widest(lines) + 4, x[last] - x[first] + 3));
++            const center = (x[first] + x[last] - w + 1) >> 1;
++            const at = Math.min(hi - w, Math.max(lo, center));
++            line(at, '╭' + '─'.repeat(w - 2) + '╮', 'border');
++            for (const label of lines) {
++                const pad = (w - 2 - cells(label)) >> 1;
++                line(at, '│' + ' '.repeat(pad) + label + ' '.repeat(w - 2 - pad - cells(label)) + '│');
++            }
++            line(at, '╰' + '─'.repeat(w - 2) + '╯', 'border');
++        } else {
++            const from = x[item.from], to = x[item.to], left = Math.min(from, to);
++            const stroke = item.dashed ? '╌' : '─';
++            const head = item.head === 'cross' ? '×' : from < to ? '▶' : '◄';
++            if (from === to) {
++                const right = width - from >= from + 1;
++                const room = right ? width - from - 6 : from - 5;
++                const at = right ? from : from - 4;
++                line(at, right ? '├' + stroke.repeat(3) + '╮' : '╭' + stroke.repeat(3) + '┤', 'edge');
++                for (const t of layout.wrap(item.text ?? '', Math.max(2, room))) {
++                    if (room < 2) line(0, t);
++                    else if (right) line(at + 4, '│ ' + t);
++                    else line(at - cells(t) - 1, t + ' │');
++                }
++                line(at + Number(right), right ? head + stroke.repeat(2) + '╯' : '╰' + stroke.repeat(2) + (head === '×' ? head : '▶'), 'edge');
++            } else {
++                const span = Math.abs(from - to) - 1;
++                if (item.text) for (const t of layout.wrap(item.text, span))
++                    line(left + 1 + ((span - cells(t)) >> 1), t);
++                arrowRows[index] = rows.length;
++                const body = stroke.repeat(span - 1);
++                line(left + (from < to ? 0 : 1), from < to ? '├' + body + head : head + body + '┤', 'edge');
++            }
++        }
++        ends[index] = rows.length - 1;
++    }
++    for (const activation of seq.activations) {
++        const end = activation.to === null ? rows.length - 1 : ends[activation.to];
++        for (let y = arrowRows[activation.from]; y <= end; y++) {
++            const rail = rows[y].find(span => span[0] === x[activation.at] && span[1] === '│');
++            if (rail) rail[1] = '║';
++        }
++    }
++    header(false);
++    return offset === null ? drawRows(rows) : rows;
++}
++
++// 头框本身排不下时按事件切段；参与者按原顺序重新定位。
++function panels(seq, layout) {
++    const dimensions = seq.labels.map(t => widest(layout.wrap(t, 2)) + 4);
++    const sides = seq.labels.map(() => [0, 0]);
++    const fits = (ids, note) => {
++        if (note) reserveNote(sides, note, layout);
++        const order = [...new Set([...group, ...ids])].sort((a, b) => a - b);
++        return geometry(order.map(id => dimensions[id]), order.map(id => sides[id]), layout.width);
++    };
++    const chunks = [];
++    const used = new Set();
++    let group = new Set(), start = 0;
++    function flush(end) {
++        if (!group.size) return;
++        const ids = [...group].sort((a, b) => a - b);
++        const at = id => ids.indexOf(id);
++        const items = seq.items.slice(start, end).map(item => {
++            if (item.kind === 'message') return { ...item, from: at(item.from), to: at(item.to) };
++            if (item.kind !== 'note') return item;
++            const a = item.anchor;
++            const anchor = a.kind === 'over' ? { ...a, from: at(a.from), to: at(a.to) } : { ...a, at: at(a.at) };
++            return { ...item, anchor };
++        });
++        const activations = seq.activations.filter(a =>
++            group.has(a.at) && a.from < end && (a.to === null || a.to >= start)).map(a => ({
++                at: at(a.at), from: Math.max(0, a.from - start),
++                to: a.to === null || a.to >= end ? null : a.to - start,
++            }));
++        chunks.push({ ids, labels: ids.map(i => seq.labels[i]), items, activations });
++        start = end;
++        group = new Set();
++        for (const side of sides) side.fill(0);
++    }
++    for (const [i, item] of seq.items.entries()) {
++        if (item.kind === 'divider') continue;
++        const note = item.kind === 'note' ? item : undefined;
++        const e = note ? note.anchor : item;
++        const ids = e.at === undefined ? [e.from, e.to] : [e.at];
++        if ((note || ids.some(id => !group.has(id))) && !fits(ids, note)) {
++            flush(i);
++            if (!fits(ids, note)) return null;
++        }
++        for (const id of ids) {
++            used.add(id);
++            group.add(id);
++        }
++    }
++    for (const [i] of seq.labels.entries()) {
++        if (used.has(i)) continue;
++        if (!fits([i])) flush(seq.items.length);
++        group.add(i);
++    }
++    flush(seq.items.length);
++    // 同一别名可能在多个分段中重现；在任何头框展开前先检查硬断行下限。
++    const heights = seq.labels.map(t => t.split(layout.break).length);
++    const lower = chunks.reduce((n, chunk) => n + 2 * (2 + Math.max(...chunk.ids.map(i => heights[i]))), 0);
++    if (lower * layout.width > 1 << 21) return null;
++    const rows = [];
++    for (const chunk of chunks) {
++        if (rows.length) rows.push([]);
++        const page = fitSequence(chunk, layout, rows.length);
++        if (!page) return null;
++        for (const row of page) rows.push(row);
++    }
++    return drawRows(rows);
++}
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+index 22f46b25b4ce734496ac78745e7344aa1182cc6e..2908ac1285babbada93d42da1cfe9dacaca7aef9 100644
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -14,5 +14,2 @@
+- * The diagram is laid out at whatever size it needs; `art.width` reports the
+- * columns that turned out to be. Deciding what to do when that exceeds the
+- * space at hand is the caller's — `sourceBox` is the usual answer:
+- *
++ * 传入 maxWidth 时按终端列宽排版，省略时保留原有自然尺寸。
+  * ```ts
+@@ -33,2 +30,2 @@
+-export declare function render(src: string): MermaidArt | null;
++export declare function render(src: string, options?: { maxWidth: number; measure?: (text: string) => number }): MermaidArt | null;
+ //# sourceMappingURL=index.d.ts.map
+diff --git a/dist/index.js b/dist/index.js
+index d5cc362f725c60fbeeccd0f0a2855da00ff38a05..4e4634a147e3b89b0721ca284f19d21d025a7cb7 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1,5 +1,6 @@
+ import { stripControls } from './labels.js';
++import { Layout } from './bounded.js';
+ import { diagramFor } from './registry.js';
+ import { frontmatterTitle } from './statements.js';
+-import { stringWidth } from './width.js';
++import { stringWidth, usingWidth } from './width.js';
+ export { classSgr, DEFAULT_THEME, toAnsi } from './ansi.js';
+@@ -16,5 +17,2 @@
+- * The diagram is laid out at whatever size it needs; `art.width` reports the
+- * columns that turned out to be. Deciding what to do when that exceeds the
+- * space at hand is the caller's — `sourceBox` is the usual answer:
+- *
++ * 传入 maxWidth 时按终端列宽排版，省略时保留原有自然尺寸。
+  * ```ts
+@@ -35,23 +33,28 @@
+-export function render(src) {
++export function render(src, options) {
++    return usingWidth(options?.measure, () => draw(src, options));
++}
++function draw(src, options) {
+     src = stripControls(src);
+-    if (src.trim() === '')
+-        return null;
+-    const drawn = diagramFor(src)?.render(src) ?? null;
+-    if (drawn === null)
+-        return null;
++    if (src.trim() === '') return null;
++    const width = options?.maxWidth;
++    if (width !== undefined && (!Number.isSafeInteger(width) || width < 2)) return null;
++    const layout = width === undefined ? undefined : new Layout(width);
++    const diagram = diagramFor(src);
++    const source = layout && diagram?.kind !== 'class' && diagram?.kind !== 'flowchart' ? layout.prepare(src) : src;
++    const drawn = diagram?.render(source, layout);
++    if (!drawn?.canvas) return null;
+     const art = drawn.canvas.toLines();
+-    // A frontmatter `title:` is centred above the art, in the `title` role.
+-    const title = frontmatterTitle(src);
++    const title = frontmatterTitle(source);
+     if (title !== null) {
+-        const tw = stringWidth(title);
+-        art.width = Math.max(art.width, tw);
+-        const pad = ' '.repeat(Math.floor((art.width - tw) / 2));
+-        art.plain.unshift(pad + title, '');
+-        art.styled.unshift(pad === ''
+-            ? [{ text: title, role: 'title' }]
+-            : [
+-                { text: pad, role: 'none' },
+-                { text: title, role: 'title' },
+-            ], []);
++        const lines = layout ? layout.wrap(layout.prepare(title)) : [title];
++        art.width = Math.max(art.width, ...lines.map(stringWidth));
++        const titles = lines.map(text => {
++            const pad = ' '.repeat(Math.floor((art.width - stringWidth(text)) / 2));
++            return pad === '' ? [{ text, role: 'title' }] :
++                [{ text: pad, role: 'none' }, { text, role: 'title' }];
++        });
++        art.plain.unshift(...titles.map(row => row.map(span => span.text).join('')), '');
++        art.styled.unshift(...titles, []);
+     }
++    if (layout && art.width > width) return null;
+     return { ...art, classDefs: drawn.classDefs, warnings: drawn.warnings };
+diff --git a/dist/layout.js b/dist/layout.js
+index e2fbb190a4a37da09c40a0a14ecd34f07e36fc6c..6497968f0f5b9fa6003322d4236e0a76c4b25f53 100644
+--- a/dist/layout.js
++++ b/dist/layout.js
+@@ -737,3 +737,3 @@
+         row.sort((a, b) => Number(inLane[a]) - Number(inLane[b]));
+-    const wrapped = graph.nodes.map((node) => wrapLabel(node.label, WRAP_WIDTH, MAX_LINES));
++    const wrapped = graph.nodes.map((node) => node.lines ?? wrapLabel(node.label, WRAP_WIDTH, MAX_LINES));
+     const widest = (lines) => Math.max(1, lines.length === 0 ? 1 : Math.max(...lines.map(stringWidth)));
+@@ -791,2 +791,6 @@
+         : placeLr(ranks, maxRank, byRank, sizes, graph, placed);
++    if (plan.canvasW > graph.maxWidth) {
++        graph.dir = 'down';
++        return graph.planBands();
++    }
+     if (plan.canvasW * plan.canvasH > MAX_CANVAS_CELLS)
+diff --git a/dist/width.js b/dist/width.js
+index 07fe0d49017c8c40f8240e8ccdfde20abde44449..3a2af3687bede1894fd5bfa942917eda9b171677 100644
+--- a/dist/width.js
++++ b/dist/width.js
+@@ -58,6 +58,18 @@
+ }
++// 同步解析和画布共用当前终端的测宽函数，嵌套渲染结束后恢复外层口径。
++let current;
++export function usingWidth(measure, draw) {
++    const previous = current;
++    current = measure;
++    try { return draw(); } finally { current = previous; }
++}
++const simple = /^[\x20-\x7e\u2500-\u257f\u25b2\u25b6\u25bc\u25c4\u4e00-\u9fff\uff01-\uff60]*$/;
+ /** Iterate clusters paired with their display width. */
+ export function* measured(s) {
++    if (simple.test(s)) {
++        for (const ch of s) yield [ch, ch.charCodeAt(0) >= 0x4e00 ? 2 : 1];
++        return;
++    }
+     for (const { segment } of segmenter.segment(s))
+-        yield [segment, clusterWidth(segment)];
++        yield [segment, current && !simple.test(segment) ? current(segment) : clusterWidth(segment)];
+ }
+@@ -65,2 +77,4 @@
+ export function stringWidth(s) {
++    if (current && !simple.test(s)) return current(s);
++    if (typeof Bun !== 'undefined' && simple.test(s)) return Bun.stringWidth(s);
+     let w = 0;
