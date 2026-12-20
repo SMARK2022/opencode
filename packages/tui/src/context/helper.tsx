@@ -17,7 +17,7 @@ export function createSimpleContext<T, Props extends Record<string, any>>(input:
         </Show>
       )
     },
-    use() {
+    use(this: void) {
       const value = useContext(ctx)
       if (!value) throw new Error(`${input.name} context must be used within a context provider`)
       return value

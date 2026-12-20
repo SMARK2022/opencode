@@ -29,62 +29,49 @@ describe("run prompt shared", () => {
     expect(pushPromptHistory(base, prompt("two")).items.map((item) => item.text)).toEqual(["one", "two"])
   })
 
-  test("moves through history only at input boundaries and restores draft", () => {
+  test("restores the draft after browsing", () => {
     const base = createPromptHistory([prompt("one"), prompt("two")])
 
-    expect(movePromptHistory(base, -1, "draft", 1)).toEqual({
-      state: base,
-      apply: false,
-    })
-
-    const up = movePromptHistory(base, -1, "draft", 0)
+    const up = movePromptHistory(base, -1, "draft")
     expect(up.apply).toBe(true)
     expect(up.text).toBe("two")
-    expect(up.cursor).toBe(0)
     expect(up.state.index).toBe(1)
     expect(up.state.draft).toBe("draft")
 
-    const older = movePromptHistory(up.state, -1, "two", 0)
+    const older = movePromptHistory(up.state, -1, "two")
     expect(older.apply).toBe(true)
     expect(older.text).toBe("one")
-    expect(older.cursor).toBe(0)
     expect(older.state.index).toBe(0)
 
-    const newer = movePromptHistory(older.state, 1, "one", 3)
+    const newer = movePromptHistory(older.state, 1, "one")
     expect(newer.apply).toBe(true)
     expect(newer.text).toBe("two")
-    expect(newer.cursor).toBe(3)
     expect(newer.state.index).toBe(1)
 
-    const draft = movePromptHistory(newer.state, 1, "two", 3)
+    const draft = movePromptHistory(newer.state, 1, "two")
     expect(draft.apply).toBe(true)
     expect(draft.text).toBe("draft")
-    expect(draft.cursor).toBe(5)
     expect(draft.state.index).toBeNull()
   })
 
-  test("uses display-width cursors for history restoration", () => {
+  test("restores wide text", () => {
     const base = createPromptHistory([prompt("one"), prompt("中文")])
 
-    const latest = movePromptHistory(base, -1, "草稿", 0)
+    const latest = movePromptHistory(base, -1, "草稿")
     expect(latest.apply).toBe(true)
     expect(latest.text).toBe("中文")
-    expect(latest.cursor).toBe(0)
 
-    const older = movePromptHistory(latest.state, -1, "中文", 0)
+    const older = movePromptHistory(latest.state, -1, "中文")
     expect(older.apply).toBe(true)
     expect(older.text).toBe("one")
-    expect(older.cursor).toBe(0)
 
-    const newer = movePromptHistory(older.state, 1, "one", Bun.stringWidth("one"))
+    const newer = movePromptHistory(older.state, 1, "one")
     expect(newer.apply).toBe(true)
     expect(newer.text).toBe("中文")
-    expect(newer.cursor).toBe(Bun.stringWidth("中文"))
 
-    const draft = movePromptHistory(newer.state, 1, "中文", Bun.stringWidth("中文"))
+    const draft = movePromptHistory(newer.state, 1, "中文")
     expect(draft.apply).toBe(true)
     expect(draft.text).toBe("草稿")
-    expect(draft.cursor).toBe(Bun.stringWidth("草稿"))
   })
 
   test("recognizes exit commands", () => {

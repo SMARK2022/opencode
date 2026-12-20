@@ -1,7 +1,7 @@
-diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
---- a/index-b5dpwnes.js
-+++ b/index-b5dpwnes.js
-@@ -7755,7 +7755,7 @@
+diff --git a/index-b7f05by4.js b/index-b7f05by4.js
+--- a/index-b7f05by4.js
++++ b/index-b7f05by4.js
+@@ -7754,7 +7754,7 @@
      this.scheduleRenderTimer();
    }
    requestRender() {
@@ -10,7 +10,7 @@ diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
        return;
      }
      if (this.feedIdleRenderScheduled) {
-@@ -7774,27 +7774,32 @@
+@@ -7773,27 +7773,32 @@
        this.immediateRerenderRequested = true;
        return;
      }
@@ -50,7 +50,7 @@ diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
        this.resolveIdleIfNeeded();
      }
    }
-@@ -7815,7 +7820,7 @@
+@@ -7814,7 +7819,7 @@
    isIdleNow() {
      if (this._isDestroyed)
        return true;
@@ -59,7 +59,7 @@ diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
    }
    resolveIdleIfNeeded() {
      if (!this.isIdleNow())
-@@ -7838,7 +7843,7 @@
+@@ -7837,7 +7842,7 @@
      return {
        isRunning: this._isRunning,
        isRendering: this.rendering,
@@ -68,7 +68,7 @@ diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
      };
    }
    get resolution() {
-@@ -9624,7 +9629,7 @@
+@@ -9623,7 +9628,7 @@
    }
    internalPause() {
      this._isRunning = false;
@@ -77,7 +77,7 @@ diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
        this.clock.clearTimeout(this.renderTimeout);
        this.renderTimeout = null;
      }
-@@ -9643,7 +9648,7 @@
+@@ -9642,7 +9647,7 @@
          this.clock.clearInterval(this.memorySnapshotTimer);
          this.memorySnapshotTimer = null;
        }
@@ -86,7 +86,7 @@ diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
          this.clock.clearTimeout(this.renderTimeout);
          this.renderTimeout = null;
        }
-@@ -9668,6 +9673,7 @@
+@@ -9667,6 +9672,7 @@
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -94,7 +94,7 @@ diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9689,7 +9695,7 @@
+@@ -9688,7 +9694,7 @@
        this.clock.clearInterval(this.memorySnapshotTimer);
        this.memorySnapshotTimer = null;
      }
@@ -103,7 +103,7 @@ diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
        this.clock.clearTimeout(this.renderTimeout);
        this.renderTimeout = null;
      }
-@@ -9830,9 +9836,9 @@
+@@ -9829,9 +9835,9 @@
    async loop() {
      if (this.rendering || this._isDestroyed)
        return;
@@ -202,9 +202,9 @@ diff --git a/renderables/ScrollBox.d.ts b/renderables/ScrollBox.d.ts
      set stickyScroll(value: boolean);
      get stickyStart(): "bottom" | "top" | "left" | "right" | undefined;
      set stickyStart(value: "bottom" | "top" | "left" | "right" | undefined);
-diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
---- a/index-b5dpwnes.js
-+++ b/index-b5dpwnes.js
+diff --git a/index-b7f05by4.js b/index-b7f05by4.js
+--- a/index-b7f05by4.js
++++ b/index-b7f05by4.js
 @@ -3422,7 +3422,8 @@
    async runStreamingLoop() {
      this._streamingActive = true;
@@ -215,9 +215,9 @@ diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
          const content = this._streamingPending;
          this._streamingPending = undefined;
          const snapshot = this._highlightSnapshotId;
-diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
---- a/index-b5dpwnes.js
-+++ b/index-b5dpwnes.js
+diff --git a/index-b7f05by4.js b/index-b7f05by4.js
+--- a/index-b7f05by4.js
++++ b/index-b7f05by4.js
 @@ -3131,3 +3131,5 @@
    _highlightsDirty = false;
    _highlightSnapshotId = 0;
@@ -278,10 +278,10 @@ diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
          return;
        }
        if (this.isDestroyed)
-diff --git a/index-b5dpwnes.js b/index-b5dpwnes.js
+diff --git a/index-b7f05by4.js b/index-b7f05by4.js
 index 06e5929d705b7bbbaf20bb4d43e97a89e6df6d1b..bcdde39f89d02f24a5e06b58b25029e07fd934f0 100644
---- a/index-b5dpwnes.js
-+++ b/index-b5dpwnes.js
+--- a/index-b7f05by4.js
++++ b/index-b7f05by4.js
 @@ -3481,12 +3481,53 @@ class CodeRenderable extends TextBufferRenderable {
        resolve?.();
      }

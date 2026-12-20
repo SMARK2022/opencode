@@ -70,15 +70,14 @@ export const { use: usePromptHistory, provider: PromptHistoryProvider } = create
         if (!store.history.length) return undefined
         const current = store.history.at(store.index)
         if (!current) return undefined
-        if (current.input !== input && input.length) return
-        setStore(
-          produce((draft) => {
-            const next = store.index + direction
-            if (Math.abs(next) > store.history.length) return
-            if (next > 0) return
-            draft.index = next
-          }),
-        )
+        if (current.input !== input && input.length) {
+          return undefined
+        }
+        const next = store.index + direction
+        if (next < -store.history.length || next > 0) {
+          return undefined
+        }
+        setStore("index", next)
         if (store.index === 0) return { input: "", parts: [] }
         return store.history.at(store.index)
       },

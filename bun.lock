@@ -720,9 +720,9 @@
         "typescript": "catalog:",
       },
       "peerDependencies": {
-        "@opentui/core": ">=0.4.3-smark.13",
-        "@opentui/keymap": ">=0.4.3-smark.13",
-        "@opentui/solid": ">=0.4.3-smark.13",
+        "@opentui/core": ">=0.4.3-smark.14",
+        "@opentui/keymap": ">=0.4.3-smark.14",
+        "@opentui/solid": ">=0.4.3-smark.14",
       },
       "optionalPeers": [
         "@opentui/core",
@@ -1078,8 +1078,8 @@
     "electron"
   ],
   "patchedDependencies": {
-    "@opentui/solid@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-solid-0.4.3-smark.13.tgz": "patches/@opentui%2Fsolid@0.4.3-smark.13.patch",
-    "@opentui/core@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-0.4.3-smark.13.tgz": "patches/@opentui%2Fcore@0.4.3-smark.13.patch",
+    "@opentui/solid@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-solid-0.4.3-smark.14.tgz": "patches/@opentui%2Fsolid@0.4.3-smark.14.patch",
+    "@opentui/core@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-0.4.3-smark.14.tgz": "patches/@opentui%2Fcore@0.4.3-smark.14.patch",
     "@pierre/trees@1.0.0-beta.4": "patches/@pierre%2Ftrees@1.0.0-beta.4.patch",
     "@tanstack/virtual-core@3.17.3": "patches/@tanstack%2Fvirtual-core@3.17.3.patch",
     "@modelcontextprotocol/sdk@1.29.0": "patches/@modelcontextprotocol%2Fsdk@1.29.0.patch",
@@ -1103,17 +1103,17 @@
   },
   "overrides": {
     "@ai-sdk/anthropic": "3.0.111",
-    "@opentui/core": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-0.4.3-smark.13.tgz",
-    "@opentui/core-darwin-arm64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-darwin-arm64-0.4.3-smark.13.tgz",
-    "@opentui/core-darwin-x64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-darwin-x64-0.4.3-smark.13.tgz",
-    "@opentui/core-linux-arm64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-linux-arm64-0.4.3-smark.13.tgz",
-    "@opentui/core-linux-arm64-musl": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-linux-arm64-musl-0.4.3-smark.13.tgz",
-    "@opentui/core-linux-x64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-linux-x64-0.4.3-smark.13.tgz",
-    "@opentui/core-linux-x64-musl": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-linux-x64-musl-0.4.3-smark.13.tgz",
-    "@opentui/core-win32-arm64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-win32-arm64-0.4.3-smark.13.tgz",
-    "@opentui/core-win32-x64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-win32-x64-0.4.3-smark.13.tgz",
-    "@opentui/keymap": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-keymap-0.4.3-smark.13.tgz",
-    "@opentui/solid": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-solid-0.4.3-smark.13.tgz",
+    "@opentui/core": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-0.4.3-smark.14.tgz",
+    "@opentui/core-darwin-arm64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-darwin-arm64-0.4.3-smark.14.tgz",
+    "@opentui/core-darwin-x64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-darwin-x64-0.4.3-smark.14.tgz",
+    "@opentui/core-linux-arm64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-linux-arm64-0.4.3-smark.14.tgz",
+    "@opentui/core-linux-arm64-musl": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-linux-arm64-musl-0.4.3-smark.14.tgz",
+    "@opentui/core-linux-x64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-linux-x64-0.4.3-smark.14.tgz",
+    "@opentui/core-linux-x64-musl": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-linux-x64-musl-0.4.3-smark.14.tgz",
+    "@opentui/core-win32-arm64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-win32-arm64-0.4.3-smark.14.tgz",
+    "@opentui/core-win32-x64": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-win32-x64-0.4.3-smark.14.tgz",
+    "@opentui/keymap": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-keymap-0.4.3-smark.14.tgz",
+    "@opentui/solid": "https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-solid-0.4.3-smark.14.tgz",
     "@types/bun": "catalog:",
     "@types/node": "catalog:",
     "bun-types": "1.4.4",
@@ -1134,9 +1134,9 @@
     "@npmcli/arborist": "9.4.0",
     "@octokit/rest": "22.0.0",
     "@openauthjs/openauth": "0.0.0-20250322224806",
-    "@opentui/core": "0.4.3-smark.13",
-    "@opentui/keymap": "0.4.3-smark.13",
-    "@opentui/solid": "0.4.3-smark.13",
+    "@opentui/core": "0.4.3-smark.14",
+    "@opentui/keymap": "0.4.3-smark.14",
+    "@opentui/solid": "0.4.3-smark.14",
     "@pierre/diffs": "1.2.10",
     "@playwright/test": "1.60.0",
     "@sentry/solid": "10.36.0",
@@ -2074,27 +2074,27 @@
 
     "@opentelemetry/semantic-conventions": ["@opentelemetry/semantic-conventions@1.41.1", "", {}, "sha512-/UhIkaZgPutTFmQ7RnIJGgDXZmtEJ7Dvi86xNTFWcnRxVRNk/aotsqDJYeEvDP+FSMB2SdW+pQzNMcWP0rwuNA=="],
 
-    "@opentui/core": ["@opentui/core@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-0.4.3-smark.13.tgz", { "dependencies": { "bun-ffi-structs": "0.2.4", "diff": "9.0.0", "marked": "17.0.1", "string-width": "7.2.0", "strip-ansi": "7.1.2" }, "optionalDependencies": { "@opentui/core-darwin-arm64": "0.4.3-smark.13", "@opentui/core-darwin-x64": "0.4.3-smark.13", "@opentui/core-linux-arm64-musl": "0.4.3-smark.13", "@opentui/core-linux-arm64": "0.4.3-smark.13", "@opentui/core-linux-x64-musl": "0.4.3-smark.13", "@opentui/core-linux-x64": "0.4.3-smark.13", "@opentui/core-win32-arm64": "0.4.3-smark.13", "@opentui/core-win32-x64": "0.4.3-smark.13" }, "peerDependencies": { "web-tree-sitter": "0.25.10" } }, "sha512-vXHFEghKp/mNnaE4CbX3w0pyqhdKaJ8okFvD186L1M+VQXN/QCxCkHTzkzSS3dTptWvYWsF63TAnUwWyal2sdw=="],
+    "@opentui/core": ["@opentui/core@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-0.4.3-smark.14.tgz", { "dependencies": { "bun-ffi-structs": "0.2.4", "diff": "9.0.0", "marked": "17.0.1", "string-width": "7.2.0", "strip-ansi": "7.1.2" }, "optionalDependencies": { "@opentui/core-darwin-arm64": "0.4.3-smark.14", "@opentui/core-darwin-x64": "0.4.3-smark.14", "@opentui/core-linux-arm64": "0.4.3-smark.14", "@opentui/core-linux-arm64-musl": "0.4.3-smark.14", "@opentui/core-linux-x64": "0.4.3-smark.14", "@opentui/core-linux-x64-musl": "0.4.3-smark.14", "@opentui/core-win32-arm64": "0.4.3-smark.14", "@opentui/core-win32-x64": "0.4.3-smark.14" }, "peerDependencies": { "web-tree-sitter": "0.25.10" } }, "sha512-JxU/8TvZy7mAoSq4dt/1wh+B4Lmq7L5p6etk37aZf8kkYY8Mdu4r18PFOCeQ0PMOE12vbdxjPK2ZbTMMhhY84A=="],
 
-    "@opentui/core-darwin-arm64": ["@opentui/core-darwin-arm64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-darwin-arm64-0.4.3-smark.13.tgz", {}, "sha512-IQVj5J6WL77x3o2ebo0rOtXU7us3bLQGBhDuN5SaBJKg7GVHJcCMrE4X2WW/yvwEqJG0hNYuPQrkxBdZeLhrHw=="],
+    "@opentui/core-darwin-arm64": ["@opentui/core-darwin-arm64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-darwin-arm64-0.4.3-smark.14.tgz", {}, "sha512-w8114/GDoTRU1R4tZzppuUcYLanjdbbZsr8Ticu5BD7ACU28t0CqoS5Ud7oqErLrWBNsojw5aIE80LpRhUEUIA=="],
 
-    "@opentui/core-darwin-x64": ["@opentui/core-darwin-x64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-darwin-x64-0.4.3-smark.13.tgz", {}, "sha512-50SYX56C7OKF/L6Miu73f5YkiluWvReFbrdMIKHNkE639cGaKjEILZfxb4d0Og0u0NZIgVp3UIMoKcOjE6hONw=="],
+    "@opentui/core-darwin-x64": ["@opentui/core-darwin-x64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-darwin-x64-0.4.3-smark.14.tgz", {}, "sha512-4kQz9gTTJTwPE5DJfXiLZbDWFHahqL4yTs9gQ6f1oBap9saAHIMw6Zx4XivnULiLAhfSjU4Qh/s/ZJqSekam0g=="],
 
-    "@opentui/core-linux-arm64": ["@opentui/core-linux-arm64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-linux-arm64-0.4.3-smark.13.tgz", {}, "sha512-TAaWZ5x6qgesUKwYdT70ujS9FW+BeG4Po4srKzg0bzUBYYS9Yyd0zWsQeQexM7tKBeVq7EuEPNL3DQxI3LOrvQ=="],
+    "@opentui/core-linux-arm64": ["@opentui/core-linux-arm64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-linux-arm64-0.4.3-smark.14.tgz", {}, "sha512-aeQdxierwZa4aIyDSMlaEyPuGYFlxVotfYWiFDrmI5lqKwWPEX7ndq+JsW/z/wScyd89Gy9Wy9JfZ/sVbyHpaA=="],
 
-    "@opentui/core-linux-arm64-musl": ["@opentui/core-linux-arm64-musl@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-linux-arm64-musl-0.4.3-smark.13.tgz", {}, "sha512-pYgUrqYh9VNT0DVImRvfJ/RaomehV3MvR44U7WW+jTBkph250coj4KXygDEGgd7/nNzMWxuCp5Va5VG2L4orlw=="],
+    "@opentui/core-linux-arm64-musl": ["@opentui/core-linux-arm64-musl@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-linux-arm64-musl-0.4.3-smark.14.tgz", {}, "sha512-vbXdclHF5pfMagejX/qmFnez+0EpyGDrnbohJ9XGVCtb7kvOYMN/KQY7faHe8P6WGbH4UOkfuTfB6V4lgmpYLg=="],
 
-    "@opentui/core-linux-x64": ["@opentui/core-linux-x64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-linux-x64-0.4.3-smark.13.tgz", {}, "sha512-Vw6+qSnjVa3SAObwxycscc3sQzql8TgBTdI05SLX+KUdtc4N7W7Yt3uxhhuAqMQS2y/1MyRqWXFC6BVbj1Am4g=="],
+    "@opentui/core-linux-x64": ["@opentui/core-linux-x64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-linux-x64-0.4.3-smark.14.tgz", {}, "sha512-2Q+SdgpMmVZjdzR2ii9rhUd9tacZSRBIUj0FQiNd1YvI8tQmdXO4RpwrnITSqLZ9zWq0U/THyXZkGfSqMQmHpg=="],
 
-    "@opentui/core-linux-x64-musl": ["@opentui/core-linux-x64-musl@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-linux-x64-musl-0.4.3-smark.13.tgz", {}, "sha512-ZWe1GDt4ZBHrSV65t8kZ0CWHLjTTOr/duZy1xly7MSrhb//Btw76nHTDFY99WFFNBKKoZ+MsSNPMgsPXr4E/qQ=="],
+    "@opentui/core-linux-x64-musl": ["@opentui/core-linux-x64-musl@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-linux-x64-musl-0.4.3-smark.14.tgz", {}, "sha512-N4NfyYvO+aPZjUhacr3PvjfPUQkslRkOu3KV5MTjPkdZ34YoDBjPwEk3lTHpj1n/6VLD+gZ0Rn7U9JdELrD7qg=="],
 
-    "@opentui/core-win32-arm64": ["@opentui/core-win32-arm64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-win32-arm64-0.4.3-smark.13.tgz", {}, "sha512-IOFCYZ2cDuIMFYCwuHxZNtNN+47Yps0YCGODBSLsJqGeYSJ4usRzpY4gj0xdx5TNLEZp7vHD1h3ezkReKO66eA=="],
+    "@opentui/core-win32-arm64": ["@opentui/core-win32-arm64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-win32-arm64-0.4.3-smark.14.tgz", {}, "sha512-cFMxDFL+9cUki7Jt6s48UFzm/lP+ezUgCafOwASXN1bzpjh0noLOG4rtryTz1iHlBGFjHVP1qoAI1jdanRT7Bg=="],
 
-    "@opentui/core-win32-x64": ["@opentui/core-win32-x64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-core-win32-x64-0.4.3-smark.13.tgz", {}, "sha512-tt+ZS85wpRSccejdT7adf0EnIGcZM0zH+9QgJ0D1gdejKSplh2lcG0Sx3VZp4VDXURPiAxMxjZwTZRS6j/DuEw=="],
+    "@opentui/core-win32-x64": ["@opentui/core-win32-x64@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-core-win32-x64-0.4.3-smark.14.tgz", {}, "sha512-gibr3uebMuxS6xVH3/26rahLR3biSOXmpIWEJ4hLUxXmzZUBnh1ZUKbA8s+wZJW304BMLtcwZnyW+DI+LYYTrg=="],
 
-    "@opentui/keymap": ["@opentui/keymap@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-keymap-0.4.3-smark.13.tgz", { "dependencies": { "@opentui/core": "0.4.3-smark.13" }, "peerDependencies": { "@opentui/react": "0.4.3-smark.13", "@opentui/solid": "0.4.3-smark.13", "react": ">=19.2.0", "solid-js": "1.9.12" }, "optionalPeers": ["@opentui/react", "@opentui/solid", "react", "solid-js"] }, "sha512-NrfcLjXbrOOdF3ER2Ry5jx5EdPYofcspZHwvf7Knq+17yzgaLg0V/nnZnD7gkw6N7fZ/NE7E421CDj4/ip0cLg=="],
+    "@opentui/keymap": ["@opentui/keymap@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-keymap-0.4.3-smark.14.tgz", { "dependencies": { "@opentui/core": "0.4.3-smark.14" }, "peerDependencies": { "@opentui/react": "0.4.3-smark.14", "@opentui/solid": "0.4.3-smark.14", "react": ">=19.2.0", "solid-js": "1.9.12" }, "optionalPeers": ["@opentui/react", "@opentui/solid", "react", "solid-js"] }, "sha512-puxMxQvmkH9Q99ZK48lRHr17IdY4ZvVR9uk1PBqJfJqCB2+b8CpgPkT9XLWtfRu7R8+qTHAjHqBgbBPjxElATg=="],
 
-    "@opentui/solid": ["@opentui/solid@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.13/opentui-solid-0.4.3-smark.13.tgz", { "dependencies": { "@babel/core": "7.28.0", "@babel/preset-typescript": "7.27.1", "@opentui/core": "0.4.3-smark.13", "babel-plugin-module-resolver": "5.0.2", "babel-preset-solid": "1.9.12", "entities": "7.0.1", "s-js": "^0.4.9" }, "peerDependencies": { "solid-js": "1.9.12" } }, "sha512-p1n7JOvwNKrGlELQIGN2hemOLnWePhmXTNGdrtEbepjwGOgi9+h9zghM+Lagdb7kUPSN91WFiqcENZwIBR6DWQ=="],
+    "@opentui/solid": ["@opentui/solid@https://github.com/SMARK2022/opentui/releases/download/v0.4.3-smark.14/opentui-solid-0.4.3-smark.14.tgz", { "dependencies": { "@babel/core": "7.28.0", "@babel/preset-typescript": "7.27.1", "@opentui/core": "0.4.3-smark.14", "babel-plugin-module-resolver": "5.0.2", "babel-preset-solid": "1.9.12", "entities": "7.0.1", "s-js": "^0.4.9" }, "peerDependencies": { "solid-js": "1.9.12" } }, "sha512-Q9OEQKvehfrrMPEqGPAC1FxVXnzD7AcymuOfyXlgCmScZtPjfvfChKha6Ij3U4piCkTrDRvETo9kHPZj3pKapQ=="],
 
     "@oslojs/asn1": ["@oslojs/asn1@1.0.0", "", { "dependencies": { "@oslojs/binary": "1.0.0" } }, "sha512-zw/wn0sj0j0QKbIXfIlnEcTviaCzYOY3V5rAyjR6YtOByFtJiT574+8p9Wlach0lZH9fddD4yb9laEAIl4vXQA=="],
 

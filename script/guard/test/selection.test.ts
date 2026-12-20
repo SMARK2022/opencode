@@ -69,7 +69,7 @@ test("always 套件并入计划，新增测试包缺少执行入口时失败", a
 
 test("主线补丁、包级输入与全局输入共用一个计划", () => {
   const repo = path.resolve(import.meta.dir, "../../..")
-  const patch = guardPlan(["patches/@opentui%2Fcore@0.4.3-smark.13.patch"], repo)
+  const patch = guardPlan(["patches/@opentui%2Fcore@0.4.3-smark.14.patch"], repo)
   expect(patch.bench).toBe(true)
   expect(guardPlan(["script/guard/bench/harness.ts"]).bench).toBe(true)
   expect(guardPlan(["script/guard/README.md"]).bench).toBe(false)

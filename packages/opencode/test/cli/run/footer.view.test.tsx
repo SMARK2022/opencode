@@ -287,6 +287,49 @@ function panelMenu(root: BoxRenderable | RootRenderable) {
   return child(content.getChildren().at(-1) as BoxRenderable, 0)
 }
 
+test("direct footer moves through multiline history and restores the draft at its real end", async () => {
+  const app = await renderFooter()
+  try {
+    await app.renderOnce()
+    const area = app.renderer.currentFocusedEditor
+    if (!area) throw new Error("missing prompt")
+    for (const text of ["one", "中文", "a\n中"]) {
+      area.insertText(text)
+      app.mockInput.pressEnter()
+      await app.renderOnce()
+    }
+    area.insertText("草\n稿")
+    area.cursorOffset = 2
+    app.mockInput.pressArrow("up")
+    expect(area.plainText).toBe("草\n稿")
+    expect(area.cursorOffset).toBe(0)
+    await app.renderOnce()
+    app.mockInput.pressArrow("up")
+    expect(area.plainText).toBe("a\n中")
+    expect(area.cursorOffset).toBe(0)
+    app.mockInput.pressArrow("up")
+    expect(area.plainText).toBe("中文")
+    app.mockInput.pressArrow("up")
+    expect(area.plainText).toBe("one")
+    app.mockInput.pressArrow("down")
+    expect(area.cursorOffset).toBe(3)
+    app.mockInput.pressArrow("up")
+    expect(area.cursorOffset).toBe(0)
+    app.mockInput.pressArrow("down")
+    app.mockInput.pressArrow("down")
+    expect(area.plainText).toBe("中文")
+    expect(area.cursorOffset).toBe(4)
+    app.mockInput.pressArrow("down")
+    expect(area.plainText).toBe("a\n中")
+    expect(area.cursorOffset).toBe(4)
+    app.mockInput.pressArrow("down")
+    expect(area.plainText).toBe("草\n稿")
+    expect(area.cursorOffset).toBe(5)
+  } finally {
+    app.cleanup()
+  }
+})
+
 test("direct footer composer area does not adopt footer surface", async () => {
   const surface = RGBA.fromHex("#123456")
   const [theme, setTheme] = createSignal(RUN_THEME_FALLBACK)

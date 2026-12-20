@@ -86,6 +86,41 @@ const agent = {
   options: {},
 } satisfies Agent
 
+test("Down stays at the end of a multiline wide prompt", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  await withPrompt(undefined, async (prompt, _, app) => {
+    prompt.set({ input: "你好世界\nx\ny", parts: [] })
+    prompt.focus()
+    await app.renderOnce()
+    for (let i = 0; i < 3; i++) {
+      app.mockInput.pressArrow("down")
+      expect(app.renderer.currentFocusedEditor?.cursorOffset).toBe(12)
+    }
+    prompt.reset()
+  }, tmp.path)
+})
+
+test("Down at the newest draft preserves text matching the first history entry", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/prompt-history.jsonl`, JSON.stringify({ input: "abc", parts: [] }) + "\n")
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  await withPrompt(undefined, async (prompt, _, app) => {
+    prompt.reset()
+    prompt.focus()
+    await wait(() => {
+      app.mockInput.pressArrow("up")
+      return prompt.current.input === "abc"
+    })
+    app.mockInput.pressArrow("down")
+    app.mockInput.pressArrow("down")
+    prompt.set({ input: "abc", parts: [] })
+    app.mockInput.pressArrow("down")
+    expect(prompt.current.input).toBe("abc")
+    prompt.reset()
+  }, tmp.path)
+})
+
 // #192：prompt 提交失败时 draft 必须保留——用户不会丢失输入
 test("failed TUI prompt submission keeps the draft text", async () => {
   await using tmp = await tmpdir()

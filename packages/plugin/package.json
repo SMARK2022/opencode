@@ -27,9 +27,9 @@
     "zod": "catalog:"
   },
   "peerDependencies": {
-    "@opentui/core": ">=0.4.3-smark.13",
-    "@opentui/keymap": ">=0.4.3-smark.13",
-    "@opentui/solid": ">=0.4.3-smark.13"
+    "@opentui/core": ">=0.4.3-smark.14",
+    "@opentui/keymap": ">=0.4.3-smark.14",
+    "@opentui/solid": ">=0.4.3-smark.14"
   },
   "peerDependenciesMeta": {
     "@opentui/core": {

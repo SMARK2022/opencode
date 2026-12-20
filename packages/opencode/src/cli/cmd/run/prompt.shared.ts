@@ -21,7 +21,6 @@ export type PromptHistoryState = {
 export type PromptMove = {
   state: PromptHistoryState
   text?: string
-  cursor?: number
   apply: boolean
 }
 
@@ -93,16 +92,12 @@ export function pushPromptHistory(state: PromptHistoryState, prompt: RunPrompt):
   }
 }
 
-export function movePromptHistory(state: PromptHistoryState, dir: -1 | 1, text: string, cursor: number): PromptMove {
+export function movePromptHistory(
+  state: PromptHistoryState,
+  dir: -1 | 1,
+  text: string,
+): PromptMove {
   if (state.items.length === 0) {
-    return { state, apply: false }
-  }
-
-  if (dir === -1 && cursor !== 0) {
-    return { state, apply: false }
-  }
-
-  if (dir === 1 && cursor !== Bun.stringWidth(text)) {
     return { state, apply: false }
   }
 
@@ -119,7 +114,6 @@ export function movePromptHistory(state: PromptHistoryState, dir: -1 | 1, text: 
         draft: text,
       },
       text: state.items[idx].text,
-      cursor: 0,
       apply: true,
     }
   }
@@ -136,7 +130,6 @@ export function movePromptHistory(state: PromptHistoryState, dir: -1 | 1, text: 
         index: null,
       },
       text: state.draft,
-      cursor: Bun.stringWidth(state.draft),
       apply: true,
     }
   }
@@ -147,7 +140,6 @@ export function movePromptHistory(state: PromptHistoryState, dir: -1 | 1, text: 
       index: idx,
     },
     text: state.items[idx].text,
-    cursor: dir === -1 ? 0 : Bun.stringWidth(state.items[idx].text),
     apply: true,
   }
 }

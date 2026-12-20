@@ -591,7 +591,7 @@ export function createPromptState(input: PromptInput): PromptState {
     })
   }
 
-  const restore = (value: RunPrompt, cursor = Bun.stringWidth(value.text)) => {
+  const restore = (value: RunPrompt, dir: -1 | 1 = 1) => {
     draft = clonePrompt(value)
     setShell(value.mode === "shell")
     if (!area || area.isDestroyed) {
@@ -601,7 +601,8 @@ export function createPromptState(input: PromptInput): PromptState {
     hide()
     area.setText(value.text)
     restoreParts(value.parts)
-    area.cursorOffset = Math.min(cursor, Bun.stringWidth(area.plainText))
+    if (dir === -1) area.gotoBufferHome()
+    else area.gotoBufferEnd()
     scheduleRows()
     area.focus()
   }
@@ -740,46 +741,48 @@ export function createPromptState(input: PromptInput): PromptState {
     history = pushPromptHistory(history, value)
   }
 
-  const move = (dir: -1 | 1, event: KeyEvent) => {
-    if (!area || area.isDestroyed) {
+  const moveInDraft = (
+    editor: TextareaRenderable,
+    dir: -1 | 1,
+  ) => {
+    const row = editor.scrollY + editor.visualCursor.visualRow
+    if (dir === -1) {
+      if (editor.cursorOffset === 0) return false
+      if (row === 0) return editor.gotoBufferHome()
+      return editor.moveCursorUp()
+    }
+
+    const rows = editor.editorView.getTotalVirtualLineCount()
+    if (row < rows - 1) {
+      return editor.moveCursorDown()
+    }
+    if (editor.cursorOffset === editor.editBuffer.getEOL().offset) {
       return false
     }
-
-    if (history.index === null && dir === -1) {
-      stash = clonePrompt(draft)
-    }
-
-    const next = movePromptHistory(history, dir, area.plainText, area.cursorOffset)
-    if (!next.apply || next.text === undefined || next.cursor === undefined) {
-      return false
-    }
-
-    history = next.state
-    const value =
-      next.state.index === null ? stash : (next.state.items[next.state.index] ?? { text: next.text, parts: [] })
-    restore(value, next.cursor)
-    event.preventDefault()
-    return true
+    return editor.gotoBufferEnd()
   }
 
   const historyCommand = (dir: -1 | 1, event: KeyEvent) => {
-    if (move(dir, event)) return
     if (!area || area.isDestroyed) return false
+    if (moveInDraft(area, dir)) return true
 
-    const endOffset = Bun.stringWidth(area.plainText)
-    if (dir === -1 && area.visualCursor.visualRow === 0) {
-      area.cursorOffset = 0
+    const next = movePromptHistory(
+      history,
+      dir,
+      area.plainText,
+    )
+    if (!next.apply || next.text === undefined) {
+      return false
     }
-
-    const end =
-      typeof area.height === "number" && Number.isFinite(area.height) && area.height > 0
-        ? area.height - 1
-        : Math.max(0, (area.virtualLineCount ?? 1) - 1)
-    if (dir === 1 && area.visualCursor.visualRow === end) {
-      area.cursorOffset = endOffset
+    if (history.index === null && dir === -1) {
+      stash = clonePrompt(draft)
     }
-
-    return false
+    history = next.state
+    const value =
+      next.state.index === null ? stash : (next.state.items[next.state.index] ?? { text: next.text, parts: [] })
+    restore(value, dir)
+    event.preventDefault()
+    return true
   }
 
   const requestExit = () => {
