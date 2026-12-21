@@ -1,4 +1,4 @@
-import { Clock, Effect, Schema, Stream } from "effect"
+import { Cause, Clock, Effect, Schema, Stream } from "effect"
 import os from "os"
 import { createWriteStream } from "node:fs"
 import * as Tool from "./tool"
@@ -543,29 +543,39 @@ export const ShellTool = Tool.define(
       let expired = false
       let aborted = false
 
+      let archiveFailed = false
+      const failArchive = () => {
+        archiveFailed = true
+        file = ""
+        full = ""
+        sink?.destroy()
+      }
+      const archive = (data: string, append: boolean) => Effect.gen(function* () {
+        if (archiveFailed) return
+        const saved = yield* Effect.exit(trunc.write(data))
+        if (saved._tag === "Failure") {
+          if (Cause.hasInterrupts(saved.cause)) yield* Effect.failCause(saved.cause)
+          failArchive()
+          return
+        }
+        file = saved.value
+        if (!append) return
+        try {
+          sink = createWriteStream(file, { flags: "a" })
+          sink.on("error", failArchive)
+        } catch (error) {
+          failArchive()
+          yield* Effect.logWarning("shell archive open failed", { error })
+        }
+      })
+
       const closeSink = Effect.fnUntraced(function* () {
         const stream = sink
-        if (!stream) return
-        sink = undefined
-        if (stream.destroyed || stream.closed) return
-        yield* Effect.promise(
-          () =>
-            new Promise<void>((resolve) => {
-              let settled = false
-              const done = () => {
-                if (settled) return
-                settled = true
-                stream.off("close", done)
-                stream.off("error", done)
-                stream.off("finish", done)
-                resolve()
-              }
-              stream.once("close", done)
-              stream.once("error", done)
-              stream.once("finish", done)
-              stream.end(done)
-            }),
-        ).pipe(Effect.catch(() => Effect.void))
+        if (!stream || stream.closed) return
+        yield* Effect.promise(() => new Promise<void>((resolve) => {
+          stream.once("close", resolve)
+          if (!stream.destroyed) stream.end()
+        }))
       })
 
       // 隐藏诊断只采样被窗口驱逐的原始块与 tail 前缀，避免重复可见错误。
@@ -612,27 +622,23 @@ export const ShellTool = Tool.define(
               used -= item.size
               cut = true
             }
-            const spill = file
-              ? Effect.sync(() => sink?.write(chunk))
-              : Effect.sync(() => {
-                  full += chunk
-                  return Buffer.byteLength(full, "utf-8") > limits.maxBytes
-                }).pipe(
-                  Effect.andThen((overflow) =>
-                    overflow
-                      ? trunc.write(full).pipe(
-                          Effect.andThen((next) =>
-                            Effect.sync(() => {
-                              file = next
-                              cut = true
-                              sink = createWriteStream(next, { flags: "a" })
-                              full = ""
-                            }),
-                          ),
-                        )
-                      : Effect.void,
-                  ),
-                )
+            const spill = Effect.suspend(() => {
+              if (archiveFailed) return Effect.void
+              if (sink) return Effect.sync(() => {
+                try {
+                  sink?.write(chunk)
+                } catch (error) {
+                  failArchive()
+                  console.warn("shell archive write failed", error)
+                }
+              })
+              full += chunk
+              if (Buffer.byteLength(full) <= limits.maxBytes) return Effect.void
+              cut = true
+              const start = archive(full, true)
+              full = ""
+              return start
+            })
             if (visible === lastVisible) return spill
             lastVisible = visible
             // metadata 是 replace 型终端快照；raw chunk 仍走原有内存/截断路径，
@@ -715,8 +721,9 @@ export const ShellTool = Tool.define(
       // CLIXML解码可能净增长；呈现变化仍须生成并广告未经改写的原文。
       const transformed = compressed.text !== raw
       if (!file && (transformed || end.cut || compressed.stats.applied || compressed.stats.secretsRedacted > 0 || diagnostic.discardedChars > 0)) {
-        file = yield* trunc.write(raw)
+        yield* archive(raw, false)
       }
+      yield* Effect.when(Effect.logWarning("shell output archive unavailable", { callID: ctx.callID }), Effect.sync(() => archiveFailed))
 
       // #289：空输出检测前移，exit notice 依赖此标志决定是否追加退出码
       const emptyOutput = end.text.length === 0

@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -851,6 +851,120 @@ describe("revert + compact workflow", () => {
         }),
       { git: true },
     ),
+  )
+
+  it.live("selective redo restores a deletion without touching sibling files", () =>
+    provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const snapshot = yield* Snapshot.Service
+      const service = yield* SessionRevert.Service
+      const file = path.join(dir, "a.txt")
+      const sibling = path.join(dir, "b.txt")
+      yield* write(file, "original")
+      const hash = yield* snapshot.track()
+      if (!hash) throw new Error("missing tree")
+      const sid = (yield* sessions.create({})).id
+      const u = yield* user(sid)
+      yield* text(sid, u.id, "remove a.txt")
+      const a = yield* assistant(sid, u.id, dir)
+      yield* tool(sid, a.id)
+      yield* Effect.promise(() => fs.rm(file))
+      yield* sessions.updatePart({ id: PartID.ascending(), messageID: a.id, sessionID: sid, type: "patch", hash, files: [file.replaceAll("\\", "/")] })
+      yield* service.revert({ sessionID: sid, messageID: u.id })
+      expect(yield* read(file)).toBe("original")
+      yield* write(sibling, "unrelated")
+      yield* service.unrevert({ sessionID: sid })
+      expect(yield* Effect.promise(() => Bun.file(file).exists())).toBe(false)
+      expect(yield* read(sibling)).toBe("unrelated")
+    }), { git: true }),
+  )
+
+  it.live("never overwrites an ignored file absent from the recovery tree", () =>
+    provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const snapshot = yield* Snapshot.Service
+      const svc = yield* SessionRevert.Service
+      const run = yield* SessionRunState.Service
+      const file = path.join(dir, "file.txt")
+      yield* write(file, "before")
+      const hash = yield* snapshot.track()
+      if (!hash) throw new Error("missing tree")
+      const sid = (yield* sessions.create({})).id
+      const u = yield* user(sid)
+      const a = yield* assistant(sid, u.id, dir)
+      yield* write(file, "after")
+      yield* text(sid, u.id, "change file")
+      yield* editTool(sid, a.id, file, "before", "after")
+      yield* sessions.updatePart({ id: PartID.ascending(), messageID: a.id, sessionID: sid, type: "patch", hash, files: [file.replaceAll("\\", "/")] })
+      yield* write(path.join(dir, ".gitignore"), "file.txt\n")
+      const result = yield* Effect.exit(svc.revert({ sessionID: sid, messageID: u.id }))
+      expect(yield* read(file)).toBe("after")
+      expect(result._tag).toBe("Failure")
+      expect((yield* sessions.get(sid)).revert).toBeUndefined()
+      yield* run.assertNotReverting(sid)
+    }), { git: true }),
+  )
+
+  it.live("keeps a recovery tree without publishing an unavailable diff", () =>
+    provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const snapshot = yield* Snapshot.Service
+      const svc = yield* SessionRevert.Service
+      const run = yield* SessionRunState.Service
+      const file = path.join(dir, "file.txt")
+      yield* write(file, "before")
+      const hash = yield* snapshot.track()
+      if (!hash) throw new Error("missing tree")
+      const sid = (yield* sessions.create({})).id
+      const u = yield* user(sid)
+      const a = yield* assistant(sid, u.id, dir)
+      yield* write(file, "after")
+      yield* text(sid, u.id, "change file")
+      yield* editTool(sid, a.id, file, "before", "after")
+      yield* sessions.updatePart({ id: PartID.ascending(), messageID: a.id, sessionID: sid, type: "patch", hash, files: [file.replaceAll("\\", "/")] })
+      const diff = spyOn(snapshot, "diff").mockReturnValue(Effect.succeed(""))
+      try {
+        yield* svc.revert({ sessionID: sid, messageID: u.id })
+        const stored = (yield* sessions.get(sid)).revert
+        expect(stored?.snapshot).toBeTruthy()
+        expect(stored?.diff).toBeUndefined()
+        expect(stored?.revertedPaths).toEqual([file.replaceAll("\\", "/")])
+        yield* svc.unrevert({ sessionID: sid })
+        expect(yield* read(file)).toBe("after")
+        yield* run.assertNotReverting(sid)
+      } finally {
+        diff.mockRestore()
+      }
+    }), { git: true }),
+  )
+
+  it.live("rejects a file revert without a recovery tree and releases the session", () =>
+    provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const snapshot = yield* Snapshot.Service
+      const svc = yield* SessionRevert.Service
+      const run = yield* SessionRunState.Service
+      const file = path.join(dir, "file.txt")
+      yield* write(file, "before")
+      const hash = yield* snapshot.track()
+      if (!hash) throw new Error("missing tree")
+      const sid = (yield* sessions.create({})).id
+      const u = yield* user(sid)
+      const a = yield* assistant(sid, u.id, dir)
+      yield* write(file, "after")
+      yield* text(sid, u.id, "change file")
+      yield* editTool(sid, a.id, file, "before", "after")
+      yield* sessions.updatePart({ id: PartID.ascending(), messageID: a.id, sessionID: sid, type: "patch", hash, files: [file.replaceAll("\\", "/")] })
+      const dotgit = path.join(dir, ".git")
+      const result = yield* Effect.acquireUseRelease(
+        Effect.promise(() => fs.rename(dotgit, dotgit + ".held")),
+        () => Effect.exit(svc.revert({ sessionID: sid, messageID: u.id })),
+        () => Effect.promise(() => fs.rename(dotgit + ".held", dotgit)),
+      )
+      expect(yield* read(file)).toBe("after")
+      expect(result._tag).toBe("Failure")
+      yield* run.assertNotReverting(sid)
+    }), { git: true }),
   )
 
   it.live(

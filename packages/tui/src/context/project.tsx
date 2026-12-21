@@ -38,11 +38,11 @@ export const { use: useProject, provider: ProjectProvider } = createSimpleContex
     async function sync() {
       const workspace = store.workspace.current
       const [instancePath, project] = await Promise.all([
-        sdk.client.path.get({ workspace }),
-        sdk.client.project.current({ workspace }),
+        sdk.client.path.get({ workspace }).then(sdk.checked),
+        sdk.client.project.current({ workspace }).then(sdk.checked),
       ])
       const directories = project.data?.id
-        ? await sdk.client.project.directories({ projectID: project.data.id, workspace })
+        ? await sdk.client.project.directories({ projectID: project.data.id, workspace }).then(sdk.checked)
         : undefined
       batch(() => {
         setStore("instance", "path", reconcile(instancePath.data || defaultPath))
@@ -52,10 +52,19 @@ export const { use: useProject, provider: ProjectProvider } = createSimpleContex
       })
     }
 
-    async function syncWorkspace() {
-      const listed = await sdk.client.experimental.workspace.list().catch(() => undefined)
+    async function syncWorkspace(bootstrap = false) {
+      let disconnected = false
+      const unavailable = (error: unknown) => {
+        if (sdk.disconnected(error)) {
+          if (bootstrap) throw error
+          disconnected = true
+        }
+        return undefined
+      }
+      const listed = await sdk.client.experimental.workspace.list().then(sdk.checked).catch(unavailable)
       if (!listed?.data) return
-      const status = await sdk.client.experimental.workspace.status().catch(() => undefined)
+      const status = await sdk.client.experimental.workspace.status().then(sdk.checked).catch(unavailable)
+      if (disconnected) return
       const next = Object.fromEntries((status?.data ?? []).map((item) => [item.workspaceID, item.status]))
 
       batch(() => {

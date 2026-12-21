@@ -6,6 +6,9 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import fs from "fs/promises"
 import path from "path"
 import { Effect, Fiber, Layer } from "effect"
+import { Global } from "@opencode-ai/core/global"
+import { Hash } from "@opencode-ai/core/util/hash"
+import { InstanceRef } from "../../src/effect/instance-ref"
 import { Snapshot } from "../../src/snapshot"
 import {
   disposeAllInstances,
@@ -485,6 +488,29 @@ it.live(
       expect(diff).not.toContain("backend/tracked.txt")
       expect(diff).not.toContain("backend/deleted.txt")
     }).pipe(provideInstance(frontend))
+  }),
+)
+
+nonWindowsIt(
+  "keeps a literal backslash distinct from a directory separator during revert",
+  Effect.gen(function* () {
+    const dir = yield* scopedGitTmpdir()
+    const literal = path.join(dir, "dir\\file.txt")
+    const sibling = path.join(dir, "dir", "file.txt")
+    yield* write(literal, "original")
+    yield* write(sibling, "unrelated")
+    yield* Effect.gen(function* () {
+      const snapshot = yield* Snapshot.Service
+      const before = yield* snapshot.track()
+      if (!before) throw new Error("missing snapshot")
+      yield* write(literal, "edit")
+      const patch = yield* snapshot.patch(before)
+      expect(patch.files).toEqual([literal])
+      yield* write(sibling, "user edit")
+      yield* snapshot.revert([patch])
+      expect(yield* readText(literal)).toBe("original")
+      expect(yield* readText(sibling)).toBe("user edit")
+    }).pipe(provideInstance(dir))
   }),
 )
 
@@ -1324,4 +1350,73 @@ it.live(
     expect(diff).not.toContain("b.txt")
     expect(diff).not.toContain("packages/b")
   }),
+)
+
+it.instance(
+  "tracks and restores with an occupied legacy snapshot index",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const ctx = yield* InstanceRef
+      if (!ctx) throw new Error("missing instance")
+      const dir = path.join(Global.Path.data, "snapshot", ctx.project.id, Hash.fast(ctx.worktree))
+      yield* write(path.join(dir, "index.lock"), "held")
+      yield* write(path.join(tmp.path, "a.txt"), "changed")
+      const after = yield* snapshot.track()
+      expect(after).toBeTruthy()
+      expect((yield* snapshot.patch(before)).files).toContain(fwd(tmp.path, "a.txt"))
+      yield* snapshot.restore(before)
+      expect(yield* readText(path.join(tmp.path, "a.txt"))).toBe(tmp.extra.aContent)
+      expect(yield* readText(path.join(dir, "index.lock"))).toBe("held")
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "never deletes an existing file when the revert tree cannot be read",
+  withTrackedSnapshot(({ tmp, snapshot }) =>
+    Effect.gen(function* () {
+      const file = path.join(tmp.path, "a.txt")
+      const result = yield* Effect.exit(snapshot.revert([{ hash: "missing-tree", files: [file] }]))
+      expect(yield* readText(file)).toBe(tmp.extra.aContent)
+      expect(result._tag).toBe("Failure")
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "does not publish a snapshot when check-ignore cannot open its repository",
+  withTrackedSnapshot(({ tmp, snapshot }) =>
+    Effect.gen(function* () {
+      const dotgit = path.join(tmp.path, ".git")
+      yield* write(path.join(tmp.path, "a.txt"), "changed")
+      yield* Effect.acquireUseRelease(
+        Effect.promise(() => fs.rename(dotgit, dotgit + ".held")),
+        () => Effect.gen(function* () {
+          expect(yield* snapshot.track()).toBeUndefined()
+        }),
+        () => Effect.promise(() => fs.rename(dotgit + ".held", dotgit)),
+      )
+      expect(yield* snapshot.track()).toBeTruthy()
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "releases a failed optional diff for the next operation",
+  withTrackedSnapshot(({ tmp, snapshot, before }) => Effect.gen(function* () {
+    const ctx = yield* InstanceRef
+    if (!ctx) throw new Error("missing instance")
+    const exclude = path.join(Global.Path.data, "snapshot", ctx.project.id, Hash.fast(ctx.worktree), "info", "exclude")
+    yield* write(path.join(tmp.path, "a.txt"), "changed")
+    yield* rm(exclude)
+    yield* mkdirp(exclude)
+    const result = yield* snapshot.diff(before)
+    yield* rm(exclude)
+    expect(result).toBe("")
+    expect(yield* snapshot.diff(before)).toContain("+changed")
+  })),
+  { git: true },
 )

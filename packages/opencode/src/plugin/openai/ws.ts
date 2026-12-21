@@ -85,17 +85,19 @@ export async function connectResponsesWebSocket(options: ConnectResponsesWebSock
 
     const connect = { headers, ...(route.type === "proxy" ? { proxy: route.proxy } : {}) }
     const socket = new WebSocket(options.url, connect)
-    const timeout = options.timeout
-      ? setTimeout(() => {
-          cleanup()
-          socket.on("error", () => {})
-          socket.terminate()
-          reject(new Error("WebSocket connect timed out"))
-        }, options.timeout)
-      : undefined
+    socket.on("error", () => {
+      if (socket.readyState === WebSocket.OPEN) socket.terminate()
+    })
+    const timeout = options.timeout ? AbortSignal.timeout(options.timeout) : undefined
+    function onTimeout() {
+      cleanup()
+      socket.terminate()
+      reject(new Error("WebSocket connect timed out"))
+    }
+    timeout?.addEventListener("abort", onTimeout, { once: true })
 
     function cleanup() {
-      if (timeout) clearTimeout(timeout)
+      timeout?.removeEventListener("abort", onTimeout)
       socket.off("open", onOpen)
       socket.off("error", onError)
       socket.off("close", onClose)
@@ -108,7 +110,6 @@ export async function connectResponsesWebSocket(options: ConnectResponsesWebSock
     }
 
     function onError(error: unknown) {
-      socket.on("error", () => {})
       cleanup()
       reject(error instanceof Error ? error : new Error(errorMessage(error), { cause: error }))
     }
@@ -120,7 +121,6 @@ export async function connectResponsesWebSocket(options: ConnectResponsesWebSock
 
     function onAbort() {
       cleanup()
-      socket.on("error", () => {})
       socket.terminate()
       reject(abortError(options.signal))
     }

@@ -111,6 +111,49 @@ describe("Git worktrees", () => {
 })
 
 describe("Git trees", () => {
+  it.live("does not write the first batch when a later restore tree is missing", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      const file = path.join(root.path, "a.txt")
+      yield* Effect.promise(async () => {
+        await initRepo(root.path)
+        await fs.writeFile(file, "before")
+        await $`git add a.txt`.cwd(root.path).quiet()
+        await fs.writeFile(file, "user edit")
+      })
+      const git = yield* Git.Service
+      const repository = yield* git.repo.discover(AbsolutePath.make(root.path))
+      if (!repository) throw new Error("Repository not found")
+      const files = new Map([
+        [RelativePath.make("a.txt"), yield* git.tree.write(repository)],
+        [RelativePath.make("b.txt"), Git.TreeID.make("0".repeat(40))],
+      ])
+      const error = yield* git.tree.restore({ repository, files }).pipe(Effect.flip)
+      expect(error.operation).toBe("restore")
+      expect(yield* read(file)).toBe("user edit")
+    }),
+  )
+
+  it.live("aborts index refresh when the ignore repository cannot be read", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.acquireRelease(Effect.promise(() => tmpdir()), (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()))
+      yield* Effect.promise(async () => {
+        await initRepo(root.path)
+        await fs.writeFile(path.join(root.path, "file"), "data")
+      })
+      const git = yield* Git.Service
+      const repo = yield* git.repo.discover(AbsolutePath.make(root.path))
+      if (!repo) throw new Error("missing repository")
+      const scope = RelativePath.make("file")
+      const ignores = new Git.Repository({ worktree: repo.worktree, commonDirectory: repo.commonDirectory, gitDirectory: AbsolutePath.make(path.join(root.path, "missing")) })
+      const error = yield* git.index.refresh({ repository: repo, scope, ignores }).pipe(Effect.flip)
+      expect(error).toBeInstanceOf(Git.OperationError)
+    }),
+  )
+
   it.live("captures, compares, previews, and restores scoped trees", () =>
     Effect.gen(function* () {
       const root = yield* Effect.acquireRelease(

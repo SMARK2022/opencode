@@ -513,6 +513,89 @@ describe("tui sync", () => {
     }
   })
 
+  test("keeps session rows and settles a standalone refresh after disconnection", async () => {
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/kv.json`, "{}")
+    let offline = false
+    const { app, sync } = await mount((url) => {
+      if (url.pathname !== "/session") return undefined
+      if (offline) throw new TypeError("ECONNRESET")
+      return json([{ id: "ses_live", directory, time: { created: 1, updated: 1 } }])
+    }, tmp.path, undefined, undefined, true)
+    try {
+      offline = true
+      await sync.session.refresh()
+      expect(sync.session.get("ses_live")?.id).toBe("ses_live")
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  test("retries initial local bootstrap after ECONNRESET without an SSE reconnect", async () => {
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/kv.json`, "{}")
+    let reset = true
+    const { app, sync } = await mount((url) => {
+      if (url.pathname !== "/config/providers" || !reset) return undefined
+      reset = false
+      throw new TypeError("ECONNRESET")
+    }, tmp.path, undefined, undefined, true)
+    try {
+      expect(sync.status).toBe("complete")
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  test("recovers approvals after a transport failure with a healthy event stream", async () => {
+    const old = permissionRequest("perm_old")
+    const next = permissionRequest("perm_next")
+    let phase = "initial"
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/kv.json`, "{}")
+    const { app, sync } = await mount((url) => {
+      if (url.pathname !== "/permission") return undefined
+      if (phase === "initial") return json([old])
+      if (phase === "offline") {
+        phase = "online"
+        throw new TypeError("ECONNRESET")
+      }
+      return json([next])
+    }, tmp.path, undefined, undefined, true)
+    try {
+      phase = "offline"
+      const result = await Promise.allSettled([sync.bootstrap({ fatal: false })])
+      expect(result[0].status).toBe("rejected")
+      expect(sync.data.permission[old.sessionID]?.[0]?.id).toBe(old.id)
+      await wait(() => sync.data.permission[next.sessionID]?.[0]?.id === next.id, 4000)
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  test("retries the scoped child question independently after a connection reset", async () => {
+    const parent = { id: "ses_parent", directory, time: { created: 1, updated: 1 } }
+    const child = { ...parent, id: "ses_child", parentID: parent.id }
+    const question = { ...questionRequest("question_child"), sessionID: child.id }
+    let offline = true
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/kv.json`, "{}")
+    const { app, sync } = await mount((url) => {
+      if (url.pathname === `/session/${parent.id}`) return json(parent)
+      if (url.pathname === `/session/${parent.id}/children`) return json([child])
+      if (url.pathname !== "/question" || url.searchParams.get("sessionID") !== child.id) return undefined
+      if (!offline) return json([question])
+      offline = false
+      throw new TypeError("ECONNRESET")
+    }, tmp.path, { type: "session", sessionID: parent.id }, undefined, true)
+    try {
+      await sync.question.sync(parent.id)
+      await wait(() => sync.question.list(parent.id).some(item => item.id === question.id), 3500)
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
   test("recovers parent and direct child questions without hydrating browser sessions", async () => {
     await using tmp = await tmpdir()
     await Bun.write(`${tmp.path}/kv.json`, "{}")

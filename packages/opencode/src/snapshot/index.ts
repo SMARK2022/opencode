@@ -1,5 +1,6 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Cause, Duration, Effect, Layer, Schedule, Schema, Semaphore, Context } from "effect"
+import { Cause, Duration, Effect, Layer, Schedule, Schema, Context } from "effect"
+import { Git } from "@opencode-ai/core/git"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { formatPatch, structuredPatch } from "diff"
 import path from "path"
@@ -32,6 +33,7 @@ interface GitResult {
 }
 
 type State = Omit<Interface, "init">
+type Recovery = { hash: string; files?: string[] }
 
 export interface Interface {
   readonly init: () => Effect.Effect<void>
@@ -39,7 +41,7 @@ export interface Interface {
   readonly track: () => Effect.Effect<string | undefined>
   readonly patch: (hash: string) => Effect.Effect<Patch>
   readonly restore: (snapshot: string, files?: string[]) => Effect.Effect<void>
-  readonly revert: (patches: Patch[]) => Effect.Effect<void>
+  readonly revert: (patches: Patch[], recovery?: Recovery) => Effect.Effect<string | undefined>
   readonly diff: (hash: string) => Effect.Effect<string>
   readonly diffFull: (from: string, to: string) => Effect.Effect<FileDiff[]>
 }
@@ -52,16 +54,6 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
     const fs = yield* FSUtil.Service
     const appProcess = yield* AppProcess.Service
     const config = yield* Config.Service
-    const locks = new Map<string, Semaphore.Semaphore>()
-
-    const lock = (key: string) => {
-      const hit = locks.get(key)
-      if (hit) return hit
-
-      const next = Semaphore.makeUnsafe(1)
-      locks.set(key, next)
-      return next
-    }
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("Snapshot.state")(function* (ctx) {
@@ -80,9 +72,17 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
         const git = Effect.fnUntraced(
           function* (cmd: string[], opts?: { cwd?: string; env?: Record<string, string>; stdin?: string }) {
+            const index = cmd[cmd.indexOf("--git-dir") + 1] === state.gitdir
+              ? yield* Git.snapshotEnv(state.gitdir)
+              : undefined
             const result = yield* appProcess.run(
-              ChildProcess.make("git", cmd, { cwd: opts?.cwd, env: opts?.env, extendEnv: true }),
-              { stdin: opts?.stdin },
+              ChildProcess.make("git", cmd, {
+                cwd: opts?.cwd,
+                env: opts?.env ?? index,
+                extendEnv: true,
+                forceKillAfter: "1 second",
+              }),
+              { stdin: opts?.stdin, timeout: "30 seconds" },
             )
             return {
               code: ChildProcessSpawner.ExitCode(result.exitCode),
@@ -90,14 +90,18 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               stderr: result.stderr.toString("utf8"),
             } satisfies GitResult
           },
-          Effect.catch((err) =>
-            Effect.succeed({
-              code: ChildProcessSpawner.ExitCode(1),
-              text: "",
-              stderr: err instanceof Error ? err.message : String(err),
-            }),
-          ),
+          Effect.orDie,
         )
+
+        const checked = Effect.fnUntraced(function* (
+          cmd: string[],
+          opts?: Parameters<typeof git>[1]
+        ) {
+          const result = yield* git(cmd, opts)
+          if (result.code !== 0)
+            return yield* Effect.die(new Error(result.stderr || "Snapshot Git command failed"))
+          return result
+        })
 
         const ignore = Effect.fnUntraced(function* (files: string[]) {
           if (!files.length) return new Set<string>()
@@ -120,7 +124,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               stdin: encodeNulTerminatedPaths(checkIgnorePaths),
             },
           )
-          if (check.code !== 0 && check.code !== 1) return new Set<string>()
+          if (check.code !== 0 && check.code !== 1) return yield* Effect.die(new Error(check.stderr))
           return new Set(
             check.text
               .split("\0")
@@ -131,7 +135,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
         const drop = Effect.fnUntraced(function* (files: string[]) {
           if (!files.length) return
-          yield* git(
+          yield* checked(
             [
               ...cfg,
               ...args(["rm", "--cached", "-f", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"]),
@@ -145,24 +149,39 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
         const stage = Effect.fnUntraced(function* (files: string[]) {
           if (!files.length) return
-          const result = yield* git(
+          yield* checked(
             [...cfg, ...args(["add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"])],
             {
               cwd: state.worktree,
               stdin: encodeTopLevelLiteralPathspecs(files),
             },
           )
-          if (result.code === 0) return
-          yield* Effect.logWarning("failed to add snapshot files", {
-            exitCode: result.code,
-            stderr: result.stderr,
-          })
         })
 
         const exists = (file: string) => fs.exists(file).pipe(Effect.orDie)
         const read = (file: string) => fs.readFileString(file).pipe(Effect.catch(() => Effect.succeed("")))
-        const remove = (file: string) => fs.remove(file).pipe(Effect.catch(() => Effect.void))
-        const locked = <A, E, R>(fx: Effect.Effect<A, E, R>) => lock(state.gitdir).withPermits(1)(fx)
+        const remove = (file: string) => fs.remove(file, { force: true }).pipe(Effect.orDie)
+        const locked = <A, E>(
+          mode: "capture" | "restore" | "gc" | "read",
+          fx: Effect.Effect<A, E>
+        ) => {
+          const operation = Git.snapshotLock(state.gitdir, Effect.gen(function* () {
+            if (mode === "read") return yield* fx
+            if (mode === "capture") yield* initialize()
+            return yield* Git.withSnapshotIndex(fs, appProcess, state.gitdir, mode, fx)
+          })).pipe(Effect.orDie)
+          if (mode === "restore") return operation
+          return operation.pipe(Effect.timeout("30 seconds"), Effect.orDie)
+        }
+
+        const optional = <A>(missing: A) => <B>(fx: Effect.Effect<B>) => fx.pipe(
+          Effect.matchCauseEffect({
+            onFailure: (cause) => Cause.hasInterrupts(cause)
+              ? Effect.failCause(cause)
+              : Effect.logWarning("snapshot unavailable", { cause: Cause.pretty(cause) }).pipe(Effect.as(missing)),
+            onSuccess: Effect.succeed,
+          }),
+        )
 
         const enabled = Effect.fnUntraced(function* () {
           if (state.vcs !== "git") return false
@@ -244,24 +263,15 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           yield* sync()
           const [diff, other] = yield* Effect.all(
             [
-              git([...quote, ...args(["diff-files", "--name-only", "-z", "--", "."])], {
+              checked([...quote, ...args(["diff-files", "--name-only", "-z", "--", "."])], {
                 cwd: state.directory,
               }),
-              git([...quote, ...args(["ls-files", "--full-name", "--others", "--exclude-standard", "-z", "--", "."])], {
+              checked([...quote, ...args(["ls-files", "--full-name", "--others", "--exclude-standard", "-z", "--", "."])], {
                 cwd: state.directory,
               }),
             ],
             { concurrency: 2 },
           )
-          if (diff.code !== 0 || other.code !== 0) {
-            yield* Effect.logWarning("failed to list snapshot files", {
-              diffCode: diff.code,
-              diffStderr: diff.stderr,
-              otherCode: other.code,
-              otherStderr: other.stderr,
-            })
-            return
-          }
 
           const tracked = diff.text.split("\0").filter(Boolean)
           const untracked = other.text.split("\0").filter(Boolean)
@@ -310,7 +320,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         })
 
         const cleanup = Effect.fnUntraced(function* () {
-          return yield* locked(
+          return yield* locked("gc",
             Effect.gen(function* () {
               if (!(yield* enabled())) return
               if (!(yield* exists(state.gitdir))) return
@@ -327,56 +337,49 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
+        const initialize = Effect.fnUntraced(function* () {
+          if (yield* exists(path.join(state.gitdir, "HEAD"))) return
+          yield* fs.ensureDir(state.gitdir).pipe(Effect.orDie)
+          yield* checked(["init"], {
+            env: { GIT_DIR: state.gitdir, GIT_WORK_TREE: state.worktree },
+          })
+          yield* checked(["--git-dir", state.gitdir, "config", "core.autocrlf", "false"])
+          yield* checked(["--git-dir", state.gitdir, "config", "core.longpaths", "true"])
+          yield* checked(["--git-dir", state.gitdir, "config", "core.symlinks", "true"])
+          yield* checked(["--git-dir", state.gitdir, "config", "core.fsmonitor", "false"])
+          yield* checked(["--git-dir", state.gitdir, "config", "feature.manyFiles", "true"])
+          yield* checked(["--git-dir", state.gitdir, "config", "index.version", "4"])
+          yield* checked(["--git-dir", state.gitdir, "config", "index.threads", "true"])
+          yield* checked(["--git-dir", state.gitdir, "config", "core.untrackedCache", "true"])
+          yield* seed()
+          yield* Effect.logInfo("initialized")
+        })
+
         const track = Effect.fnUntraced(function* () {
-          return yield* locked(
+          if (!(yield* enabled())) return undefined
+          return yield* locked("capture",
             Effect.gen(function* () {
-              if (!(yield* enabled())) return
-              const existed = yield* exists(state.gitdir)
-              yield* fs.ensureDir(state.gitdir).pipe(Effect.orDie)
-              if (!existed) {
-                yield* git(["init"], {
-                  env: { GIT_DIR: state.gitdir, GIT_WORK_TREE: state.worktree },
-                })
-                yield* git(["--git-dir", state.gitdir, "config", "core.autocrlf", "false"])
-                yield* git(["--git-dir", state.gitdir, "config", "core.longpaths", "true"])
-                yield* git(["--git-dir", state.gitdir, "config", "core.symlinks", "true"])
-                yield* git(["--git-dir", state.gitdir, "config", "core.fsmonitor", "false"])
-                // Tuning for very large worktrees so the first add stays bounded.
-                yield* git(["--git-dir", state.gitdir, "config", "feature.manyFiles", "true"])
-                yield* git(["--git-dir", state.gitdir, "config", "index.version", "4"])
-                yield* git(["--git-dir", state.gitdir, "config", "index.threads", "true"])
-                yield* git(["--git-dir", state.gitdir, "config", "core.untrackedCache", "true"])
-                yield* seed()
-                yield* Effect.logInfo("initialized")
-              }
               yield* add()
-              const result = yield* git(args(["write-tree"]), { cwd: state.directory })
+              const result = yield* checked(args(["write-tree"]), { cwd: state.directory })
               const hash = result.text.trim()
+              if (!hash) return yield* Effect.die(new Error("Missing snapshot tree"))
               yield* Effect.logInfo("tracking", { hash, cwd: state.directory, git: state.gitdir })
               return hash
             }),
-          )
+          ).pipe(optional(undefined))
         })
 
         const patch = Effect.fnUntraced(function* (hash: string) {
-          return yield* locked(
+          return yield* locked("capture",
             Effect.gen(function* () {
               yield* add()
-              const result = yield* git(
-                [...quote, ...args(["diff", "--cached", "--no-ext-diff", "--name-only", hash, "--", "."])],
+              const result = yield* checked(
+                [...quote, ...args(["diff", "--cached", "--no-ext-diff", "--name-only", "-z", hash, "--", "."])],
                 {
                   cwd: state.directory,
                 },
               )
-              if (result.code !== 0) {
-                yield* Effect.logWarning("failed to get diff", { hash, exitCode: result.code })
-                return { hash, files: [] }
-              }
-              const files = result.text
-                .trim()
-                .split("\n")
-                .map((x) => x.trim())
-                .filter(Boolean)
+              const files = result.text.split("\0").filter(Boolean)
 
               // Hide ignored-file removals from the user-facing patch output.
               const ignored = yield* ignore(files)
@@ -385,191 +388,105 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 hash,
                 files: files
                   .filter((item) => !ignored.has(item))
-                  .map((x) => path.join(state.worktree, x).replaceAll("\\", "/")),
+                  .map((x) => path.join(state.worktree, x).replaceAll(path.sep, "/")),
               }
             }),
-          )
+          ).pipe(optional({ hash, files: [] }))
         })
 
-        const restore = Effect.fnUntraced(function* (snapshot: string, files?: string[]) {
-          return yield* locked(
-            Effect.gen(function* () {
-              yield* Effect.logInfo("restore", { commit: snapshot })
-              // 目录限定的 restore：git checkout <snapshot> -- <pathspec> 替代
-              // read-tree + checkout-index -a。旧实现无 pathspec 会把共享 index 中
-              // 所有文件写入 worktree（含其他 session 目录/其他 session 改动）。
-              // files 提供时（revert/unrevert 精确恢复）只 checkout 这些文件；
-              // 无 files 时退回 -- . 恢复整个目录（当前 session 的目录限定）。
-              const pathspec = files && files.length > 0 ? files : ["."]
-              const checkout = yield* git([...core, ...args(["checkout", snapshot, "--", ...pathspec])], {
+        const prepare = (targets: Map<string, string>) =>
+          Git.prepareRestore(targets, (command) =>
+            checked([...core, ...args(command)], { cwd: state.worktree }),
+          )
+
+        const relative = (file: string) => path.relative(state.worktree, file).replaceAll(path.sep, "/")
+
+        const recoveryID = Effect.fnUntraced(function* (
+          original: Recovery,
+          targets: Map<string, string>,
+          previous: Set<string>,
+          missing: string[],
+        ) {
+          missing.sort()
+          const prior = missing.filter((file) => previous.has(file))
+          if (prior.length) {
+            const saved = yield* checked(
+              args(["log", "--no-walk", "-1", "--format=%B", original.hash, "--"])
+            )
+            if (saved.text.trim() !== JSON.stringify(prior))
+              throw new Error("Missing recovery information for deleted files")
+          }
+          yield* Git.verifyMissing(
+            state.worktree,
+            missing.filter((file) => !previous.has(file)),
+          ).pipe(Effect.orDie)
+
+          const deleted = missing.filter((file) => targets.has(file))
+          if (!targets.size || JSON.stringify(prior) === JSON.stringify(deleted)) return original.hash
+          const tree = `${original.hash}^{tree}`
+          if (!deleted.length) return (yield* checked(args(["rev-parse", tree]))).text.trim()
+          const saved = yield* checked(args([
+            "-c", "user.name=OpenCode",
+            "-c", "user.email=opencode@localhost",
+            "commit-tree", tree,
+            "-F", "-",
+          ]), { stdin: JSON.stringify(deleted) })
+          return saved.text.trim()
+        })
+
+        const revert = Effect.fnUntraced(function* (patches: Patch[], original?: Recovery) {
+          if (!original && !patches.some((patch) => patch.files.length)) return undefined
+          return yield* locked("restore", Effect.gen(function* () {
+            const targets = new Map<string, string>()
+            const select = (hash: string, files: string[]) => {
+              for (const file of files.map(relative)) {
+                if (!targets.has(file)) targets.set(file, hash)
+              }
+            }
+            for (const patch of patches) select(patch.hash, patch.files)
+            let prepared
+            let id
+            if (original) {
+              const previous = new Set(original.files?.map(relative))
+              const paths = [...previous, ...targets.keys()]
+              const baseline = yield* prepare(
+                new Map(paths.map((file) => [file, original.hash])),
+              )
+              id = yield* recoveryID(original, targets, previous, baseline.missing)
+              if (!targets.size) prepared = baseline
+              else if (original.files) select(original.hash, original.files)
+            }
+            const result = prepared ?? (yield* prepare(targets))
+            if (original && !original.files) {
+              yield* checked([...core, ...args(["checkout", original.hash, "--", "."])], {
                 cwd: state.directory,
               })
-              if (checkout.code === 0) return
-              yield* Effect.logError("failed to restore snapshot", {
-                snapshot,
-                exitCode: checkout.code,
-                stderr: checkout.stderr,
-              })
-            }),
-          )
+            }
+            yield* result.write((file) => remove(path.join(state.worktree, file)))
+            return id
+          }))
         })
 
-        const revert = Effect.fnUntraced(function* (patches: Patch[]) {
-          return yield* locked(
-            Effect.gen(function* () {
-              const ops: { hash: string; file: string; rel: string }[] = []
-              const seen = new Set<string>()
-              for (const item of patches) {
-                for (const file of item.files) {
-                  if (seen.has(file)) continue
-                  seen.add(file)
-                  ops.push({
-                    hash: item.hash,
-                    file,
-                    rel: path.relative(state.worktree, file).replaceAll("\\", "/"),
-                  })
-                }
-              }
-
-              const single = Effect.fnUntraced(function* (op: (typeof ops)[number]) {
-                yield* Effect.logInfo("reverting", { file: op.file, hash: op.hash })
-                const result = yield* git([...core, ...args(["checkout", op.hash, "--", op.file])], {
-                  cwd: state.worktree,
-                })
-                if (result.code === 0) return
-                const tree = yield* git([...core, ...args(["ls-tree", op.hash, "--", op.rel])], {
-                  cwd: state.worktree,
-                })
-                if (tree.code === 0 && tree.text.trim()) {
-                  yield* Effect.logInfo("file existed in snapshot but checkout failed, keeping", {
-                    file: op.file,
-                    hash: op.hash,
-                  })
-                  return
-                }
-                yield* Effect.logInfo("file did not exist in snapshot, deleting", { file: op.file, hash: op.hash })
-                yield* remove(op.file)
-              })
-
-              const clash = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
-
-              for (let i = 0; i < ops.length; ) {
-                const first = ops[i]!
-                const run = [first]
-                let j = i + 1
-                // Only batch adjacent files when their paths cannot affect each other.
-                while (j < ops.length && run.length < 100) {
-                  const next = ops[j]!
-                  if (next.hash !== first.hash) break
-                  if (run.some((item) => clash(item.rel, next.rel))) break
-                  run.push(next)
-                  j += 1
-                }
-
-                if (run.length === 1) {
-                  yield* single(first)
-                  i = j
-                  continue
-                }
-
-                  // 优化：先尝试单次 checkout 全部文件。成功时跳过 ls-tree 预验证（省一次 git spawn）。
-                  // git checkout 返回 0 当且仅当所有 pathspec 在 tree 中匹配到文件——此时无需删除。
-                  // 失败（部分文件不存在或其他 git 错误）时回退到下方 ls-tree + 逐文件逻辑，行为不变。
-                  const fastCheckout = yield* git(
-                    [...core, ...args(["checkout", first.hash, "--", ...run.map((item) => item.file)])],
-                    { cwd: state.worktree },
-                  )
-                  if (fastCheckout.code === 0) {
-                    i = j
-                    continue
-                  }
-
-                const tree = yield* git(
-                  [...core, ...args(["ls-tree", "--name-only", first.hash, "--", ...run.map((item) => item.rel)])],
-                  {
-                    cwd: state.worktree,
-                  },
-                )
-
-                if (tree.code !== 0) {
-                  yield* Effect.logInfo("batched ls-tree failed, falling back to single-file revert", {
-                    hash: first.hash,
-                    files: run.length,
-                  })
-                  for (const op of run) {
-                    yield* single(op)
-                  }
-                  i = j
-                  continue
-                }
-
-                const have = new Set(
-                  tree.text
-                    .trim()
-                    .split("\n")
-                    .map((item) => item.trim())
-                    .filter(Boolean),
-                )
-                const list = run.filter((item) => have.has(item.rel))
-                if (list.length) {
-                  yield* Effect.logInfo("reverting", { hash: first.hash, files: list.length })
-                  const result = yield* git(
-                    [...core, ...args(["checkout", first.hash, "--", ...list.map((item) => item.file)])],
-                    {
-                      cwd: state.worktree,
-                    },
-                  )
-                  if (result.code !== 0) {
-                    yield* Effect.logInfo("batched checkout failed, falling back to single-file revert", {
-                      hash: first.hash,
-                      files: list.length,
-                    })
-                    for (const op of run) {
-                      yield* single(op)
-                    }
-                    i = j
-                    continue
-                  }
-                }
-
-                for (const op of run) {
-                  if (have.has(op.rel)) continue
-                  yield* Effect.logInfo("file did not exist in snapshot, deleting", { file: op.file, hash: op.hash })
-                  yield* remove(op.file)
-                }
-
-                i = j
-              }
-            }),
-          )
-        })
+        const restore = (hash: string, files?: string[]) => revert([], { hash, files }).pipe(Effect.asVoid)
 
         const diff = Effect.fnUntraced(function* (hash: string) {
-          return yield* locked(
+          return yield* locked("capture",
             Effect.gen(function* () {
               yield* add()
               // cwd 必须为 state.directory 而非 state.worktree，使 -- "." 限定到
               // 当前 session 目录；旧实现整 worktree 匹配会把共享 index 中其他
               // 目录（其他 session）的改动泄入 diff 文本。与 patch()/diffFull()
               // 的目录限定保持一致。
-              const result = yield* git([...quote, ...args(["diff", "--cached", "--no-ext-diff", hash, "--", "."])], {
+              const result = yield* checked([...quote, ...args(["diff", "--cached", "--no-ext-diff", hash, "--", "."])], {
                 cwd: state.directory,
               })
-              if (result.code !== 0) {
-                yield* Effect.logWarning("failed to get diff", {
-                  hash,
-                  exitCode: result.code,
-                  stderr: result.stderr,
-                })
-                return ""
-              }
               return result.text.trim()
             }),
-          )
+          ).pipe(optional(""))
         })
 
         const diffFull = Effect.fnUntraced(function* (from: string, to: string) {
-          return yield* locked(
+          return yield* locked("read",
             Effect.gen(function* () {
               type Row = {
                 file: string
@@ -630,6 +547,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                     ChildProcess.make("git", [...cfg, ...args(["cat-file", "--batch"])], {
                       cwd: state.directory,
                       extendEnv: true,
+                      forceKillAfter: "1 second",
                     }),
                     { stdin: refs.map((item) => item.ref).join("\n") + "\n" },
                   )
@@ -785,7 +703,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
               return result
             }),
-          )
+          ).pipe(optional<FileDiff[]>([]))
         })
 
         yield* cleanup().pipe(
@@ -815,8 +733,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
       restore: Effect.fn("Snapshot.restore")(function* (snapshot: string, files?: string[]) {
         return yield* InstanceState.useEffect(state, (s) => s.restore(snapshot, files))
       }),
-      revert: Effect.fn("Snapshot.revert")(function* (patches: Patch[]) {
-        return yield* InstanceState.useEffect(state, (s) => s.revert(patches))
+      revert: Effect.fn("Snapshot.revert")(function* (patches: Patch[], recovery?: Recovery) {
+        return yield* InstanceState.useEffect(state, (s) => s.revert(patches, recovery))
       }),
       diff: Effect.fn("Snapshot.diff")(function* (hash: string) {
         return yield* InstanceState.useEffect(state, (s) => s.diff(hash))

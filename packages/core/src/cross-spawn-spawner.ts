@@ -22,13 +22,19 @@ import {
   ProcessId,
 } from "effect/unstable/process/ChildProcessSpawner"
 import * as NodeChildProcess from "node:child_process"
-import { PassThrough } from "node:stream"
+import { PassThrough, type Readable, type Writable } from "node:stream"
 import launch from "cross-spawn"
 import { WindowsShellOutput } from "./windows-shell-output"
 import { makeGlobalNode } from "./effect/app-node"
 import { filesystem, path } from "./effect/app-node-platform"
 
 const toError = (err: unknown): Error => (err instanceof globalThis.Error ? err : new globalThis.Error(String(err)))
+
+function ownInput(stream: Writable) {
+  const onError = () => stream.destroy()
+  stream.on("error", onError)
+  stream.once("close", () => stream.off("error", onError))
+}
 
 const toTag = (err: NodeJS.ErrnoException): PlatformError.SystemErrorTag => {
   switch (err.code) {
@@ -176,6 +182,21 @@ export const make = Effect.gen(function* () {
     return arr as NodeChildProcess.StdioOptions
   }
 
+  function pipeOutput(source: Readable, command: ChildProcess.StandardCommand, fd: string) {
+    const tap = new PassThrough()
+    const relay = (cause: Error) => tap.destroy(cause)
+    source.on("error", relay)
+    source.once("close", () => source.off("error", relay))
+    tap.on("error", () => {})
+    if (source.errored) tap.destroy(source.errored)
+    else source.pipe(tap)
+    const onError = (err: unknown) => toPlatformError(`fromReadable(${fd})`, toError(err), command)
+    const stream = Stream.suspend(() =>
+      tap.errored ? Stream.fail(onError(tap.errored)) : NodeStream.fromReadable({ evaluate: () => tap, onError }),
+    )
+    return { source, tap, stream }
+  }
+
   const setupFds = Effect.fnUntraced(function* (
     command: ChildProcess.StandardCommand,
     proc: NodeChildProcess.ChildProcess,
@@ -197,6 +218,7 @@ export const make = Effect.gen(function* () {
         case "input": {
           let sink: Sink.Sink<void, Uint8Array, never, PlatformError.PlatformError> = Sink.drain
           if (node && "write" in node) {
+            ownInput(node)
             sink = NodeSink.fromWritable({
               evaluate: () => node,
               onError: (err) => toPlatformError(`fromWritable(fd${x.fd})`, toError(err), command),
@@ -210,13 +232,7 @@ export const make = Effect.gen(function* () {
         case "output": {
           let stream: Stream.Stream<Uint8Array, PlatformError.PlatformError> = Stream.empty
           if (node && "read" in node) {
-            const tap = new PassThrough()
-            node.on("error", (err) => tap.destroy(toError(err)))
-            node.pipe(tap)
-            stream = NodeStream.fromReadable({
-              evaluate: () => tap,
-              onError: (err) => toPlatformError(`fromReadable(fd${x.fd})`, toError(err), command),
-            })
+            stream = pipeOutput(node, command, `fd${x.fd}`).stream
           }
           if (x.config.sink) stream = Stream.transduce(stream, x.config.sink)
           outs.set(x.fd, stream)
@@ -239,6 +255,7 @@ export const make = Effect.gen(function* () {
     Effect.suspend(() => {
       let sink: Sink.Sink<void, unknown, never, PlatformError.PlatformError> = Sink.drain
       if (Predicate.isNotNull(proc.stdin)) {
+        ownInput(proc.stdin)
         sink = NodeSink.fromWritable({
           evaluate: () => proc.stdin!,
           onError: (err) => toPlatformError("fromWritable(stdin)", toError(err), command),
@@ -262,16 +279,9 @@ export const make = Effect.gen(function* () {
     // acquireRelease 原子建立两对 capture 并注册释放，避免取消落在所有权空窗。
     const taps = yield* Effect.acquireRelease(
       Effect.sync(() =>
-        (capture?.streams ?? [proc.stdout, proc.stderr]).map((source) => {
-          if (!source) return
-          const tap = new PassThrough()
-          const relay = (cause: Error) => tap.destroy(toError(cause))
-          source.on("error", relay)
-          // close 发生在异步 error 之后；保留 relay 到实际关闭，避免清理中出现未处理错误。
-          source.once("close", () => source.off("error", relay))
-          source.pipe(tap)
-          return { source, tap }
-        }),
+        (capture?.streams ?? [proc.stdout, proc.stderr]).map((source, i) =>
+          source ? pipeOutput(source, command, i === 0 ? "stdout" : "stderr") : undefined,
+        ),
       ),
       (taps) =>
         Effect.sync(() => {
@@ -285,20 +295,8 @@ export const make = Effect.gen(function* () {
           }
         }),
     )
-    const tapOut = taps[0]?.tap
-    const tapErr = taps[1]?.tap
-    let stdout = tapOut
-      ? NodeStream.fromReadable({
-          evaluate: () => tapOut,
-          onError: (cause) => toPlatformError("fromReadable(stdout)", toError(cause), command),
-        })
-      : Stream.empty
-    let stderr = tapErr
-      ? NodeStream.fromReadable({
-          evaluate: () => tapErr,
-          onError: (cause) => toPlatformError("fromReadable(stderr)", toError(cause), command),
-        })
-      : Stream.empty
+    let stdout = taps[0]?.stream ?? Stream.empty
+    let stderr = taps[1]?.stream ?? Stream.empty
 
     if (Sink.isSink(out.stream)) stdout = Stream.transduce(stdout, out.stream)
     if (Sink.isSink(err.stream)) stderr = Stream.transduce(stderr, err.stream)

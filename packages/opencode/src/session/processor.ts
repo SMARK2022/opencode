@@ -373,7 +373,7 @@ const layer = Layer.effect(
           // none 不进入 gate，纯读取 Tool 因而不启动 git 子进程；policy 在 plugin/Permission 前登记，拒绝执行也保留归因边界。
           ctx.toolWorktree[toolCallID] = worktree
           yield* captureToolSnapshot
-          ctx.snapshotActive = true
+          ctx.snapshotActive = !!ctx.snapshot
         }
         return yield* toolPermit.withPermits(1)(
           Effect.gen(function* () {
@@ -711,6 +711,8 @@ const layer = Layer.effect(
         delete ctx.toolInputBuffer[value.id]
       })
 
+      const pendingSnapshot = () => ctx.snapshotActive && !aborted ? ctx.snapshot : undefined
+
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
         switch (value.type) {
           case "reasoning-start":
@@ -895,11 +897,12 @@ const layer = Layer.effect(
             // 先保存 step part，再在消息 commit 中读取确认 parts，仍按同一 parentID 聚合。
             // 多工具续轮不能以当前助手 ID 新建另一轮用户请求。
             yield* publishAssistant(ctx.assistantMessage, events)
-            if (ctx.snapshot && completedSnapshot && !aborted) {
+            const before = pendingSnapshot()
+            if (before && completedSnapshot) {
           // #139：中断时跳过慢 git snapshot，优先完成终端态清理
           // #139：aborted 后 snapshot 非关键路径
           // #557：一个 step 内多个副作用 Tool 共用 before/after，Patch 只生成一次；Patch 为空仍推进 baseline。
-              const patch = yield* snapshot.patch(ctx.snapshot)
+              const patch = yield* snapshot.patch(before)
               if (patch.files.length) {
                 yield* session.updatePart({
                   id: PartID.ascending(),
@@ -910,6 +913,8 @@ const layer = Layer.effect(
                   files: patch.files,
                 })
               }
+            }
+            if (ctx.snapshotActive) {
               // #557：下一 side-effect step 复用完成态 baseline；纯 Provider step 不触发 post-track。
               ctx.snapshot = completedSnapshot
               ctx.snapshotActive = false
@@ -1010,8 +1015,9 @@ const layer = Layer.effect(
 
         // #139：中断时跳过慢 git snapshot，优先完成终端态清理
         // #557：stream error 可能跳过 step-finish；仅 active side-effect step 需要 rescue Patch。
-        if (ctx.snapshot && ctx.snapshotActive && !aborted) {
-          const patch = yield* snapshot.patch(ctx.snapshot)
+        const before = pendingSnapshot()
+        if (before) {
+          const patch = yield* snapshot.patch(before)
           if (patch.files.length) {
             yield* session.updatePart({
               id: PartID.ascending(),

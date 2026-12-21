@@ -7,6 +7,7 @@ import { Context, Effect, Layer, Schema } from "effect"
 import { Config } from "./config"
 import { File } from "./file"
 import { FSUtil } from "./fs-util"
+import { AppProcess } from "./process"
 import { Git } from "./git"
 import { Global } from "./global"
 import { Location } from "./location"
@@ -39,6 +40,8 @@ export interface RestoreInput {
 
 export interface PreviewInput extends RestoreInput {
   readonly context?: number
+  readonly baseline?: ID
+  readonly reverted?: ReadonlySet<RelativePath>
 }
 
 export interface Interface {
@@ -90,6 +93,7 @@ const layer = Layer.effect(
     const config = yield* Config.Service
     const fs = yield* FSUtil.Service
     const git = yield* Git.Service
+    const proc = yield* AppProcess.Service
     const global = yield* Global.Service
     const location = yield* Location.Service
     const source = yield* git.repo.discover(location.project.directory)
@@ -122,6 +126,17 @@ const layer = Layer.effect(
         .pipe(Effect.mapError((cause) => failure("capture", cause)))
     })
 
+    function locked<A>(operation: Error["operation"], task: Effect.Effect<A, Error>) {
+      const work = Git.snapshotLock(gitDirectory, task)
+      return (operation === "restore" ? work : work.pipe(Effect.timeout("30 seconds"))).pipe(
+        Effect.mapError((cause) => failure(operation, cause)),
+      )
+    }
+
+    function indexed<A, E>(mode: "capture" | "restore", work: Effect.Effect<A, E>) {
+      return Git.withSnapshotIndex(fs, proc, gitDirectory, mode, work)
+    }
+
     const enabled = Effect.fnUntraced(function* () {
       if (location.vcs?.type !== "git") return false
       return Config.latest(yield* config.entries(), "snapshots") !== false
@@ -129,17 +144,17 @@ const layer = Layer.effect(
 
     const capture = Effect.fn("Snapshot.capture")(function* () {
       if (!(yield* enabled())) return undefined
-      return yield* Effect.gen(function* () {
+      return yield* locked("capture", Effect.gen(function* () {
         const repo = yield* repository()
         return ID.make(
-          yield* git.tree.capture({
+          yield* indexed("capture", git.tree.capture({
             repository: repo,
             scopes: [yield* scope()],
             ignores: source,
             maximumUntrackedFileBytes: 2 * 1024 * 1024,
-          }),
+          })).pipe(Effect.mapError((cause) => failure("capture", cause))),
         )
-      }).pipe(
+      })).pipe(
         Effect.catch((cause) => Effect.logWarning("failed to capture snapshot", { cause }).pipe(Effect.as(undefined))),
       )
     })
@@ -191,13 +206,13 @@ const layer = Layer.effect(
       if (!(yield* enabled())) return yield* new Error({ operation: "preview", message: "Snapshots are disabled" })
       const repo = yield* repository().pipe(Effect.mapError((cause) => failure("preview", cause)))
       const files = yield* plan("preview", input)
-      const current = yield* git.tree
+      const current = input.baseline ? Git.TreeID.make(input.baseline) : yield* indexed("capture", git.tree
         .capture({
           repository: repo,
           scopes: Array.from(files.keys()),
           ignores: source,
           maximumUntrackedFileBytes: 2 * 1024 * 1024,
-        })
+        }))
         .pipe(Effect.mapError((cause) => failure("preview", cause)))
       return yield* git.tree
         .preview({
@@ -205,6 +220,9 @@ const layer = Layer.effect(
           current,
           files,
           context: input.context,
+          verify: input.baseline
+            ? Array.from(files.keys()).filter((file) => !input.reverted?.has(file))
+            : undefined,
         })
         .pipe(Effect.mapError((cause) => failure("preview", cause)))
     })
@@ -212,19 +230,25 @@ const layer = Layer.effect(
     const restore = Effect.fn("Snapshot.restore")(function* (input: RestoreInput) {
       if (!(yield* enabled())) return yield* new Error({ operation: "restore", message: "Snapshots are disabled" })
       const repo = yield* repository().pipe(Effect.mapError((cause) => failure("restore", cause)))
-      yield* git.tree
-        .restore({ repository: repo, files: yield* plan("restore", input) })
+      const files = yield* plan("restore", input)
+      return yield* indexed("restore", git.tree.restore({ repository: repo, files }))
         .pipe(Effect.mapError((cause) => failure("restore", cause)))
     })
 
     const checkout = Effect.fn("Snapshot.checkout")(function* (snapshot: ID) {
       const repo = yield* repository().pipe(Effect.mapError((cause) => failure("restore", cause)))
-      yield* git.tree
-        .checkout({ repository: repo, tree: Git.TreeID.make(snapshot) })
+      yield* indexed("restore", git.tree.checkout({ repository: repo, tree: Git.TreeID.make(snapshot) }))
         .pipe(Effect.mapError((cause) => failure("restore", cause)))
     })
 
-    return Service.of({ capture, files, diff, preview, restore, checkout })
+    return Service.of({
+      capture,
+      files: (input) => locked("files", files(input)),
+      diff: (input) => locked("diff", diff(input)),
+      preview: (input) => locked("preview", preview(input)),
+      restore: (input) => locked("restore", restore(input)),
+      checkout: (snapshot) => locked("restore", checkout(snapshot)),
+    })
   }),
 )
 
@@ -233,7 +257,7 @@ export const locationLayer = layer.pipe(Layer.provideMerge(Config.locationLayer)
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Config.node, FSUtil.node, Git.node, Global.node, Location.node],
+  deps: [Config.node, FSUtil.node, Git.node, AppProcess.node, Global.node, Location.node],
 })
 
 export const noopLayer = Layer.succeed(
@@ -252,7 +276,7 @@ function failure(operation: Error["operation"], cause: unknown) {
   if (cause instanceof Error && cause.operation === operation) return cause
   return new Error({
     operation,
-    message: cause instanceof globalThis.Error ? cause.message : String(cause),
+    message: cause instanceof globalThis.Error && cause.message ? cause.message : String(cause),
     cause,
   })
 }

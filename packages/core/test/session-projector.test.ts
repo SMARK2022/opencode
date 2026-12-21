@@ -1294,7 +1294,7 @@ describe("SessionProjector", () => {
         capture: () => Effect.succeed(Snapshot.ID.make("tree_current")),
         restore: ({ files }) => Effect.sync(() => { restores.push([...files]) }),
         // 替身只记录生产传入路径，实际筛选和持久化均由真实owner完成，不复制归属算法。
-        diff: ({ paths }) => Effect.succeed((paths ?? []).map(path => ({ path, status: "modified" as const, patch: "-new\n+old\n", additions: 1, deletions: 1 }))),
+        preview: ({ files }) => Effect.succeed(Array.from(files.keys(), path => ({ path, status: "modified" as const, patch: "-new\n+old\n", additions: 1, deletions: 1 }))),
       })),
     )
   })

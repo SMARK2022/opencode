@@ -2,7 +2,8 @@ export * as Git from "./git"
 
 import path from "path"
 import { randomUUID } from "crypto"
-import { Context, Effect, Layer, Schema, Stream } from "effect"
+import { lstat, rename } from "node:fs/promises"
+import { Context, Effect, Layer, Schedule, Schema, Stream } from "effect"
 import { ChildProcess } from "effect/unstable/process"
 import { AbsolutePath, RelativePath } from "./schema"
 import { FSUtil } from "./fs-util"
@@ -10,6 +11,156 @@ import { AppProcess } from "./process"
 import { makeGlobalNode } from "./effect/app-node"
 import { File } from "./file"
 import { KeyedMutex } from "./effect/keyed-mutex"
+import { Flock } from "./util/flock"
+
+const SnapshotIndex = Context.Reference<{ directory: string; file?: string } | undefined>("@opencode/Git/SnapshotIndex", {
+  defaultValue: () => undefined,
+})
+
+export const snapshotEnv = (directory: string) => Effect.map(SnapshotIndex, (index) =>
+  index?.directory === directory && index.file ? { GIT_INDEX_FILE: index.file } : undefined,
+)
+
+export function snapshotLock<A, E, R>(directory: string, body: Effect.Effect<A, E, R>) {
+  return Effect.acquireUseRelease(
+    Effect.tryPromise(() => Flock.acquire(`snapshot:${path.basename(directory)}`, {
+      dir: path.join(path.dirname(directory), ".locks"),
+      timeoutMs: 5000,
+    })),
+    () => Effect.provideService(body, SnapshotIndex, { directory }),
+    (lease) => Effect.matchEffect(Effect.tryPromise(() => lease.release()), {
+      onFailure: (cause) => Effect.logWarning("snapshot lock release failed", { cause }),
+      onSuccess: () => Effect.void,
+    }),
+  )
+}
+
+export function withSnapshotIndex<A, E, R>(
+  fs: FSUtil.Interface,
+  proc: AppProcess.Interface,
+  directory: string,
+  mode: "capture" | "restore" | "gc",
+  body: Effect.Effect<A, E, R>,
+) {
+  return Effect.gen(function* () {
+    const marker = path.join(directory, "current")
+    const previous = (yield* fs.exists(marker)) ? yield* fs.readFileString(marker) : undefined
+    if (previous !== undefined && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(previous)) {
+      return yield* Effect.fail(new Error("Invalid snapshot index identity"))
+    }
+    const filename = (id: string) => path.join(directory, `snapshot-${id}.index`)
+    const source = previous ? filename(previous) : path.join(directory, "index")
+    if (mode === "gc") return yield* Effect.provideService(body, SnapshotIndex, { directory, file: source })
+
+    const id = randomUUID()
+    const file = filename(id)
+    const pending = `${file}.current`
+    let published = false
+    const remove = (target: string) => Effect.matchEffect(fs.remove(target, { force: true }), {
+      onFailure: (cause) => Effect.logWarning("snapshot index cleanup failed", { cause }),
+      onSuccess: () => Effect.void,
+    })
+    const publish = Effect.uninterruptible(Effect.gen(function* () {
+      yield* fs.writeFileString(pending, id)
+      yield* Effect.tryPromise(() => rename(pending, marker)).pipe(
+        Effect.retry({
+          times: 10,
+          schedule: Schedule.spaced("50 millis"),
+          while: (e) => e.cause instanceof Error && "code" in e.cause && ["EBUSY", "EPERM", "EACCES"].includes(String(e.cause.code)),
+        }),
+      )
+      published = true
+      if (previous) yield* remove(source)
+    }))
+    return yield* Effect.gen(function* () {
+      if (previous || (yield* fs.exists(source))) {
+        yield* fs.copyFile(source, file)
+      } else if (mode === "restore") {
+        yield* proc.run(ChildProcess.make("git", ["--git-dir", directory, "read-tree", "--empty"], {
+          env: { GIT_INDEX_FILE: file },
+          extendEnv: true,
+          forceKillAfter: "1 second",
+        }), { timeout: "30 seconds" }).pipe(Effect.flatMap(AppProcess.requireSuccess))
+      }
+      if (mode === "restore") yield* publish
+      const result = yield* Effect.provideService(body, SnapshotIndex, { directory, file })
+      if (mode === "capture" && (yield* fs.exists(file))) yield* publish
+      return result
+    }).pipe(Effect.ensuring(Effect.gen(function* () {
+      if (!published) yield* remove(file)
+      yield* remove(`${file}.lock`)
+      yield* remove(pending)
+    })))
+  })
+}
+
+export const verifyMissing = Effect.fnUntraced(function* (worktree: string, paths: string[]) {
+  for (const file of paths) {
+    const target = path.join(worktree, file)
+    const check = (name: string): Promise<void> => lstat(name).then(
+      (entry) => {
+        if (name === target || !entry.isFile()) throw new Error(`File missing from recovery snapshot: ${file}`)
+      },
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined
+        if (error.code === "ENOTDIR" && name !== worktree) return check(path.dirname(name))
+        throw error
+      },
+    )
+    yield* Effect.tryPromise({
+      try: () => check(target),
+      catch: (cause) => new OperationError({
+        operation: "restore",
+        directory: AbsolutePath.make(worktree),
+        message: String(cause),
+        cause,
+      }),
+    })
+  }
+})
+
+export function prepareRestore<E>(
+  targets: ReadonlyMap<string, string>,
+  git: (args: string[]) => Effect.Effect<{ text: string }, E>,
+) {
+  const batches: { tree: string; paths: string[] }[] = []
+  for (const [file, tree] of targets) {
+    const batch = batches.at(-1)
+    if (batch && batch.tree === tree && batch.paths.length < 100 &&
+      !batch.paths.some((p) => file.startsWith(`${p}/`) || p.startsWith(`${file}/`))) {
+      batch.paths.push(file)
+      continue
+    }
+    batches.push({ tree, paths: [file] })
+  }
+  return Effect.gen(function* () {
+    const prepared = yield* Effect.forEach(batches, ({ tree, paths }) => Effect.gen(function* () {
+      const result = yield* git(["--literal-pathspecs", "ls-tree", "-z", tree, "--", ...paths])
+      const modes = new Map(result.text.split("\0").map((row) => [row.slice(row.indexOf("\t") + 1), row.slice(0, 6)]))
+      return {
+        tree,
+        checkout: paths.filter((file) => modes.has(file)),
+        files: paths.filter((file) => modes.get(file)?.startsWith("100")),
+        missing: paths.filter((file) => !modes.has(file)),
+      }
+    }))
+
+    return {
+      missing: prepared.flatMap((batch) => batch.missing),
+      write: (remove: (file: string) => Effect.Effect<void, E>) => Effect.gen(function* () {
+        const restored = new Set<string>()
+        for (const { tree, checkout, files, missing } of prepared) {
+          if (checkout.length) yield* git(["--literal-pathspecs", "checkout", tree, "--", ...checkout])
+          for (const file of files) restored.add(file)
+          for (const file of missing) {
+            if (file.matchAll(/\//g).some(({ index }) => restored.has(file.slice(0, index)))) continue
+            yield* remove(file)
+          }
+        }
+      }),
+    }
+  })
+}
 
 export class Repository extends Schema.Class<Repository>("Git.Repository")({
   worktree: AbsolutePath,
@@ -161,6 +312,7 @@ export interface Interface {
       current: TreeID
       files: ReadonlyMap<RelativePath, TreeID>
       context?: number
+      verify?: readonly RelativePath[]
     }) => Effect.Effect<readonly File.Diff[], OperationError>
     readonly restore: (input: {
       repository: Repository
@@ -327,14 +479,16 @@ const layer = Layer.effect(
       args: string[],
       options?: { stdin?: string; env?: Record<string, string> },
     ) {
+      const snapshot = yield* SnapshotIndex
       const result = yield* proc
         .run(
           ChildProcess.make("git", repositoryArgs(repository, args), {
             cwd: repository.worktree,
-            env: options?.env,
+            env: options?.env ?? (yield* snapshotEnv(repository.gitDirectory)),
+            forceKillAfter: snapshot ? "1 second" : undefined,
             extendEnv: true,
           }),
-          { stdin: options?.stdin },
+          { stdin: options?.stdin, timeout: snapshot ? "30 seconds" : undefined },
         )
         .pipe(
           Effect.mapError(
@@ -445,20 +599,14 @@ const layer = Layer.effect(
       )
       const candidates = Array.from(new Set([...tracked, ...untracked]))
       if (!candidates.length) return { skipped: [] }
-      const ignored = input.ignores
-        ? new Set(
-            (yield* repositoryOperation("refresh", input.ignores, ["check-ignore", "--no-index", "--stdin", "-z"], {
-              stdin: candidates.join("\0") + "\0",
-            }).pipe(Effect.catch(() => Effect.succeed({ text: "", stderr: "" })))).text
-              .split("\0")
-              .filter(Boolean),
-          )
+      const ignored: ReadonlySet<string> = input.ignores
+        ? yield* ignoredPaths({ repository: input.ignores, paths: candidates.map((path) => RelativePath.make(path)) })
         : new Set<string>()
       const allowed = candidates.filter((item) => !ignored.has(item))
       const maximum = input.maximumUntrackedFileBytes
       const skipped = maximum
         ? (yield* Effect.forEach(
-            untracked.filter((item) => allowed.includes(item)),
+            untracked.filter((item) => !ignored.has(item)),
             (item) =>
               fs.stat(path.join(input.repository.worktree, item)).pipe(
                 Effect.map((info) =>
@@ -488,7 +636,7 @@ const layer = Layer.effect(
       return { skipped }
     })
 
-    const ignored = Effect.fn("Git.index.ignored")(function* (input: {
+    const ignoredPaths = Effect.fn("Git.index.ignored")(function* (input: {
       repository: Repository
       paths: readonly RelativePath[]
     }) {
@@ -497,6 +645,7 @@ const layer = Layer.effect(
         .run(
           ChildProcess.make("git", repositoryArgs(input.repository, ["check-ignore", "--no-index", "--stdin", "-z"]), {
             cwd: input.repository.worktree,
+            forceKillAfter: (yield* SnapshotIndex) ? "1 second" : undefined,
             extendEnv: true,
           }),
           { stdin: input.paths.join("\0") + "\0" },
@@ -618,6 +767,7 @@ const layer = Layer.effect(
 
     const entry = Effect.fnUntraced(function* (repository: Repository, tree: TreeID, file: RelativePath) {
       const text = (yield* repositoryOperation("restore", repository, [
+        "--literal-pathspecs",
         "ls-tree",
         "-z",
         tree,
@@ -641,10 +791,18 @@ const layer = Layer.effect(
         current: TreeID
         files: ReadonlyMap<RelativePath, TreeID>
         context?: number
+        verify?: readonly RelativePath[]
       }) =>
         locked(
           input.repository,
           Effect.gen(function* () {
+            if (input.verify?.length) {
+              const original = yield* prepareRestore(
+                new Map(input.verify.map((file) => [file, input.current])),
+                (args) => repositoryOperation("restore", input.repository, args),
+              )
+              yield* verifyMissing(input.repository.worktree, original.missing)
+            }
             const index = path.join(input.repository.gitDirectory, `preview-${randomUUID()}.index`)
             const env = { GIT_INDEX_FILE: index }
             return yield* Effect.gen(function* () {
@@ -654,6 +812,7 @@ const layer = Layer.effect(
                 ([file, tree]) =>
                   Effect.gen(function* () {
                     const source = yield* entry(input.repository, tree, file)
+                    if (source?.mode === "040000") return
                     if (!source) {
                       yield* repositoryOperation(
                         "diff",
@@ -666,7 +825,7 @@ const layer = Layer.effect(
                     yield* repositoryOperation(
                       "diff",
                       input.repository,
-                      ["update-index", "--add", "--cacheinfo", source.mode, source.object, file],
+                      ["update-index", "--add", "--replace", "--cacheinfo", source.mode, source.object, file],
                       { env },
                     )
                   }),
@@ -692,45 +851,17 @@ const layer = Layer.effect(
         locked(
           input.repository,
           Effect.gen(function* () {
-            // 只合并相邻同树且不互相包含的路径，保留文件/目录互换顺序和100项上限。
-            const batches: [readonly [RelativePath, TreeID], ...Array<readonly [RelativePath, TreeID]>][] = []
-            for (const next of input.files) {
-              const previous = batches.at(-1)
-              if (previous && previous.length < 100 && previous.every(([file, tree]) => tree === next[1] && !file.startsWith(`${next[0]}/`) && !next[0].startsWith(`${file}/`))) {
-                previous.push(next)
-                continue
-              }
-              batches.push([next])
-            }
-            yield* Effect.forEach(
-              batches,
-              (batch) => Effect.gen(function* () {
-                // 复用原Git owner及repository参数；成功时省去逐文件ls-tree。
-                if (batch.length > 1 && (yield* repositoryOperation("restore", input.repository, ["checkout", batch[0][1], "--", ...batch.map(([file]) => file)]).pipe(Effect.match({ onFailure: () => false, onSuccess: () => true })))) return
-                // 缺失路径或checkout失败仍沿原存在性检查、恢复与删除语义，不掩盖最终错误。
-                yield* Effect.forEach(
-                  batch,
-                  ([file, tree]) => Effect.gen(function* () {
-                    if (yield* entry(input.repository, tree, file)) {
-                      yield* repositoryOperation("restore", input.repository, ["checkout", tree, "--", file])
-                      return
-                    }
-                    yield* fs.remove(path.join(input.repository.worktree, file), { recursive: true, force: true }).pipe(
-                      Effect.mapError(
-                        (cause) => new OperationError({
-                          operation: "restore",
-                          directory: input.repository.worktree,
-                          message: `Failed to remove ${file}`,
-                          cause,
-                        }),
-                      ),
-                    )
-                  }),
-                  { discard: true },
-                )
-              }),
-              { discard: true },
-            )
+            const prepared = yield* prepareRestore(input.files, (args) =>
+              repositoryOperation("restore", input.repository, args))
+            yield* prepared.write((file) =>
+              fs.remove(path.join(input.repository.worktree, file), { recursive: true, force: true }).pipe(
+                Effect.mapError((cause) => new OperationError({
+                  operation: "restore",
+                  directory: input.repository.worktree,
+                  message: `Failed to remove ${file}`,
+                  cause,
+                })),
+              ))
           }),
         ),
     )
@@ -948,7 +1079,7 @@ const layer = Layer.effect(
       sync: { fetchRemotes: fetch, fetchBranch, checkoutRemoteBranch: checkout, resetHard: reset },
       change: { capture, apply, discard },
       worktree: { create: worktreeCreate, remove: worktreeRemove, list: worktreeList },
-      index: { refresh, ignored },
+      index: { refresh, ignored: ignoredPaths },
       tree: {
         capture: captureTree,
         write: writeTree,

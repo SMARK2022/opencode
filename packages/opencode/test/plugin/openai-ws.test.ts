@@ -177,6 +177,26 @@ describe("plugin.openai.ws", () => {
 })
 
 describe("plugin.openai.ws-pool", () => {
+  test("retires an idle socket that fails between responses", async () => {
+    const first = Promise.withResolvers<WebSocket>()
+    await using server = await createWebSocketServer((socket) => {
+      first.resolve(socket)
+      socket.on("message", () => socket.send(JSON.stringify({ type: "response.completed" })))
+    })
+    const send = OpenAIWebSocketPool.createWebSocketFetch({ url: server.url })
+    try {
+      expect(await (await send(server.url, streamRequest())).text()).toContain("[DONE]")
+      const peer = await first.promise
+      const closed = Promise.withResolvers<void>()
+      peer.once("close", () => closed.resolve())
+      peer.send(Buffer.from([0xff]), { binary: false })
+      await closed.promise
+      expect(await (await send(server.url, streamRequest())).text()).toContain("[DONE]")
+    } finally {
+      send.close()
+    }
+  })
+
   test("reuses one healthy websocket for sequential requests", async () => {
     let connections = 0
     let messages = 0

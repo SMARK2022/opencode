@@ -1,4 +1,5 @@
 import { Heap } from "@/cli/heap"
+import { readdir } from "node:fs/promises"
 import { Effect, Layer, Logger, ManagedRuntime, Scope } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
 import type { SessionStaleTurn } from "@/session/stale-turn"
@@ -9,9 +10,14 @@ import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads"
 import { MaintenanceExecutor } from "@/cli/maintenance"
 
-let onUnhandledRejection: (error: unknown) => void = (_error: unknown) => {}
+class SettledMaintenanceError extends Error {}
 
-let onUncaughtException: (error: Error) => void = (_error: Error) => {}
+async function maintenanceSettled(dbPath: string, status: string | undefined, error: Error) {
+  if (!status || !["interrupted", "failed", "completed"].includes(status)) return false
+  if (error instanceof ServerLock.MaintenanceBusyError || error instanceof ServerLock.MaintenanceLeaseError || error instanceof ColdStorage.ValidationError) return false
+  const entries = await readdir(`${dbPath}.maintenance`)
+  return !entries.includes("lock")
+}
 
 // #493：daemon 内唯一 maintenance 运行态；task promise 只在 terminal/interrupted checkpoint 后释放。
 let activeMaintenance:
@@ -99,11 +105,6 @@ async function runMaintenanceThread(data: MaintenanceWorkerData, port: NonNullab
   }
 }
 
-function initializeProcess() {
-  Heap.start()
-  process.on("unhandledRejection", onUnhandledRejection)
-  process.on("uncaughtException", onUncaughtException)
-}
 
 const isMaintenance = !isMainThread && workerData?.role === "maintenance" // 独立角色判断让维护线程与 Daemon 启动互斥。
 const isDaemon = !isMaintenance && process.env.OPENCODE_PROCESS_ROLE === "worker" // 即使继承 worker 环境，维护线程也不会再开启第二组监听。
@@ -129,7 +130,7 @@ if (isDaemon) {
   const { win32DetachConsole } = await import("@opencode-ai/tui/terminal-win32")
   const { DatabaseGate } = await import("@opencode-ai/core/database/gate")
   // 依赖初始化失败须保持非零退出，不能先由空异常监听器吞掉拒绝。
-  initializeProcess()
+  Heap.start()
   // daemon 插件可能直接调用 fetch，入口安装一次使其共享实时代理策略。
   NetworkProxy.installGlobalFetch()
   // 日志资源仅依赖FS，错误处理不能为写日志提前初始化AppRuntime或数据库。
@@ -179,6 +180,7 @@ if (isDaemon) {
   function runMaintenance<T extends ColdMaintain.MaintenanceResult | ColdMaintain.MaintenanceTask>(
     prepared: ColdMaintain.PreparedMaintenance,
     existing?: ColdMaintain.MaintenanceTask,
+    startup = false,
   ): Promise<T> {
     if (prepared.type === "task" && activeMaintenance) {
       throw new ServerLock.MaintenanceBusyError(`Maintenance task already active: ${activeMaintenance.taskID}`) // 新 Worker 创建前拒绝重叠任务，保留赢家的 active 监督与停机保护。
@@ -191,6 +193,7 @@ if (isDaemon) {
     let lease: { taskID: string; token: string; dbPath: string } | undefined
     let terminal = false
     let exited = false
+    let failure: Error | undefined
     let resolveAccepted: (value: T) => void = () => undefined
     let rejectAccepted: (error: Error) => void = () => undefined
     const accepted = new Promise<T>((resolve, reject) => { resolveAccepted = resolve; rejectAccepted = reject })
@@ -220,12 +223,11 @@ if (isDaemon) {
           resolveAccepted(task as T)
         }
         if (message.type === "failure") {
-          terminal = true
           const text = message.error ?? "Maintenance Worker failed"
-          if (message.kind === "busy") rejectAccepted(new ServerLock.MaintenanceBusyError(text))
-          else if (message.kind === "lease") rejectAccepted(new ServerLock.MaintenanceLeaseError(text))
-          else if (message.kind === "validation") rejectAccepted(new ColdStorage.ValidationError({ message: text }))
-          else rejectAccepted(new Error(text))
+          if (message.kind === "busy") failure = new ServerLock.MaintenanceBusyError(text)
+          else if (message.kind === "lease") failure = new ServerLock.MaintenanceLeaseError(text)
+          else if (message.kind === "validation") failure = new ColdStorage.ValidationError({ message: text })
+          else failure = new Error(text)
         }
         if (message.type === "hold" && message.requestID) {
           const requestID = message.requestID
@@ -243,15 +245,21 @@ if (isDaemon) {
           if (holdID) DatabaseGate.release(dbPath, holdID)
         }
       })
-      worker.once("error", (error) => rejectAccepted(error))
+      worker.once("error", (error) => { failure = error })
       const code = await new Promise<number>((resolve) => worker.once("exit", resolve))
       exited = true
       DatabaseGate.releaseSupervisor(dbPath, supervisor) // 线程退出后统一清理未确认和已确认的残留持有项。
       if (!terminal) {
         // 线程死亡后才清理已报告 token，并从最后 durable cursor 标记可恢复状态。
         if (lease) await ServerLock.releaseMaintenanceLease(lease, lease.token) // immediate/VACUUM 也按实际上报身份释放，避免存活 Daemon 残留永久 busy。
-        if (prepared.type === "task") await ServerLock.reconcileMaintenanceTask(taskID, dbPath)
-        throw new Error(`Maintenance Worker exited before a terminal result (${code})`)
+        const record = prepared.type === "task" ? await ServerLock.reconcileMaintenanceTask(taskID, dbPath) : undefined
+        const error = failure ?? new Error(`Maintenance Worker exited before a terminal result (${code})`)
+        if (startup && await maintenanceSettled(dbPath, record?.status, error)) {
+          await log.error("startup maintenance interrupted", { taskID, error: error.message })
+          rejectAccepted(new SettledMaintenanceError(error.message))
+          return
+        }
+        throw error
       }
     })().catch((error) => {
       rejectAccepted(error instanceof Error ? error : new Error(String(error)))
@@ -338,7 +346,9 @@ if (isDaemon) {
     if (!task || task.status !== "interrupted") return
     const prepared = ColdMaintain.prepareMaintenance(task.args)
     if (prepared.type !== "task") throw new ColdStorage.ValidationError({ message: "Interrupted task is not resumable" })
-    await runMaintenance(prepared, task)
+    await runMaintenance(prepared, task, true).catch((error) => {
+      if (!(error instanceof SettledMaintenanceError)) throw error
+    })
   }
 
   let reconcileStale: ((scope: SessionStaleTurn.Scope, options?: { budgetMs?: number }) => Promise<void>) | undefined
@@ -419,19 +429,17 @@ if (isDaemon) {
   // SIGTERM 也必须经过 token/scope 清理；正常信号退出码与 fatal 的非零退出码分开。
   process.on("SIGTERM", () => void gracefulShutdown(0, "signal:SIGTERM"))
 
-  // daemon 致命路径替换线程空监听，启动与空闲阶段共享同一资源清理闭包。
-  process.off("unhandledRejection", onUnhandledRejection)
-  process.off("uncaughtException", onUncaughtException)
-  // rejection按非致命策略记录，不声称所有异步错误均安全；同步逃逸仍沿原非零拆解。
-  onUnhandledRejection = (error: unknown) => {
+  process.prependListener("unhandledRejection", (error: unknown) => {
     void log.error("rejection", { e: error instanceof Error ? error.message : error })
-  }
-  onUncaughtException = (error: Error) => {
-    void log.error("exception", { e: error.message })
+  })
+  process.prependListener("uncaughtException", (error: unknown) => {
+    void log.error("exception", {
+      e: error instanceof Error ? error.message : String(error),
+      code: error instanceof Error && "code" in error ? error.code : undefined,
+      stack: error instanceof Error ? error.stack : undefined,
+    })
     void gracefulShutdown(1, "uncaughtException")
-  }
-  process.prependListener("unhandledRejection", onUnhandledRejection)
-  process.prependListener("uncaughtException", onUncaughtException)
+  })
 
   // reload 失效配置和实例而不是停止共享 HTTP listener，其他窗口的订阅必须保持。
   if (process.platform !== "win32") {
@@ -776,7 +784,7 @@ if (isDaemon) {
   // unref 避免 upgrade timer 独自续命。
   upgradeTimer.unref?.()
 } else {
-  initializeProcess()
+  Heap.start()
   if (isMaintenance && parentPort) {
     void runMaintenanceThread(workerData as MaintenanceWorkerData, parentPort)
   }

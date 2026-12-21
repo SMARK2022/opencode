@@ -2873,3 +2873,99 @@ test(
     DAEMON_START_TIMEOUT_MS + 90_000,
   )
 })
+
+describe("daemon fault isolation", () => {
+  test(
+    "daemon serves the next request after Git rejects a large pathspec",
+    async () => {
+      await using tmp = await tmpdir({ git: true })
+      await Bun.write(path.join(tmp.path, ".git", "index.lock"), "")
+      const probe = `void (async () => {
+        const { AppProcess } = await import("@opencode-ai/core/process")
+        const { LayerNode } = await import("@opencode-ai/core/effect/layer-node")
+        const { Effect } = await import("effect")
+        const { ChildProcess } = await import("effect/unstable/process")
+        await Effect.runPromise(Effect.gen(function* () {
+          const svc = yield* AppProcess.Service
+          const cmd = ChildProcess.make("git", ["add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+            cwd: ${JSON.stringify(tmp.path)}, extendEnv: true,
+          })
+          const result = yield* svc.run(cmd, { stdin: ":(top,literal)probe.txt\\0".repeat(65536) })
+          const next = yield* svc.run(ChildProcess.make("git", ["--version"]))
+          console.log("git-result", result.exitCode, result.stderr.toString().includes("index.lock"), next.exitCode)
+        }).pipe(Effect.provide(LayerNode.compile(AppProcess.node))))
+      })()`
+      const { proc, lock } = await spawnProbeDaemon(path.join(tmp.path, "tui-server.json"), probe)
+      try {
+        await proc.stdin.write("trigger\n")
+        expect(await readLineMatching(proc.stdout, (line) => line.startsWith("git-result"))).toBe(
+          "git-result 128 true 0"
+        )
+        expect(await ServerLock.ping(lock.port, credentials)).toBe("ok")
+      } finally {
+        if (ServerLock.alive(proc.pid)) proc.kill()
+        await proc.exited
+      }
+    },
+    DAEMON_START_TIMEOUT_MS + 10_000,
+  )
+
+  for (const fault of ["failure", "throw"]) {
+    test(`daemon serves sessions after startup maintenance ${fault} before ready`, async () => {
+      await using tmp = await tmpdir()
+      const lockPath = path.join(tmp.path, "tui-server.json")
+      const dbPath = path.join(tmp.path, "opencode.db")
+      const task = interruptedCompressTask("dbm_local_fault", dbPath)
+      await ServerLock.writeMaintenanceTask(task)
+      const worker = JSON.stringify(pathToFileURL(WORKER_TS).href)
+      const inject = `
+        import { spyOn } from "bun:test"
+        import path from "node:path"
+        const fs = await import("fs/promises")
+        const rename = fs.rename.bind(fs)
+        spyOn(fs, "rename").mockImplementation(async (from, to) => {
+          if (path.basename(to) !== "dbm_local_fault.json") return rename(from, to)
+          if (${JSON.stringify(fault)} === "failure") throw new Error("temporary checkpoint failure")
+          setImmediate(() => { throw new Error("maintenance callback failure") })
+          return new Promise(() => {})
+        })
+        await import(${worker})
+      `
+      const wrapper = `
+        import { spyOn } from "bun:test"
+        const threads = await import("node:worker_threads")
+        const Worker = threads.Worker
+        const source = new URL("data:application/javascript," + encodeURIComponent(${JSON.stringify(inject)}))
+        spyOn(threads, "Worker").mockImplementation(function(filename, options) {
+          return new Worker(options?.workerData?.role === "maintenance" ? source : filename, options)
+        })
+        await import(${worker})
+      `
+      const proc = spawnBackground([process.execPath, "-e", wrapper], {
+        env: { ...isolatedDaemonEnv(lockPath), OPENCODE_PROCESS_ROLE: "worker" },
+        stdin: "ignore", stdout: "pipe", stderr: "ignore",
+      })
+      try {
+        await readLineMatching(proc.stdout, line => line.includes("daemon lock written"))
+        await waitForDaemonLog(
+          lockPath,
+          proc.pid,
+          fault === "throw" ? "maintenance callback failure" : "temporary checkpoint failure"
+        )
+        const lock = await ServerLock.read(lockPath)
+        if (!lock || lock.pid !== proc.pid) throw new Error("missing daemon after maintenance")
+        const lease = await ServerLock.acquireMaintenanceLease(task)
+        await lease.release()
+        const res = await fetch(`http://127.0.0.1:${lock.port}/session?directory=${encodeURIComponent(tmp.path)}`, {
+          headers: ServerLock.headers(credentials),
+          signal: AbortSignal.timeout(10_000),
+        })
+        expect(res.status).toBe(200)
+        expect(await res.json()).toEqual([])
+      } finally {
+        if (proc.exitCode === null) proc.kill()
+        await proc.exited
+      }
+    }, DAEMON_START_TIMEOUT_MS + 15_000)
+  }
+})

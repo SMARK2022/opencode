@@ -212,7 +212,15 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
       handlers.clear()
     })
 
+    const disconnected = (error: unknown) => !!props.reconnect && ConnectionError.isConnectionError(error)
+    function checked<T extends { error?: unknown; response?: Response }>(result: T): T {
+      if (!result.response && disconnected(result.error)) throw result.error
+      return result
+    }
+
     return {
+      disconnected,
+      checked,
       get client() {
         return sdk
       },

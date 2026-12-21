@@ -318,6 +318,44 @@ describe("cross-spawn spawner", () => {
   })
 
   describe("output retention across subscription timing", () => {
+    fx.live("delivers a pipe error that precedes stdout subscription", () =>
+      Effect.promise(async () => {
+        const probe = Bun.spawn([process.execPath, "-e", `
+          import native from "node:child_process"
+          import { Effect, Stream } from "effect"
+          import { ChildProcess } from "effect/unstable/process"
+          import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+          import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+          const spawn = native.ChildProcess.prototype.spawn
+          native.ChildProcess.prototype.spawn = function(...args) {
+            const result = spawn.apply(this, args)
+            this.once("spawn", () =>
+              setImmediate(() => this.stdout.destroy(new Error("pipe lost")))
+            )
+            return result
+          }
+          await Effect.runPromise(Effect.gen(function* () {
+            const handle = yield* ChildProcess.make(process.execPath, [
+              "-e",
+              "process.exitCode = 0"
+            ])
+            yield* handle.exitCode
+            const err = yield* Stream.runDrain(handle.stdout).pipe(
+              Effect.flip,
+              Effect.timeout("2 seconds")
+            )
+            console.log(err.reason.cause.message)
+          }).pipe(Effect.scoped, Effect.provide(LayerNode.compile(CrossSpawnSpawner.node))))
+        `], {
+          stdout: "pipe",
+          stderr: "inherit",
+          windowsHide: true
+        })
+        expect(await new Response(probe.stdout).text()).toContain("pipe lost")
+        expect(await probe.exited).toBe(0)
+      }),
+    )
+
     // 只运行百字节级自然退出写手，先观察退出再消费，两条 fd 分别验证首尾空白与 CR/LF。
     // 局部收集原始字节，不让现有 trim 解码 helper 掩盖输出损失，也不放大全量输出背压主张。
     fx.live(

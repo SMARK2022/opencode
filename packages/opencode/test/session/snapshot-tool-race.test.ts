@@ -17,6 +17,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import fs from "fs/promises"
 import path from "path"
 import { Session } from "@/session/session"
+import { InstanceRef } from "@/effect/instance-ref"
+import { Snapshot } from "@/snapshot"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionSummary } from "../../src/session/summary"
 import { SessionGoal } from "../../src/session/goal"
@@ -126,6 +128,38 @@ const providerCfg = (url: string) => ({
     },
   },
 })
+
+testEffect(
+  LayerNode.compile(root, [
+    [MCP.node, mcp],
+    [LSP.node, lsp],
+    [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
+    [Snapshot.node, Layer.mock(Snapshot.Service, {
+      init: () => Effect.void,
+      track: () => Effect.gen(function* () {
+        const ctx = yield* InstanceRef
+        if (ctx && (yield* Effect.promise(() => Bun.file(path.join(ctx.directory, "probe.txt")).exists()))) return "post-only"
+        return undefined
+      }),
+    })],
+  ]),
+).live("a lost baseline never publishes a post-only snapshot", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ dir, llm }) {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({ title: "probe", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+      yield* llm.tool("write", { filePath: path.join(dir, "probe.txt"), content: "done" })
+      yield* llm.text("finished")
+      yield* prompt.prompt({ sessionID: session.id, agent: "build", parts: [{ type: "text", text: "write" }] })
+      const msgs = yield* MessageV2.filterCompactedEffect(session.id)
+      const finishes = msgs.flatMap(m => m.parts).filter(p => p.type === "step-finish")
+      expect(finishes.some(part => part.snapshot)).toBe(false)
+      expect(yield* Effect.promise(() => fs.readFile(path.join(dir, "probe.txt"), "utf8"))).toBe("done")
+    }),
+    { git: true, config: providerCfg },
+  ),
+)
 
 it.live("tool execution produces non-empty session diff (snapshot race)", () =>
   provideTmpdirServer(

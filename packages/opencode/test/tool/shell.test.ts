@@ -2883,6 +2883,36 @@ describe("tool.shell truncation", () => {
     ),
   )
 
+  it.live("keeps command output when archiving fails", () =>
+    runIn(projectRoot, Effect.gen(function* () {
+      const trunc = yield* Truncate.Service
+      const result = yield* run({ command: fill("bytes", Truncate.MAX_BYTES + 10000), compress_output: false }).pipe(
+        Effect.provideService(Truncate.Service, {
+          ...trunc,
+          write: () => Effect.die(new Error("disk full"))
+        }),
+      )
+      expect(result.metadata.exit).toBe(0)
+      expect(result.metadata.outputPath).toBeUndefined()
+      expect(result.output).toContain("a".repeat(100))
+    })),
+  )
+
+  it.live("finishes the command when the archive append stream cannot open", () =>
+    runIn(projectRoot, Effect.gen(function* () {
+      const trunc = yield* Truncate.Service
+      const result = yield* run({ command: fill("bytes", Truncate.MAX_BYTES * 2), compress_output: false }).pipe(
+        Effect.provideService(Truncate.Service, {
+          ...trunc,
+          write: () => Effect.succeed(path.join(projectRoot, "missing-directory", "archive"))
+        }),
+      )
+      expect(result.metadata.exit).toBe(0)
+      expect(result.metadata.outputPath).toBeUndefined()
+      expect(result.output).toContain("a".repeat(100))
+    })),
+  )
+
   it.live("truncates output exceeding byte limit", () =>
     runIn(
       projectRoot,

@@ -40,6 +40,9 @@ const layer = Layer.effect(
     // #482：同一 Session 的 cleanup 必须是 single-flight：并发 prompt/compact 只能共同消费一次 revert 边界。
     const cleanupOps = new Map<SessionID, Deferred.Deferred<Exit.Exit<void>>>()
 
+    const restore = (prior: Session.Info["revert"]) =>
+      prior?.snapshot ? snap.restore(prior.snapshot, prior.revertedPaths) : Effect.void
+
     const revert = Effect.fn("SessionRevert.revert")(function* (input: RevertInput) {
       // acquireUseRelease：beginRevert 成功后 endRevert 立即注册为 finalizer，
       // 消除 beginRevert 与 Effect.ensuring 之间的理论中断窗口。
@@ -104,7 +107,7 @@ const layer = Layer.effect(
             ],
           })
           const files = new Set(
-            diffs.flatMap((d) => (d.file ? [path.join(ictx.worktree, d.file).replaceAll("\\", "/")] : [])),
+            diffs.flatMap((d) => (d.file ? [path.join(ictx.worktree, d.file).replaceAll(path.sep, "/")] : [])),
           )
           // authority 必须停留在所属 Assistant；后续 ambient 不能反向授权更早 Patch。
           if (msg.parts.some((part) => part.type === "tool" && part.metadata?.worktree === "ambient"))
@@ -128,15 +131,16 @@ const layer = Layer.effect(
       // 记录被 revert 的文件列表（revertedPaths），供 unrevert/二次 revert 精确恢复
       const revertedFiles = Array.from(new Set(filteredPatches.flatMap((p) => p.files)))
 
-      // 二次撤回先还原上次涉及的文件，即使本次只撤回文本。
-      if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot, session.revert.revertedPaths)
-      // 无文件的撤回不能留下快照，否则恢复时缺省路径会指向整个目录。
       if (revertedFiles.length) {
-        rev.snapshot = session.revert?.snapshot ?? (yield* snap.track())
+        const hash = session.revert?.snapshot ?? (yield* snap.track())
+        if (!hash) return yield* Effect.die(new Error("Could not capture files before revert"))
         rev.revertedPaths = revertedFiles
-        yield* snap.revert(filteredPatches)
-        if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
-      }
+        rev.snapshot = yield* snap.revert(filteredPatches, {
+          hash,
+          files: session.revert?.snapshot ? session.revert.revertedPaths : [],
+        })
+        rev.diff = yield* snap.diff(hash).pipe(Effect.map((text) => text || undefined))
+      } else yield* restore(session.revert)
       const diffs = toolDiffs
       yield* storage.write(["session_diff", input.sessionID], diffs).pipe(Effect.ignore)
       yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: diffs })
@@ -167,7 +171,7 @@ const layer = Layer.effect(
             const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
             if (!session.revert) return session
             // 恢复撤回前快照，标志仍与正常revert共用同一释放边界。
-            if (session.revert.snapshot) yield* snap.restore(session.revert.snapshot, session.revert.revertedPaths)
+            yield* restore(session.revert)
             yield* sessions.clearRevert(input.sessionID)
             return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
           }),
