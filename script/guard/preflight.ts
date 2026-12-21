@@ -61,9 +61,12 @@ export function preflightState(runs: PreflightRun[], platforms: string[], base: 
     const gate = run.jobs.find((job) => job.name === "guard-required")
     const mac = `preflight / macos / ${base}`
     if (
-      (run.conclusion === "success" || run.conclusion === "cancelled") &&
       gate?.conclusion === "success" &&
       gate.steps?.some((s) => s.name === "macOS runner unavailable" && s.conclusion === "success") &&
+      (run.conclusion === "success" ||
+        run.conclusion === "cancelled" ||
+        (run.conclusion === "failure" &&
+          run.jobs.every((j) => j.name === mac || j.conclusion === "success" || j.conclusion === "skipped"))) &&
       jobs.every((job) => job?.status === "completed" && (job.conclusion === "success" || job.name === mac))
     )
       return { kind: "warning" as const, run }

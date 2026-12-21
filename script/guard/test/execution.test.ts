@@ -47,10 +47,11 @@ describe("preflight platform coverage", () => {
   })
 
   test("只有汇总确认的 macOS 缺机才放行，其他平台仍须成功", () => {
-    const current = run(["macos", "linux"], { conclusion: "cancelled" })
-    current.jobs[0].conclusion = "cancelled"
+    const current = run(["macos", "linux"], { conclusion: "failure" })
+    current.jobs[0].conclusion = "failure"
     const state = () => preflightState([current], ["macos", "linux"], base).kind
     expect(state()).toBe("failed")
+    current.jobs[0].conclusion = "cancelled"
     current.jobs.push({
       name: "guard-required",
       status: "completed",
@@ -58,6 +59,7 @@ describe("preflight platform coverage", () => {
       steps: [{ name: "macOS runner unavailable", conclusion: "success" }],
     })
     expect(state()).toBe("warning")
+    current.conclusion = "cancelled"
     current.jobs.push({ name: "optional", status: "completed", conclusion: "failure" })
     expect(state()).toBe("warning")
     current.jobs[1].conclusion = "failure"
