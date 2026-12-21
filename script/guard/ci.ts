@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
-// CI 的小工具，只给 .github/workflows/guard*.yml 用。
+// CI 的小工具，供 .github/workflows 使用。
 //
+//   bun script/guard/ci.ts jobs <job 名称…> | --core-tests
+//       逐项核对本次运行，只有 GitHub 确认 macOS 未分配到 runner 才告警放行。
 //   bun script/guard/ci.ts plan --base <ref> [--head <ref>] [--platforms macos,linux]
 //       把改动分类写进 $GITHUB_OUTPUT：runtime / protected（true|false）、files（改动文件数）
 //       以及需要执行的 tests / bench 和 preflight 平台矩阵 matrix（JSON）。
@@ -23,7 +25,7 @@ function git(cwd: string, ...a: string[]) {
 }
 
 const repo = process.cwd()
-const [cmd, ...args] = process.argv.slice(2)
+const [cmd, ...args] = import.meta.main ? process.argv.slice(2) : []
 
 function output(pairs: Record<string, string>) {
   const lines = Object.entries(pairs).map(([k, v]) => `${k}=${v}`)
@@ -37,6 +39,36 @@ function must(r: { ok: boolean; out: string; err: string }, what: string) {
     process.exit(2)
   }
   return r.out
+}
+
+type Job = {
+  name: string
+  labels: string[]
+  conclusion: string
+  steps: { conclusion: string }[]
+  runner_id: number | null
+  runner_name: string | null
+  check_run_url: string
+}
+
+export function checkJobs(jobs: Job[], annotations: (url: string) => { annotation_level: string; message: string }[]) {
+  if (!jobs.length) throw new Error("缺少必需任务")
+  const reason = "The job was not acquired by Runner of type hosted even after multiple attempts"
+  const missing: string[] = []
+  for (const job of jobs) {
+    if (job.conclusion === "success") continue
+    if (job.name.startsWith("smoke-macos-") && job.conclusion === "skipped" && missing.includes("build-macos")) continue
+    const unavailable =
+      job.labels.some((label) => label.startsWith("macos-")) &&
+      ["cancelled", "timed_out", "failure"].includes(job.conclusion) &&
+      job.runner_id === 0 &&
+      !job.runner_name &&
+      job.steps.length === 0 &&
+      annotations(job.check_run_url).some((a) => a.annotation_level === "failure" && a.message === reason)
+    if (!unavailable) throw new Error(`${job.name}: ${job.conclusion}`)
+    missing.push(job.name)
+  }
+  return missing
 }
 
 const RUNNERS: Record<string, string> = { linux: "ubuntu-latest", macos: "macos-latest", windows: "windows-latest" }
@@ -55,14 +87,15 @@ if (cmd === "plan") {
   )
   if (protectedHit.length) console.log(`受保护路径改动：\n  ${protectedHit.join("\n  ")}`)
   const plan = guardPlan(files, repo, flag(args, "--platforms"))
-  const reusable =
+  const previous =
     process.env.GH_TOKEN &&
     process.env.MODE !== "preflight" &&
     process.env.POLICY === from &&
     !protectedHit.length &&
     !files.some((f) => f.startsWith(".github/")) &&
-    preflightState(preflightRuns(gh, process.env.GITHUB_REPOSITORY!, to), plan.platforms, from, plan.bench).kind ===
-      "green"
+    preflightState(preflightRuns(gh, process.env.GITHUB_REPOSITORY!, to), plan.platforms, from, plan.bench).kind
+  if (previous === "warning") console.log("::warning::复用 preflight：macOS 未分配到 runner，其他必需检查已通过")
+  const reusable = previous === "green" || previous === "warning"
   output({
     files: String(files.length),
     runtime: String(plan.bench),
@@ -71,6 +104,24 @@ if (cmd === "plan") {
     protected: String(protectedHit.length > 0),
     matrix: JSON.stringify({ include: plan.platforms.map((os) => ({ os, runner: RUNNERS[os] })) }),
   })
+} else if (cmd === "jobs") {
+  const env = process.env
+  const run = `repos/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}/attempts/${env.GITHUB_RUN_ATTEMPT}`
+  const pages: { jobs: Job[] }[] = JSON.parse(
+    must(gh("api", "--paginate", "--slurp", `${run}/jobs?per_page=100`), "查询任务"),
+  )
+  const jobs = pages.flatMap((page) => page.jobs)
+  const required =
+    args[0] === "--core-tests"
+      ? jobs.filter((job) => job.name.startsWith("必过核心测试 / ") && job.labels.includes(RUNNERS.macos))
+      : args.map((name) => {
+          const job = jobs.find((j) => j.name === name)
+          if (!job) throw new Error(`缺少必需任务：${name}`)
+          return job
+        })
+  const missing = checkJobs(required, (url) => JSON.parse(must(gh("api", `${url}/annotations`), "查询调度原因")))
+  for (const name of missing) console.log(`::warning::${name} 未分配到 macOS runner`)
+  output({ unavailable: String(missing.length > 0) })
 } else if (cmd === "commits") {
   const input = (args[0] ?? "").trim()
   const max = Number(flag(args, "--max") ?? 20)
@@ -109,7 +160,7 @@ if (cmd === "plan") {
     .sort((a, b) => b.date.localeCompare(a.date))[0]
   // 第一次运行没有历史：和第一父提交比
   output({ skip: "false", base: prev?.sha ?? must(git(repo, "rev-parse", "HEAD~1"), "rev-parse HEAD~1") })
-} else {
-  console.error("用法：ci.ts plan | commits | nightly-base")
+} else if (import.meta.main) {
+  console.error("用法：ci.ts plan | jobs | commits | nightly-base")
   process.exit(2)
 }

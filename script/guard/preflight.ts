@@ -30,7 +30,12 @@ export function environmentFailure(run: PreflightRun) {
     .flatMap((job) => (job.steps ?? []).filter((step) => step.conclusion === "failure"))
   return (run.attempt ?? 1) < 2 &&
     failed.length > 0 &&
-    failed.every((step) => !step.name.startsWith(GATE_STEP) && !step.name.startsWith("A/B 基准"))
+    failed.every(
+      (step) =>
+        !step.name.startsWith(GATE_STEP) &&
+        !step.name.startsWith("A/B 基准") &&
+        !["Run typecheck", "Generate", "Check generated files"].includes(step.name),
+    )
     ? failed[0].name
     : undefined
 }
@@ -53,6 +58,15 @@ export function preflightState(runs: PreflightRun[], platforms: string[], base: 
       jobs.every((job) => job?.status === "completed" && job.conclusion === "success")
     )
       return { kind: "green" as const, run }
+    const gate = run.jobs.find((job) => job.name === "guard-required")
+    const mac = `preflight / macos / ${base}`
+    if (
+      (run.conclusion === "success" || run.conclusion === "cancelled") &&
+      gate?.conclusion === "success" &&
+      gate.steps?.some((s) => s.name === "macOS runner unavailable" && s.conclusion === "success") &&
+      jobs.every((job) => job?.status === "completed" && (job.conclusion === "success" || job.name === mac))
+    )
+      return { kind: "warning" as const, run }
     return { kind: "failed" as const, run }
   }
   return { kind: "none" as const }
@@ -152,6 +166,10 @@ async function main() {
     if (result.kind === "none") {
       console.log(`尚无覆盖基准 ${base.slice(0, 12)}、平台 ${platforms.join(",")} 的 preflight 结果`)
       return 10
+    }
+    if (result.kind === "warning") {
+      console.log(`警告：macOS 未分配到 runner，其他必需检查已通过：${result.run.url}`)
+      return 0
     }
     if (result.kind === "green") {
       console.log(`已通过（${platforms.join(",")}）：${result.run.url}`)

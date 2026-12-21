@@ -4,6 +4,7 @@ import path from "node:path"
 import os from "node:os"
 import { mkdtemp, rm } from "node:fs/promises"
 import { git } from "../lib"
+import { checkJobs } from "../ci"
 
 const bash =
   process.platform === "win32" ? path.resolve(git(import.meta.dir, "--exec-path").out, "../../../bin/bash.exe") : "bash"
@@ -71,8 +72,43 @@ test("PR、push 和 preflight 均执行固定 policy 的规则和基准脚本", 
   }
 })
 
+test("macOS 缺机逐项告警，不掩盖同一矩阵的失败或人工取消", () => {
+  const queued = {
+    name: "build-macos",
+    labels: ["macos-latest"],
+    runner_id: 0,
+    runner_name: "",
+    steps: [],
+    conclusion: "cancelled",
+    check_run_url: "fixture",
+  }
+  const capacity = () => [
+    {
+      annotation_level: "failure",
+      message: "The job was not acquired by Runner of type hosted even after multiple attempts",
+    },
+  ]
+  const x64 = { ...queued, name: "smoke-macos-x64", labels: ["macos-15-intel"] }
+  const arm64 = { ...queued, name: "smoke-macos-arm64" }
+  const passed = { ...queued, name: "core", runner_id: 1, steps: [{ conclusion: "success" }], conclusion: "success" }
+  expect(checkJobs([{ ...passed, steps: [{ conclusion: "failure" }] }], capacity)).toEqual([])
+  const skipped = [x64, arm64].map((job) => ({ ...job, conclusion: "skipped" }))
+  expect(checkJobs([queued, ...skipped], capacity)).toEqual(["build-macos"])
+  expect(checkJobs([passed, x64, arm64], capacity)).toEqual([x64.name, arm64.name])
+  expect(() => checkJobs([passed, ...skipped], capacity)).toThrow(x64.name)
+  expect(() => checkJobs([queued], () => [])).toThrow("cancelled")
+  for (const job of [
+    { ...queued, labels: ["ubuntu-latest"] },
+    { ...arm64, runner_id: 1, conclusion: "failure" },
+    { ...passed, conclusion: "timed_out" },
+    { ...passed, conclusion: "failure" },
+  ]) {
+    expect(() => checkJobs([x64, job], capacity)).toThrow(job.name)
+  }
+})
+
 test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () => {
-  const script = workflow.jobs.result.steps.find((step) => step.run)?.run
+  const script = workflow.jobs.result.steps.find((step) => step.name === "必需任务必须实际通过")?.run
   expect(script).toBeDefined()
   const cases = [
     { WANT_TESTS: "true", WANT_BENCH: "true", BENCH: "success", expected: 0 },
@@ -80,6 +116,10 @@ test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () =>
     { WANT_TESTS: "true", WANT_BENCH: "true", BENCH: "failure", expected: 1 },
     { WANT_TESTS: "true", WANT_BENCH: "false", expected: 0 },
     { WANT_TESTS: "true", WANT_BENCH: "false", PREFLIGHT: "cancelled", expected: 1 },
+    { WANT_TESTS: "true", WANT_BENCH: "false", PREFLIGHT: "cancelled", MAC_UNAVAILABLE: "true", expected: 0 },
+    { WANT_TESTS: "true", WANT_BENCH: "false", WANT_CHECKS: "true", CHECKS: "failure", expected: 1 },
+    { WANT_TESTS: "true", WANT_BENCH: "false", WANT_CHECKS: "true", CHECKS: "skipped", expected: 1 },
+    { WANT_TESTS: "true", WANT_BENCH: "false", WANT_CHECKS: "true", CHECKS: "success", expected: 0 },
     { WANT_TESTS: "true", WANT_BENCH: "false", RULES: "skipped", expected: 1 },
     { WANT_TESTS: "false", WANT_BENCH: "false", PREFLIGHT: "skipped", expected: 0 },
     { WANT_TESTS: "false", WANT_BENCH: "false", PREFLIGHT: "skipped", PLAN: "failure", expected: 1 },
@@ -91,6 +131,8 @@ test("工作流汇总拒绝缺失、跳过或失败的必需任务", async () =>
         ...process.env,
         PLAN: "success",
         RULES: "success",
+        WANT_CHECKS: "false",
+        CHECKS: "skipped",
         BENCH: "skipped",
         PREFLIGHT: "success",
         ...values,

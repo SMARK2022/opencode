@@ -46,6 +46,27 @@ describe("preflight platform coverage", () => {
     }
   })
 
+  test("只有汇总确认的 macOS 缺机才放行，其他平台仍须成功", () => {
+    const current = run(["macos", "linux"], { conclusion: "cancelled" })
+    current.jobs[0].conclusion = "cancelled"
+    const state = () => preflightState([current], ["macos", "linux"], base).kind
+    expect(state()).toBe("failed")
+    current.jobs.push({
+      name: "guard-required",
+      status: "completed",
+      conclusion: "success",
+      steps: [{ name: "macOS runner unavailable", conclusion: "success" }],
+    })
+    expect(state()).toBe("warning")
+    current.jobs.push({ name: "optional", status: "completed", conclusion: "failure" })
+    expect(state()).toBe("warning")
+    current.jobs[1].conclusion = "failure"
+    expect(state()).toBe("failed")
+    current.jobs[1].conclusion = "success"
+    current.conclusion = "failure"
+    expect(state()).toBe("failed")
+  })
+
   test("a newer failure or pending execution supersedes an older success", () => {
     const old = run(["linux"])
     const failed = run(["linux"], { databaseId: 2, conclusion: "failure", createdAt: "2026-01-02T00:00:00Z" })
@@ -567,5 +588,7 @@ test("只有门禁那一步之外的失败才按线上环境问题自动重跑�
     })
   expect(environmentFailure(failed("Run ./.github/actions/setup-bun"))).toBe("Run ./.github/actions/setup-bun")
   expect(environmentFailure(failed(`${GATE_STEP}（linux）`))).toBeUndefined()
+  expect(environmentFailure(failed("Run typecheck"))).toBeUndefined()
+  expect(environmentFailure(failed("Check generated files"))).toBeUndefined()
   expect(environmentFailure(failed("Run ./.github/actions/setup-bun", 2))).toBeUndefined()
 })
