@@ -1,6 +1,6 @@
 // 宿主夹具沿用真实解释器与租约服务，覆盖跨调用状态和取消边界。
 import { CodeMode } from "@opencode-ai/codemode"
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { CODE_MODE_TOOL, CodeModeTool, Parameters, describeCatalog, makeExecutionBudget, type CatalogEntry } from "@/tool/code-mode"
 import { McpCatalog } from "@/mcp/catalog"
 import type { Tool as MCPToolDef } from "@modelcontextprotocol/sdk/types.js"
@@ -14,7 +14,7 @@ import { Permission } from "@/permission"
 import { Tool } from "@/tool/tool"
 import * as Truncate from "@/tool/truncate"
 import { MessageID, SessionID } from "@/session/schema"
-import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope } from "effect"
+import { Cause, Clock, DateTime, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope } from "effect"
 import { TestClock } from "effect/testing"
 import { awaitWithTimeout, testEffect } from "../lib/effect"
 import { ExecuteEnvironments } from "@/tool/execute-environments"
@@ -1237,6 +1237,34 @@ describe("code mode host fixtures", () => {
       // metadata 按整份替换而非合并，逐条检查 ID 才能发现某次进度更新抹掉句柄。
       expect(snapshots.every((snapshot) => snapshot.metadata?.environmentID === environmentID)).toBe(true)
     })
+
+    testEffect(harness()).effect("publishes the latest child progress while the second tool is still running", () =>
+      Effect.gen(function* () {
+        const clock = yield* Clock.Clock
+        yield* Effect.acquireRelease(
+          Effect.sync(() => spyOn(performance, "now").mockImplementation(() => clock.currentTimeMillisUnsafe())),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+        const entered = yield* Deferred.make<void>()
+        let latest: unknown
+        const tool = yield* Effect.flatMap(CodeModeTool, Tool.init)
+        yield* tool.execute({ code: "await tools.probe.read(); await tools.probe.bash();" }, {
+          ...ctx,
+          metadata: ({ delivery, metadata }) =>
+            delivery === "ephemeral" ? Effect.sync(() => { latest = metadata?.toolCalls }) : Effect.void,
+          codeMode: {
+            catalog: ["read", "bash"].map((id) => ({ id, path: ["probe", id], description: id, inputSchema: { type: "object" } })),
+            signal: ctx.abort,
+            begin: () => Effect.void,
+            invoke: (id) => id === "bash" ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed({ title: id, output: "read", metadata: {} }),
+          },
+        }).pipe(Effect.forkScoped)
+        yield* awaitWithTimeout(Deferred.await(entered), "Bash did not start").pipe(TestClock.withLive)
+        yield* TestClock.adjust(100)
+        expect(latest).toEqual([{ tool: "probe.read", status: "completed" }, { tool: "probe.bash", status: "running" }])
+      }),
+    )
 
     test("caught child failures remain in the result and uncaught failures persist final metadata", async () => {
       const snapshots: Array<{ delivery?: "durable" | "ephemeral"; metadata?: Record<string, unknown> }> = []

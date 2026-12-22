@@ -1,7 +1,7 @@
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { Tool } from "./tool"
 import { Truncate } from "./truncate"
-import { Cause, Config, Clock, Deferred, Effect, Schema } from "effect"
+import { Cause, Config, Clock, Deferred, Effect, Schema, Scope } from "effect"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import { isRecord } from "@/util/record"
 import { VscodeNotebookDescriptions } from "@/plugin/vscode-bridge-descriptions"
@@ -263,13 +263,13 @@ State: reuse the returned environmentID to inspect or continue saved variables, 
         // 相同规则在多个子调用出现时只返回最新内容，去重不依赖脚本最终选择的字段。
         const context = new Map<string, NonNullable<Tool.ExecuteResult["context"]>[number]>()
         let lastProgress = -Infinity
+        let progressScheduled = false
         const publish = (delivery: "durable" | "ephemeral" = "ephemeral") =>
           Effect.suspend(() => {
-            const now = performance.now()
-            // 先检查窗口再复制 calls，才能同时省掉发送与整份调用列表快照。
-            if (delivery === "ephemeral" && now - lastProgress < 100) return Effect.void
-            // durable 的环境回执不占进度窗口，第一条真实运行状态仍立即可见。
-            if (delivery === "ephemeral") lastProgress = now
+            if (delivery === "ephemeral") {
+              progressScheduled = false
+              lastProgress = performance.now()
+            }
             return ctx.metadata({
               delivery,
               title: CODE_MODE_TOOL,
@@ -282,6 +282,16 @@ State: reuse the returned environmentID to inspect or continue saved variables, 
           })
         // 在任何预跑/审查/调用进度之前同时交付结构化 ID 和错误正文证据，立即取消也可恢复。
         yield* publish("durable")
+        const progressScope = yield* Scope.make()
+        const publishProgress = Effect.suspend(() => {
+          if (progressScheduled) return Effect.void
+          progressScheduled = true
+          const deadline = lastProgress + 100
+          if (performance.now() >= deadline) return publish()
+          return Effect.suspend(() => Effect.sleep(Math.max(0, Math.ceil(deadline - performance.now())))).pipe(
+            Effect.andThen(publish()), Effect.forkIn(progressScope), Effect.asVoid,
+          )
+        })
         const tools = yield* toolTree(host.catalog, (entry, input) =>
           Effect.gen(function* () {
             const result = yield* host.invoke(entry.id, input)
@@ -323,14 +333,13 @@ State: reuse the returned environmentID to inspect or continue saved variables, 
               })()
               // 用启动时分配的 index 更新原条目，完成顺序倒置也不会串到另一个调用。
               calls[index] = { tool: name, status: "running", ...(shown ? { input: shown } : {}) }
-              // 即使本次父进度被合并，调用事实已写入 calls，最终回执仍包含全部项。
-              return publish()
+              return publishProgress
             }),
           onToolCallEnd: ({ index, outcome }) =>
             Effect.suspend(() => {
               const current = calls[index]
               if (current) calls[index] = { ...current, status: outcome === "success" ? "completed" : "error" }
-              return publish()
+              return publishProgress
             }),
         }
 
@@ -389,6 +398,7 @@ State: reuse the returned environmentID to inspect or continue saved variables, 
           yield* host.begin(code, observed)
           return yield* program.execute(execution)
         }).pipe(
+          Effect.onExit((exit) => Scope.close(progressScope, exit)),
           Effect.onExit((exit) => {
             // 成功由返回的 ToolResult 持久化；这里再发布一次会重复完整终态写入。
             if (exit._tag === "Success" && exit.value.ok) return Effect.void
