@@ -21,13 +21,13 @@ const it = testEffect(LayerNode.compile(LayerNode.group([
   [Config.node, TestConfig.layer()],
 ]))
 
-it.instance("one execute approval is reused at the same risk and isolated from later executes", () => Effect.gen(function* () {
+it.instance("execute batches preflight while child AUTO requests use ordinary review", () => Effect.gen(function* () {
   const instance = yield* TestInstance
   const permission = yield* Permission.Service
   const events = yield* EventV2Bridge.Service
   const starts: string[] = []
   const completed: string[] = []
-  // 观察真正的审批事件，而非替身函数次数；事件必须归属于父 execute。
+  // 父级预审与子工具的原生审批分别发布各自身份的事件。
   const unsubscribe = yield* events.listen((event) => Effect.sync(() => {
     if (event.type === Permission.Event.ReviewStarted.type) starts.push(Schema.decodeUnknownSync(Permission.Event.ReviewStarted.data)(event.data).permission)
     if (event.type === Permission.Event.ReviewCompleted.type) completed.push(Schema.decodeUnknownSync(Permission.Event.ReviewCompleted.data)(event.data).outcome)
@@ -35,7 +35,6 @@ it.instance("one execute approval is reused at the same risk and isolated from l
   yield* Effect.addFinalizer(() => unsubscribe)
   const sessionID = SessionID.descending()
   const tool = { messageID: MessageID.ascending(), callID: "execute-review" }
-  // 子调用的权限事实仍来自 bash，review 归属则必须保持父 execute 的真实身份。
   const ruleset = [{ permission: "*", pattern: "*", action: "auto" as const }]
   const request = (command: string) => ({ permission: "bash", patterns: [command], always: [], metadata: { command, cwd: instance.directory, shell: "bash" } })
   const code = 'await tools.$opencode.bash({command:"git push origin one"}); await tools.$opencode.bash({command:"git push origin two"});'
@@ -44,23 +43,23 @@ it.instance("one execute approval is reused at the same risk and isolated from l
     stop: (reason: Error) => { throw reason } }
   const review = { review: (input: Parameters<PermissionReviewer.Interface["review"]>[0]) => Effect.sync(() => {
     expect(input.tool).toEqual(tool)
-    expect(input.metadata.code).toBe(code)
+    if (input.permission === "execute") expect(input.metadata.code).toBe(code)
     return { action: "allow" as const, reason: "authorized test action", reviewID: input.reviewID, risk_level: "medium" as const, user_authorization: "high" as const }
   }) }
   yield* Effect.gen(function* () {
     const scope = yield* permission.beginExecute(input)
-    // 预跑已经观察到两条谨慎调用，实际请求复用这一次整段审批。
+    // 两条已观察的命令合并为一次父级预审。
     expect(starts).toEqual(["execute"])
     yield* scope.ask({ ...request("git push origin one"), sessionID, tool, ruleset })
     yield* scope.ask({ ...request("git push origin two"), sessionID, tool, ruleset })
-    expect(starts).toEqual(["execute"])
-    expect(completed).toEqual(["allow"])
+    expect(starts).toEqual(["execute", "bash", "bash"])
+    expect(completed).toEqual(["allow", "allow", "allow"])
     // 同 Session 的下一段代码拥有新的审批寿命，不能借用上一段的批准。
     const next = yield* permission.beginExecute(input)
-    expect(starts).toEqual(["execute", "execute"])
+    expect(starts).toEqual(["execute", "bash", "bash", "execute"])
     yield* next.ask({ ...request("git push origin one"), sessionID, tool, ruleset })
-    expect(starts).toEqual(["execute", "execute"])
-    expect(completed).toEqual(["allow", "allow"])
+    expect(starts).toEqual(["execute", "bash", "bash", "execute", "bash"])
+    expect(completed).toEqual(["allow", "allow", "allow", "allow", "allow"])
   }).pipe(Effect.provideService(PermissionReviewer.Service, review))
 }))
 
@@ -91,7 +90,7 @@ it.instance("execute preflight deduplicates overlapping atomic reasons", () => E
   ])
 }))
 
-it.instance("execute re-reviews new reasons with only actual action evidence", () => Effect.gen(function* () {
+it.instance("execute child AUTO review receives final arguments without parent evidence", () => Effect.gen(function* () {
   const instance = yield* TestInstance
   const permission = yield* Permission.Service
   const reviews: { permission: string; reason: string; metadata: Readonly<Record<string, unknown>> }[] = []
@@ -108,23 +107,19 @@ it.instance("execute re-reviews new reasons with only actual action evidence", (
       sessionID, tool, ruleset, agent: "build", code: "git push composition",
       calls: [{ tool: "bash", input: { command } }], stop: (reason) => { throw reason },
     })
-    // 已覆盖的 state-changing reason 必须复用；同等级新增全局 flag 才是新证据。
     yield* scope.ask(request(command))
     const changed = "git -c core.hooksPath=/tmp/x push origin main"
     yield* scope.ask(request(changed))
     yield* scope.ask(request(changed))
-    // 重复 changed 必须命中新增集合，所以审查总数恰好是初审和新 reason 各一次。
-    expect(reviews).toHaveLength(2)
-    const review = reviews[1]!
-    expect(review.permission).toBe("execute")
+    expect(reviews.map((review) => review.permission)).toEqual(["execute", "bash", "bash", "bash"])
+    const review = reviews[2]
+    expect(review.permission).toBe("bash")
     expect(review.reason.split("\n")).toEqual([
       "git state-changing command requires explicit approval",
       "git global flag injects configuration or binary path",
     ])
-    // actual 必须保留真实命令及执行环境，而不是只给权限名称。
-    expect(review.metadata.actual).toMatchObject({
-      permission: "bash", patterns: [changed], metadata: { command: changed, cwd: instance.directory, shell: "bash" },
-    })
+    expect(review.metadata).toMatchObject({ command: changed, cwd: instance.directory, shell: "bash" })
+    expect(review.metadata.actual).toBeUndefined()
     // 最终审查证据不得重新嵌套宿主规则或已删除的 trigger。
     expect(JSON.stringify(review.metadata)).not.toContain("ruleset")
     expect(JSON.stringify(review.metadata)).not.toContain("trigger")
@@ -134,7 +129,7 @@ it.instance("execute re-reviews new reasons with only actual action evidence", (
   }) }))
 }))
 
-it.instance("execute preserves the approved upper bound after new low-risk reasons", () => Effect.gen(function* () {
+it.instance("execute child AUTO requests retain their own risk and reasons", () => Effect.gen(function* () {
   const instance = yield* TestInstance
   const permission = yield* Permission.Service
   const reviews: { level: string; reason: string }[] = []
@@ -148,16 +143,10 @@ it.instance("execute preserves the approved upper bound after new low-risk reaso
   yield* Effect.gen(function* () {
     const scope = yield* permission.beginExecute({ sessionID, tool, ruleset, agent: "build", code: "monotonic reasons", calls: [], stop: (reason) => { throw reason } })
     yield* scope.ask(request("shutdown -h now"))
-    // 第一次 dangerous 审查建立历史上界，后续放行不能改写这段证据。
-    // 新低风险 reason 可以放行，但不得抹掉已经审查过的 dangerous 证据和上界。
     yield* scope.ask(request("git status"))
     yield* scope.ask(request("git push origin main"))
-    // 最终重审必须同时保持 dangerous 上界和全部历史原因。
-    expect(reviews.map((review) => review.level)).toEqual(["dangerous", "dangerous"])
-    expect(reviews[1]!.reason.split("\n")).toEqual([
-      "execute probe has no observable calls",
-      "system shutdown or reboot requires explicit user authorization",
-      "known read-only shell command",
+    expect(reviews.map((review) => review.level)).toEqual(["dangerous", "cautious"])
+    expect(reviews[1].reason.split("\n")).toEqual([
       "git state-changing command requires explicit approval",
     ])
   }).pipe(Effect.provideService(PermissionReviewer.Service, { review: (input) => Effect.sync(() => {
@@ -166,8 +155,7 @@ it.instance("execute preserves the approved upper bound after new low-risk reaso
   }) }))
 }))
 
-it.instance("execute raises approval only for higher risk and keeps forbidden terminal", () => Effect.gen(function* () {
-  // 先 cautious 后 dangerous 再回 cautious，能抓住将上界误降到最近一次风险的实现。
+it.instance("execute uses ordinary AUTO classification and stops admission after denial", () => Effect.gen(function* () {
   const instance = yield* TestInstance
   const permission = yield* Permission.Service
   const levels: string[] = []
@@ -182,14 +170,37 @@ it.instance("execute raises approval only for higher risk and keeps forbidden te
     yield* scope.ask(request("git push origin main"))
     yield* scope.ask(request("shutdown -h now"))
     yield* scope.ask(request("git push origin next"))
-    expect(levels).toEqual(["cautious", "dangerous"])
-    // 在同一 scope 再提交安全请求，验证终局拒绝封住后续接纳而非只拒绝当前调用。
+    expect(levels).toEqual(["cautious", "dangerous", "cautious"])
     expect(Exit.isFailure(yield* scope.ask(request("rm -rf /")).pipe(Effect.exit))).toBe(true)
-    expect(Exit.isFailure(yield* scope.ask(request("pwd")).pipe(Effect.exit))).toBe(true)
+    expect(Exit.isFailure(yield* scope.ready().pipe(Effect.exit))).toBe(true)
     expect(stopped.length).toBeGreaterThan(0)
   }).pipe(Effect.provideService(PermissionReviewer.Service, { review: (input) => Effect.sync(() => {
     levels.push(input.precheck.level)
     return { action: "allow" as const, reason: "fixture", reviewID: input.reviewID, risk_level: "high" as const, user_authorization: "high" as const }
+  }) }))
+}))
+
+it.instance("execute child allow follows ordinary allow without an extra forbidden check", () => Effect.gen(function* () {
+  const permission = yield* Permission.Service
+  const instance = yield* TestInstance
+  const sessionID = SessionID.descending()
+  const tool = { messageID: MessageID.ascending(), callID: "execute-allow-parity" }
+  const ruleset = Permission.fromConfig({ "*": "allow" })
+  const stopped: Error[] = []
+  const reviews: string[] = []
+  yield* Effect.gen(function* () {
+    const scope = yield* permission.beginExecute({ sessionID, tool, ruleset, agent: "build",
+      code: "permission-only comparison", calls: [], stop: (error) => { stopped.push(error) } })
+    // 只提交分类字符串，不调用 Shell 或启动进程。
+    const request = { sessionID, tool, ruleset, permission: "bash", patterns: ["rm -rf /"], always: [],
+      metadata: { command: "rm -rf /", cwd: instance.directory, shell: "bash" } }
+    yield* permission.ask(request)
+    yield* scope.ask(request)
+    expect(reviews).toEqual([])
+    expect(stopped).toEqual([])
+  }).pipe(Effect.provideService(PermissionReviewer.Service, { review: (input) => Effect.sync(() => {
+    reviews.push(input.permission)
+    return { action: "allow" as const, reason: "unexpected review", reviewID: input.reviewID, risk_level: "low" as const, user_authorization: "high" as const }
   }) }))
 }))
 
@@ -231,31 +242,33 @@ it.instance("one human approval satisfies both AUTO routing and explicit parent 
   expect(yield* permission.list()).toEqual([])
 }))
 
-it.instance("execute limits env review to auto leaves and preserves static allow", () => Effect.gen(function* () {
+it.instance("execute honors read and external directory allows and reviews only auto patterns", () => Effect.gen(function* () {
   const permission = yield* Permission.Service
   const sessionID = SessionID.descending()
   const tool = { messageID: MessageID.ascending(), callID: "execute-env-auto" }
-  const ruleset: PermissionV1.Ruleset = [
-    { permission: "*", pattern: "*", action: "allow" },
-    { permission: "bash", pattern: "*", action: "auto" },
-    { permission: "read", pattern: "*", action: "auto" },
-    { permission: "read", pattern: "*.env", action: "ask" },
-    { permission: "read", pattern: "*.env.*", action: "ask" },
-    { permission: "read", pattern: "*.env.example", action: "allow" },
-  ]
+  const ruleset = Permission.fromConfig({
+    "*": "allow",
+    bash: "auto",
+    read: { "*": "auto", "*.env": "ask", "*.env.*": "ask", "*.env.example": "allow" },
+    external_directory: { "*": "auto", "/tmp/opencode/*": "allow" },
+  })
   // 末尾 .env.example allow 模拟真实默认规则，防止把含 ask 的混合 Read 误当整工具静态 allow。
   const scope = yield* permission.beginExecute({ sessionID, tool, code: "read env", calls: [], ruleset, agent: "auto", stop: (error) => { throw error } })
   const read = (pattern: string) => scope.ask({ sessionID, tool, permission: "read", patterns: [pattern], always: [], metadata: {}, ruleset })
   const reviews: string[] = []
   yield* Effect.gen(function* () {
-    // review 归属父 execute，needsAuto 则由真实叶子 args 决定，锁定父/叶责任边界。
     yield* read("config/jp/dashboard.env")
-    expect(reviews).toEqual(["execute"])
+    expect(reviews).toEqual(["read"])
     reviews.length = 0
     // 静态 allow 使用独立 scope，避免复用前一 ENV 审批 reason 而形成假绿。
     const allowed = yield* permission.beginExecute({ sessionID, tool: { ...tool, callID: "execute-env-allow" }, code: "allowed env", calls: [], ruleset, agent: "auto", stop: (error) => { throw error } })
     yield* allowed.ask({ sessionID, tool, permission: "read", patterns: ["config/jp/dashboard.env.example"], always: [], metadata: {}, ruleset })
+    const external = { sessionID, tool, permission: "external_directory", patterns: ["/tmp/opencode/*"], always: [], metadata: { action_kind: "tool", tool: "read" }, ruleset }
+    yield* permission.ask(external)
+    yield* allowed.ask(external)
     expect(reviews).toEqual([])
+    yield* allowed.ask({ ...external, patterns: ["/tmp/other/*"] })
+    expect(reviews).toEqual(["external_directory"])
     reviews.length = 0
     // 混合 patterns 只允许 autoPatterns 进入分类；静态 allow 的 ENV 不得搭另一资源的 reviewer 便车。
     const mixed = yield* permission.beginExecute({ sessionID, tool: { ...tool, callID: "execute-env-mixed" }, code: "mixed env", calls: [], ruleset, agent: "auto", stop: (error) => { throw error } })
@@ -322,7 +335,7 @@ it.instance("explicit child ask remains separate from whole-script AUTO approval
   expect(yield* permission.list()).toEqual([])
 }))
 
-it.instance("whole-script denial stops a queued tool before its body", () => Effect.gen(function* () {
+it.instance("child denial stops subsequent tool admission before its body", () => Effect.gen(function* () {
   const instance = yield* TestInstance
   const permission = yield* Permission.Service
   const reviewing = yield* Deferred.make<void>()
@@ -337,17 +350,16 @@ it.instance("whole-script denial stops a queued tool before its body", () => Eff
       metadata: { command: "git push", shell: "bash", cwd: instance.directory },
     }).pipe(Effect.exit, Effect.forkScoped)
     yield* Deferred.await(reviewing)
+    yield* Deferred.succeed(release, undefined)
+    expect(Exit.isFailure(yield* Fiber.join(pending))).toBe(true)
     const queued = yield* Effect.gen(function* () {
       yield* Deferred.succeed(entered, undefined)
       yield* scope.ready()
       yield* Effect.promise(() => Bun.write(`${instance.directory}/blocked.txt`, "unexpected"))
     }).pipe(Effect.exit, Effect.forkScoped)
-    // 用真实待审状态与队列到达事件同步，拒绝后再等待两条链的最终结算。
     yield* Deferred.await(entered)
-    yield* Deferred.succeed(release, undefined)
-    expect(Exit.isFailure(yield* Fiber.join(pending))).toBe(true)
     expect(Exit.isFailure(yield* Fiber.join(queued))).toBe(true)
-    // 即使工具本身没有 ctx.ask，整体拒绝也必须先于它的业务效果。
+    // 后续工具的宿主准入仍观察 terminal 写入的停止状态。
     expect(yield* Effect.promise(() => Bun.file(`${instance.directory}/blocked.txt`).exists())).toBe(false)
   }).pipe(Effect.provideService(PermissionReviewer.Service, { review: (input) => Effect.gen(function* () {
     yield* Deferred.succeed(reviewing, undefined)

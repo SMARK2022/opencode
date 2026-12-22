@@ -80,7 +80,6 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}, http?: HttpClient.HttpCli
       [
         Config.node,
         TestConfig.layer({
-          // 普通工具配置 allow，组合路径仍要独立预检；动态升阶用例因此也验证 allow 无法越级。
           get: () => Effect.succeed({ codemode, permission, shell: shell ?? undefined }),
           directories: () =>
             InstanceState.directory.pipe(Effect.map((directory) => [path.join(directory, ".opencode")])),
@@ -212,6 +211,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}, http?: HttpClient.HttpCli
     ],
   ).pipe(Layer.provideMerge(ConfigProvider.layer(ConfigProvider.fromUnknown(env))))
 const it = testEffect(layer())
+const withReview = testEffect(layer({}, undefined, undefined, {}, { bash: "auto", edit: "auto" }))
 const background = testEffect(layer({ experimentalBackgroundSubagents: true }))
 
 // 各入口共享同一真实调用链，每个用例的模型同步信号独立，不同入口不复用已释放闸门。
@@ -1462,7 +1462,7 @@ it.instance("custom tools use their existing argument validator before body effe
 
 // 预跑可见与运行时才可见的风险走各自真实权限链；围栏规范化由宿主入口测试覆盖。
 for (const dynamic of [false, true])
-  it.instance(`${dynamic ? "runtime" : "preflight"} forbidden stops mutations at its first observable boundary`, () =>
+  withReview.instance(`${dynamic ? "runtime" : "preflight"} forbidden stops mutations at its first observable boundary`, () =>
     Effect.gen(function* () {
       // 相同脚本分别使用字面命令和真实读取结果，区分预跑可见与运行时才可见的风险。
       const instance = yield* TestInstance
@@ -1605,9 +1605,8 @@ it.instance("failed execute exposes the actual child Task identity in its error 
   expect(JSON.stringify(projected)).toContain("Partial execution")
 }))
 
-// 用审查门闩比较审批时机，再核对批准后的两个进程结果与保留的 JS 状态。
-for (const dynamic of [false, true])
-  it.instance(`${dynamic ? "runtime" : "preflight"} parallel calls share approval and preserve JS state`, () =>
+for (const dynamic of [false, true]) for (const [action, suite] of [["allow", it], ["auto", withReview]] as const)
+  suite.instance(`${dynamic ? "runtime" : "preflight"} parallel calls preserve JS state with ${action}`, () =>
     Effect.gen(function* () {
       // 分别覆盖可预跑的表达式和实际读取依赖，观察真实执行前/执行中的两种审批时机。
       // 外部审查用 Deferred 控制，断言在批准之前完成，避免用睡眠碰运气。
@@ -1626,9 +1625,10 @@ for (const dynamic of [false, true])
         review: (request) =>
           Effect.gen(function* () {
             reviews.push(request.precheck.level)
-            expect(request.permission).toBe("execute")
-            // 审查收到整段原程序而非两个 leaf 的拼接摘要，批准才能与随后继续的同一段代码对应。
-            expect(request.metadata.code).toBe(code)
+            expect(request.permission).toBe(
+              dynamic || reviews.length > 1 ? "bash" : "execute",
+            )
+            if (request.permission === "execute") expect(request.metadata.code).toBe(code)
             yield* Deferred.succeed(reviewing, undefined)
             yield* Deferred.await(release)
             return {
@@ -1644,7 +1644,6 @@ for (const dynamic of [false, true])
         const fixture = yield* resolveTools()
         const execute = fixture.tools.execute?.execute
         if (!execute) throw new Error("execute is missing")
-        // 审查挂起后读取持久子调用状态，再批准并验证原程序续跑。
         const pending = yield* Effect.promise(() =>
           Promise.resolve(
             execute(
@@ -1653,12 +1652,15 @@ for (const dynamic of [false, true])
             ),
           ),
         ).pipe(Effect.forkScoped)
-        yield* Deferred.await(reviewing)
-        // some(completed) 只区分动态读取已完成与预跑尚无完成记录，不证明两个 Shell 均未启动。
-        const parts = (yield* fixture.sessions.messages({ sessionID: fixture.session.id }))
-          .flatMap((message) => message.parts)
-          .filter((part) => part.type === "tool")
-        expect(parts.some((part) => part.state.status === "completed")).toBe(dynamic)
+        if (action === "auto" || !dynamic) {
+          yield* Deferred.await(reviewing)
+          const parts = (yield* fixture.sessions.messages({
+            sessionID: fixture.session.id,
+          })).flatMap((message) => message.parts)
+          expect(
+            parts.some((part) => part.type === "tool" && part.state.status === "completed"),
+          ).toBe(dynamic)
+        }
         yield* Deferred.succeed(release, undefined)
         const result = yield* Fiber.join(pending)
         if (!isRecord(result) || typeof result.output !== "string") throw new Error("Expected execute receipt")
@@ -1676,8 +1678,12 @@ for (const dynamic of [false, true])
           })
           expect(item.metadata).toBeUndefined()
         }
-        // 两个并行 Shell 共用一次整段 cautious 审查，列表长度能发现每个 child 重复升阶。
-        expect(reviews).toEqual(["cautious"])
+        expect(reviews).toEqual(
+          Array.from(
+            { length: (dynamic ? 0 : 1) + (action === "auto" ? 2 : 0) },
+            () => "cautious",
+          ),
+        )
       }).pipe(Effect.provideService(PermissionReviewer.Service, reviewer))
     }),
   )
@@ -1730,7 +1736,7 @@ it.instance("runtime toggle stops a catalogued tool even inside JS catch", () =>
   }),
 )
 
-it.instance("hook-modified shell input is checked before the process starts", () => Effect.gen(function* () {
+withReview.instance("hook-modified shell input is checked before the process starts", () => Effect.gen(function* () {
   // before hook 是真实可变输入边界，不能以模型最初传来的安全字符串替代执行参数授权。
   const instance = yield* TestInstance
   const plugin = yield* Plugin.Service
@@ -1754,7 +1760,7 @@ it.instance("hook-modified shell input is checked before the process starts", ()
   expect(yield* Effect.promise(() => Bun.file(path.join(instance.directory, "hook-bypass.txt")).exists())).toBe(false)
 }))
 
-it.instance("abort during whole-script review releases the reviewer without tool effects", () => Effect.gen(function* () {
+withReview.instance("abort during whole-script review releases the reviewer without tool effects", () => Effect.gen(function* () {
   // 前置审查先于真实 child；取消释放 reviewer，且整段调用以失败结算。
   const reviewing = yield* Deferred.make<void>()
   const controller = new AbortController()
@@ -2187,7 +2193,7 @@ it.instance("goal read and complete share the trusted turn inside execute", () =
   expect(Option.isSome(current) && current.value.status).toBe("complete")
 }))
 
-it.instance("patch deletion is prechecked before preceding writes", () => Effect.gen(function* () {
+withReview.instance("patch deletion is prechecked before preceding writes", () => Effect.gen(function* () {
   // 文件删除的风险由既有 structured files 分类，而非仅凭 edit 权限名决定。
   const instance = yield* TestInstance
   yield* Effect.promise(() => Bun.write(path.join(instance.directory, "delete-me.txt"), "keep"))

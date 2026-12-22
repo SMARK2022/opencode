@@ -395,14 +395,7 @@ const layer = Layer.effect(
         // 复用已有锁形成暂停边界；不为扩展构造一个参数缺失的替代权限请求。
         // 锁只覆盖审查边界；离开ready后仍由原执行器并行运行工具，而非串行化整段脚本。
         ready: () => gate.withPermits(1)(Effect.suspend(() => stopped ? Effect.interrupt : Effect.void)),
-        ask: (request) => Effect.gen(function* () {
-          // 实际 request 使用宿主读取的最新 ruleset，父批准只满足 AUTO 的风险门槛。
-          const matched = yield* matchRequest(request)
-          // auto 叶子只审查 autoPatterns；静态 allow 的 ENV 不得混入另一资源的自动审查。
-          yield* check(matched.needsAuto ? { ...request, patterns: matched.autoPatterns } : request, matched.needsAuto)
-          // 叶子 ask 使用最终参数和 child 身份，父 AUTO 批准不代替用户明确要求的询问。
-          if (matched.needsAsk) yield* requestUser(request)
-        }).pipe(Effect.catchCause(terminal)),
+        ask: (request) => ask(request).pipe(Effect.catchCause(terminal)),
       }
     })
 
