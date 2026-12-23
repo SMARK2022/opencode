@@ -621,7 +621,7 @@ describe("permission reviewer service", () => {
 
   // #531 regression：已 structured 的 running input 在 merge autoReview 时不得被 { raw } 覆盖。
   // 该序在旧代码上常已绿，仍锁定 INV-02，防止选择逻辑回退。
-  evidence.instance("keeps structured running input when merging autoReview status", () =>
+  evidence.instance("review keeps the tool title and structured running input", () =>
     Effect.gen(function* () {
       const fixture = yield* parentToolPartReviewFixture(parentToolPartSeedMessage("call_structured_keep", "running", "git push origin dev"))
       yield* PermissionReviewer.Service.use(reviewer => reviewer.review({
@@ -639,6 +639,7 @@ describe("permission reviewer service", () => {
       expect((part.state.input as { command?: string }).command).toBe("git push origin dev")
       expect((part.state.input as { description?: string }).description).toBe("Push branch")
       expect(part.state.metadata?.autoReview?.status).toBe("allowed")
+      expect(part.state.title).toBe("Push branch")
     }),
   )
 })
@@ -1552,18 +1553,18 @@ function reviewerClosureFixture(block: "pending" | "completed" | "drain") {
 // #531：种子消息构造——messages mock 的返回形状与生产 session.messages 一致（info+parts），
 // info 只需满足 updateToolAutoReview 的 m.info.id 匹配，最小对象即可。
 function parentToolPartSeedMessage(callID: string, status: "pending" | "running", command: string) {
-  const seedPart = {
+  const seedPart: MessageV2.ToolPart = {
     id: PartID.make("prt_tool_seed"),
     sessionID: SessionID.make("session_parent_tool"),
-    messageID: "msg_tool_seed",
+    messageID: MessageID.make("msg_tool_seed"),
     type: "tool",
     callID,
     tool: "bash",
     state:
       status === "pending"
         ? { status, input: {}, raw: JSON.stringify({ command, description: "Read key" }) }
-        : { status, input: { command, description: "Push branch" }, time: { start: 1 } },
-  } as MessageV2.ToolPart
+        : { status, title: "Push branch", input: { command, description: "Push branch" }, time: { start: 1 } },
+  }
   return {
     info: { id: "msg_tool_seed", sessionID: seedPart.sessionID, role: "assistant", time: { created: 1 } },
     parts: [seedPart],

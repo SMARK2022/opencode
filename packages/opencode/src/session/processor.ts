@@ -87,7 +87,7 @@ export function stripToolTruthMetadata(metadata: Record<string, unknown> | undef
 export function interruptedToolMetadata(metadata: Record<string, unknown> | undefined, elapsedMs?: number): Record<string, unknown> {
   const base = metadata ?? {}
   const autoReview = base.autoReview
-  const result: Record<string, unknown> = isRecord(autoReview)
+  const result: Record<string, unknown> = isRecord(autoReview) && autoReview.status === "reviewing"
     ? { ...base, interrupted: true, autoReview: { ...autoReview, status: "aborted", error: TOOL_ABORTED_ERROR } }
     : { ...base, interrupted: true }
   if (typeof elapsedMs === "number" && Number.isFinite(elapsedMs) && elapsedMs >= 0) {
@@ -142,6 +142,7 @@ export const ownAssistant = Effect.fnUntraced(function* (input: { sessionID: Ses
 })
 
 export interface Handle {
+  readonly toolDisplay?: Session.ToolDisplay
   readonly message: SessionV1.Assistant
   readonly runChild: <A extends Tool.ExecuteResult>(
     input: { parentCallID: string; callID: string; tool: string; input: Record<string, unknown> },
@@ -178,6 +179,7 @@ export interface Interface {
 }
 
 type ToolCall = {
+  live?: SessionV1.ToolStateRunning
   partID: SessionV1.ToolPart["id"]
   messageID: SessionV1.ToolPart["messageID"]
   sessionID: SessionV1.ToolPart["sessionID"]
@@ -264,6 +266,13 @@ const layer = Layer.effect(
       let outputLimitRetried = false
       // 三条终态写共享许可；只串行读写，不在其中等待工具完成信号。
       const toolPermit = Semaphore.makeUnsafe(1)
+      const toolFrame = (current: SessionV1.ToolPart, next: SessionV1.ToolPart, live = false) => {
+        const call = ctx.toolcalls[current.callID]
+        if (call) call.live = live && next.state.status === "running" ? next.state : undefined
+        const review = current.state.status === "running" ? current.state.metadata?.autoReview : undefined
+        if (!review || next.state.status === "pending") return next
+        return { ...next, state: { ...next.state, metadata: { ...next.state.metadata, autoReview: review } } }
+      }
       // 并发副作用工具共享同一基线及失败；等待者取消不能让另一工具绕过捕获。
       // 基线在真实执行前建立，不能依赖稍后才到达的provider step事件。
       const captureToolSnapshot = yield* Effect.cached(
@@ -381,11 +390,12 @@ const layer = Layer.effect(
             const current = match ? match.part : initialToolPart(target)
             if (!current) return undefined
             const next = update(current)
-            const marked =
+            const candidate =
               worktree === "none" || next.metadata?.worktree === worktree
                 ? next
                 : { ...next, metadata: { ...next.metadata, worktree } }
-            if (match && unchangedTool(current, marked, typeof target !== "string")) return current
+            if (match && unchangedTool(current, candidate, typeof target !== "string")) return current
+            const marked = toolFrame(current, candidate, delivery === "ephemeral")
             if (delivery === "ephemeral") {
               yield* session.publishPartProgress(marked)
               return marked
@@ -466,7 +476,7 @@ const layer = Layer.effect(
         }
         // direct completion也在既有permit内准备；普通事件复用已准备snapshot及Read预算。
         const result = prepared ? output : yield* prepareToolOutput(output, match.part.tool)
-        yield* session.updatePart({
+        yield* session.updatePart(toolFrame(match.part, {
           ...match.part,
           state: {
             status: "completed",
@@ -477,19 +487,12 @@ const layer = Layer.effect(
               result.metadata as Record<string, unknown> | undefined,
             ),
             output: result.output,
-            // #209：auto-review 注解在 running 状态附加——completion 替换 metadata 时保留 autoReview 信封
-            // #514：strip 真值临时字段（_formattedContent/_syncInput），避免进持久化 metadata
-            metadata: (() => {
-              const rest = stripToolTruthMetadata(result.metadata as Record<string, unknown> | undefined)
-              return match.part.state.metadata?.autoReview
-                ? { ...rest, autoReview: match.part.state.metadata.autoReview }
-                : rest
-            })(),
+            metadata: stripToolTruthMetadata(result.metadata),
             title: result.title,
             time: { start: match.part.state.time.start, end: Date.now() },
             attachments: result.attachments,
           },
-        })
+        }))
         yield* settleToolCall(toolCallID)
       }, toolPermit.withPermits(1))
 
@@ -1323,6 +1326,10 @@ const layer = Layer.effect(
       return {
         get message() {
           return ctx.assistantMessage
+        },
+        toolDisplay: {
+          permit: toolPermit,
+          current: (id, part) => ctx.toolcalls[id]?.partID === part ? ctx.toolcalls[id].live : undefined,
         },
         updateToolCall,
         completeToolCall,

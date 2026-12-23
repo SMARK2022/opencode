@@ -11,7 +11,7 @@ import { Plugin } from "@/plugin"
 import { buildBaseProviderMap, isOpenaiOauthProvider } from "@/provider/alias"
 import { SessionRetry } from "@/session/retry"
 import { and, eq, inArray, sql } from "drizzle-orm"
-import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { Database } from "@opencode-ai/core/database/database"
 
 import { MessageID, PartID, SessionID } from "@/session/schema"
@@ -177,7 +177,8 @@ export const layer = Layer.effect(
           // 请求options与持久化审计名称使用同一次档位选择。
           const effortVariant = resolveReviewerVariant(model, autoReview?.effort)
           // #209：标记工具状态为 reviewing 并附带 reviewer 子会话 ID——UI 可导航到 reviewer 子会话查看完整推理
-          yield* markToolReviewing(input, reviewerSession?.id)
+          const reviewerSessionID = reviewerSession?.id
+          yield* markToolReview(input, reviewerSessionID)
           const tenantPolicy = yield* loadTenantPolicy(autoReview)
           // 快照定位与120条近期窗口独立取证，保留既有best-effort合同。
           // 调用点提供捕获的Database，不把数据依赖泄漏到review公开接口。
@@ -261,9 +262,7 @@ export const layer = Layer.effect(
               isReviewerError(error) ? error : new ReviewerRunError({ reason: errorMessage(error) }),
             ),
           )
-          // #209：标记工具审查结果——allowed/denied 状态和 reviewer 评估详情写入工具 metadata 供 UI 渲染
-// #227：markToolReviewed 把 outcome 写回工具 metadata——UI 无需重查 reviewer 子会话
-          yield* markToolReviewed(input, assessment)
+          yield* markToolReview(input, reviewerSessionID, assessment)
 
           return {
             action: assessment.outcome,
@@ -306,7 +305,7 @@ export const layer = Layer.effect(
           // 不是 failure）；onInterrupt 作为 processor.interruptedToolMetadata 的补充，
           // 覆盖 processor 清理未触达的边界（stuck reviewing 案例）。
           Effect.onInterrupt(() =>
-            markToolReviewFailed(input, "aborted", "reviewer interrupted").pipe(
+            markToolReviewFailed(input, "aborted", TOOL_ABORTED_ERROR).pipe(
               Effect.catch(() => Effect.void),
               Effect.catchDefect(() => Effect.void),
             ),
@@ -988,19 +987,16 @@ export const layer = Layer.effect(
       )
     }
 
-    // #209：标记工具状态为 reviewing——附带 reviewer 子会话 ID 供 UI 导航
-    function markToolReviewing(input: PermissionAuto.ReviewInput, reviewerSessionID: SessionID | undefined) {
-// #227：reviewing 状态附带 reviewer 子会话 ID——UI 可跳转查看审查过程
-      return updateToolAutoReview(input, {
+    function markToolReview(
+      input: PermissionAuto.ReviewInput,
+      reviewerSessionID: SessionID | undefined,
+      assessment?: Schema.Schema.Type<typeof Assessment>,
+    ) {
+      if (!assessment) return Session.annotateTool(session, database, input, {
         status: "reviewing",
         ...(reviewerSessionID ? { sessionID: reviewerSessionID } : {}),
       })
-    }
-
-    // #209：标记工具审查完成——allowed/denied 状态和 reviewer 评估详情
-    function markToolReviewed(input: PermissionAuto.ReviewInput, assessment: Schema.Schema.Type<typeof Assessment>) {
-// #227：allowed/denied 终结状态——result 附带完整评估供审计与 UI 展示
-      return updateToolAutoReview(input, {
+      return Session.annotateTool(session, database, input, {
         status: assessment.outcome === "allow" ? "allowed" : "denied",
         result: {
           risk_level: assessment.risk_level,
@@ -1009,86 +1005,14 @@ export const layer = Layer.effect(
         },
       })
     }
+
     // #209：标记工具审查失败——timed_out/failed/fallback_user 状态和错误原因
     function markToolReviewFailed(
       input: PermissionAuto.ReviewInput,
       status: "timed_out" | "failed" | "fallback_user" | "aborted",
       reason: string,
     ) {
-      return updateToolAutoReview(input, { status, error: reason })
-    }
-
-    // #209：统一更新工具 autoReview metadata——合并现有 metadata 与新 patch，保留 reviewID/precheck 等渐进字段
-    function updateToolAutoReview(
-      input: PermissionAuto.ReviewInput,
-      patch: {
-        status: "reviewing" | "allowed" | "denied" | "timed_out" | "failed" | "fallback_user" | "aborted"
-        sessionID?: SessionID
-        error?: string
-        result?: {
-          risk_level: Schema.Schema.Type<typeof Assessment>["risk_level"]
-          user_authorization: Schema.Schema.Type<typeof Assessment>["user_authorization"]
-          rationale: string
-        }
-      },
-    ) {
-      // 无工具绑定时不写UI标记；捕获绑定以保持异步闭包内的类型收窄。
-      const sessionID = input.sessionID
-      const tool = input.tool
-      if (!sessionID || !tool) return Effect.void
-      return Effect.gen(function* () {
-        const part = yield* Database.withSync(database, (db) => {
-          const row = db.select({ part: PartTable }).from(PartTable)
-            .innerJoin(MessageTable, and(eq(MessageTable.id, PartTable.message_id), eq(MessageTable.session_id, PartTable.session_id)))
-            .where(and(eq(PartTable.session_id, SessionID.make(sessionID)), eq(PartTable.message_id, MessageID.make(tool.messageID)),
-              sql`json_extract(${PartTable.data}, '$.type') = 'tool' AND json_extract(${PartTable.data}, '$.callID') = ${tool.callID}`,
-              sql`json_extract(${PartTable.data}, '$.hidden') IS NULL AND json_extract(${MessageTable.data}, '$.hidden') IS NULL`,
-            )).orderBy(PartTable.id).limit(1).get()?.part
-          // 先取首个匹配再判终态；开放 Tool 保持热态，不解码同消息的冷历史。
-          if (!row || row.data.type !== "tool" || (row.data.state.status !== "pending" && row.data.state.status !== "running")) return
-          return MessageV2.decodePartRow(db, row)
-        })
-        if (!part || part.type !== "tool" || (part.state.status !== "pending" && part.state.status !== "running")) return
-        // #209：保留现有 autoReview metadata——reviewing → allowed/denied 渐进更新不覆盖已写入的 reviewID/precheck
-        const metadata = part.state.status === "running" ? (part.state.metadata ?? {}) : {}
-        const current =
-          metadata?.autoReview && typeof metadata.autoReview === "object" && !Array.isArray(metadata.autoReview)
-            ? metadata.autoReview
-            : {}
-        // onInterrupt 可能在 handleReviewerFailure 写入终态后延迟触发；
-        // "aborted" 不应覆盖更具体的终态（timed_out/failed/fallback_user/allowed/denied）。
-        if (patch.status === "aborted" && current.status && current.status !== "reviewing") return
-        // #531 审核展示写只做一次：优先保留已结构化 input，其次用 ask metadata 中已固定的
-        // command（Shell 在 Permission.ask 时已写入），避免 pending 仍写成 { raw }
-        // 导致 TUI 整段 reviewing 窗显示 Writing command...。
-        const toolInput = reviewDisplayToolInput(part, input.metadata)
-        yield* session.updatePart({
-          ...part,
-          state: {
-            status: "running",
-            input: toolInput,
-            // #209：title 随状态变化——reviewing 显示 precheck level，其余显示具体状态供 UI 区分
-            title:
-              patch.status === "reviewing" ? `Auto review: ${input.precheck.level}` : `Auto review: ${patch.status}`,
-            metadata: {
-              ...metadata,
-              // #208：metadata 小而稳定——客户端可展示 precheck 交接而不渲染隐藏 reviewer prompt
-              autoReview: {
-                ...current,
-                reviewID: input.reviewID,
-                precheck: input.precheck,
-                ...patch,
-              },
-            },
-            time: { start: part.state.status === "running" ? part.state.time.start : Date.now() },
-          },
-        } satisfies ToolPart)
-      }).pipe(
-        // #208：review 展示是 best-effort——过期工具引用不应将有效 reviewer 决策转为 fail-closed deny
-        Effect.catch(() => Effect.void),
-        // #264：显示路径 defect 也应被捕获——避免 UI 更新失败降级有效 reviewer 决策
-        Effect.catchDefect(() => Effect.void),
-      )
+      return Session.annotateTool(session, database, input, { status, error: reason })
     }
   }),
 ).pipe(Layer.provide(MessageV2.evidenceReaderLayer))
@@ -1361,39 +1285,6 @@ function recordJsonFallbackDecision(
       },
     } satisfies ToolPart)
   })
-}
-
-// #531：仅 { raw } 是历史 pending 提升形状；任意其它自有键表示已有结构化工具参数。
-// 不得把空 {} 当成 structured，否则会挡住 metadata.command 回填。
-// 判定只看自有键形状，不解析 raw JSON，避免第二套参数源。
-// 与 TUI equal-v0 enrich 共用同一 raw-only 语义，防止 durable/live 对“有无 command”判断分叉。
-function isRawOnlyToolInput(input: Record<string, unknown>) {
-  const keys = Object.keys(input)
-  return keys.length === 1 && keys[0] === "raw" && typeof input.raw === "string"
-}
-
-// #531：structured = 非空且非 raw-only；tool-call 写入的 command/filePath 等均属此类。
-// 空对象不算 structured：pending 初值 {} 必须继续落到 metadata.command 分支。
-function isStructuredToolInput(input: Record<string, unknown>) {
-  return Object.keys(input).length > 0 && !isRawOnlyToolInput(input)
-}
-
-// #531：审核展示用 input 的唯一决策函数：一次选择、一次写入。
-// 优先级：已有 structured → ask metadata.command → pending.raw → 原值。
-// 该顺序保证“参数已固定仍 Writing command...”在 pending-at-review 路径上可被单一 owner 修复。
-function reviewDisplayToolInput(part: ToolPart, askMetadata: Readonly<Record<string, unknown>>) {
-  const current = part.state.input as Record<string, unknown>
-  // tool-call 已写入的 structured input 优先，禁止用 { raw } 覆盖（INV-02）。
-  if (isStructuredToolInput(current)) return current
-  // Shell ask 在 Permission.ask 时已把固定 command 写入 metadata；pending 提升不得
-  // 只写 { raw }，否则 TUI 在 reviewing 窗缺少 input.command 会显示 Writing command...
-  // 单次 write 即完成：metadata.command 在 selection 时已可用，不做第二成功写。
-  // description 不在 Shell ask metadata 合同内，不在此伪造。
-  const command = askMetadata.command
-  if (typeof command === "string" && command.length > 0) return { command }
-  // 无 command 证据时的窄 residual：仅 pending 才允许 raw 形状展示。
-  if (part.state.status === "pending") return { raw: part.state.raw }
-  return current
 }
 
 // #198：node deps 包含 Config/Provider/Session——reviewer layer yield 三个 service，Session 不导入 Permission 故无循环依赖

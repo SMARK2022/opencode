@@ -91,7 +91,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
   model: Provider.Model
   session: Session.Info
-  processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall" | "runChild">
+  processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall" | "runChild" | "toolDisplay">
   userTools?: Record<string, boolean>
   bypassAgentCheck: boolean
   messages: SessionV1.WithParts[]
@@ -109,6 +109,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const run = yield* EffectBridge.make()
   const plugin = yield* Plugin.Service
   const permission = yield* Permission.Service
+  const withDisplay = Effect.provideService(Session.ToolDisplay, input.processor.toolDisplay)
   // 注册表拥有配置读取，两处工具面使用同一模式，不从权限结果反推。
   const registry = yield* ToolRegistry.Service
   const mode = yield* registry.codemode()
@@ -148,15 +149,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     metadata: (val) =>
       input.processor.updateToolCall(options.toolCallId, (match) => {
         if (!["running", "pending"].includes(match.state.status)) return match
-        // #214：工具 metadata 回调替换实时进度数据（如 shell 输出预览）
-        // #214：仅保留 permission-review 包络——它由 PermissionReviewer 拥有，链接父工具到隐藏子会话
-        // #214：shell/edit/write 进度更新不得丢弃 autoReview 审查状态
-        const autoReview = match.state.status === "running" ? match.state.metadata?.autoReview : undefined
         return {
           ...match,
           state: {
             title: val.title,
-            metadata: autoReview ? { ...(val.metadata ?? {}), autoReview } : val.metadata,
+            metadata: val.metadata,
             status: "running",
             input: args,
             time: match.state.status === "running" ? match.state.time : { start: Date.now() },
@@ -176,7 +173,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           ruleset: Permission.merge(input.agent.permission, latest.permission ?? []),
         })
         // #216：权限询问与 abort 信号竞速——cancel 时不再阻塞在 permission.ask 而是立即失败
-        .pipe(Effect.raceFirst(waitForAbort(options.abortSignal)))
+        .pipe(withDisplay, Effect.raceFirst(waitForAbort(options.abortSignal)))
     // 仅嵌套Execute审批暂停脚本预算，直接工具继续原调用方式。
     }).pipe((effect) => execution ? execution.pause(effect) : effect, Effect.orDie),
   })
@@ -231,7 +228,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
                     sessionID: input.session.id, tool: { messageID: ctx.messageID, callID: options.toolCallId },
                     code, calls, ruleset: Permission.merge(input.agent.permission, current.permission),
                     agent: input.agent.name, stop: (reason) => controller.abort(reason),
-                  })
+                  }).pipe(withDisplay)
                 }).pipe(Effect.orDie),
                 invoke: (id, raw) => Effect.gen(function* () {
                   if (signal.aborted) return yield* Effect.interrupt

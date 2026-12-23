@@ -45,7 +45,8 @@ import type { Provider } from "@/provider/provider"
 import { Global } from "@opencode-ai/core/global"
 import { SessionPath } from "@opencode-ai/core/session/path"
 // #132：Windows 全局 path 规范化
-import { Effect, Layer, Option, Context, Schema, Types } from "effect"
+import { Effect, Layer, Option, Context, Schema, Types, Semaphore } from "effect"
+import type { PermissionAuto } from "@opencode-ai/core/permission/auto"
 import { NonNegativeInt, optional } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -380,6 +381,59 @@ export class BusyError extends Schema.TaggedErrorClass<BusyError>()("SessionBusy
 }) {}
 
 export type NotFound = NotFoundError
+
+export type ToolDisplay = {
+  permit: Semaphore.Semaphore
+  current: (id: string, part: PartID) => SessionV1.ToolStateRunning | undefined
+}
+export const ToolDisplay = Context.Reference<ToolDisplay | undefined>("~opencode/ToolDisplay", { defaultValue: () => undefined })
+
+export const annotateTool = Effect.fn("Session.annotateTool")(function* (
+  session: Interface, database: Database.Interface, input: PermissionAuto.ReviewInput,
+  patch: {
+    status: "reviewing" | "allowed" | "denied" | "timed_out" | "failed" | "fallback_user" | "aborted"
+    sessionID?: SessionID
+    result?: { risk_level: string; user_authorization: string; rationale: string }
+    error?: string
+  },
+) {
+  const { sessionID, tool, reviewID, precheck } = input
+  if (!sessionID || !tool) return undefined
+  const display = yield* ToolDisplay
+  const write = Database.withSync(database, (db) => {
+    const row = db.select({ part: PartTable }).from(PartTable)
+      .innerJoin(MessageTable, and(eq(MessageTable.id, PartTable.message_id), eq(MessageTable.session_id, PartTable.session_id)))
+      .where(and(eq(PartTable.session_id, SessionID.make(sessionID)), eq(PartTable.message_id, MessageID.make(tool.messageID)),
+        sql`json_extract(${PartTable.data}, '$.type') = 'tool' AND json_extract(${PartTable.data}, '$.callID') = ${tool.callID}`,
+        sql`json_extract(${PartTable.data}, '$.hidden') IS NULL AND json_extract(${MessageTable.data}, '$.hidden') IS NULL`,
+      )).orderBy(PartTable.id).limit(1).get()?.part
+    if (!row || row.data.type !== "tool" || !["pending", "running"].includes(row.data.state.status)) return undefined
+    return MessageV2.decodePartRow(db, row)
+  }).pipe(
+    Effect.map(part => {
+      if (part?.type !== "tool" || (part.state.status !== "running" && part.state.status !== "pending")) return undefined
+      // 临时进度只广播，持久化的工具快照可能还没有这一帧。
+      const previous = part.state.status === "running" ? part.state.metadata?.autoReview : undefined
+      return { part, state: display?.current(tool.callID, part.id) ?? part.state, previous }
+    }),
+    Effect.flatMap(frame => {
+      if (!frame) return Effect.void
+      const { part, state, previous } = frame
+      if (patch.status === "aborted" && previous?.status && previous.status !== "reviewing") return Effect.void
+      const running = state.status === "running" ? state : { input: { raw: state.raw }, metadata: {}, time: { start: Date.now() } }
+      const structured = Object.keys(state.input).some(key => key !== "raw" || typeof state.input.raw !== "string")
+      const command = input.metadata.command
+      const args = structured ? state.input : typeof command === "string" && command ? { command } : running.input
+      return session.updatePart({ ...part, state: {
+        ...running, status: "running", input: args,
+        metadata: { ...running.metadata, autoReview: { ...previous, reviewID, precheck, ...patch } },
+      } }).pipe(Effect.asVoid)
+    }),
+  )
+  const result = yield* Effect.exit(display ? display.permit.withPermits(1)(write) : write)
+  if (result._tag === "Failure") yield* Effect.logWarning("Failed to publish review annotation")
+  return result
+})
 
 export interface Interface {
   readonly list: (input?: ListInput) => Effect.Effect<Info[]>

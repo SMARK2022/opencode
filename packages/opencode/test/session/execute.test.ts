@@ -41,6 +41,11 @@ import { LLM } from "@/session/llm"
 import { LLMEvent } from "@opencode-ai/llm"
 import { MessageV2 } from "@/session/message-v2"
 import { PermissionReviewer } from "@/permission/reviewer/service"
+import { createOpenAI } from "@ai-sdk/openai"
+import { Auth } from "@/auth"
+import { Database } from "@opencode-ai/core/database/database"
+import { GlobalBus } from "@/bus/global"
+import { TestLLMServer } from "../lib/llm-server"
 import { Question } from "@/question"
 import { SessionSummary } from "@/session/summary"
 import { SessionRevert } from "@/session/revert"
@@ -56,10 +61,14 @@ const provider = ProviderTest.fake()
 // 使用本机真实方言，避免测试命令与 Shell 分类器观察到两种不同语言。
 const shell = process.platform === "win32" ? Bun.which("pwsh") ?? Bun.which("powershell") : Bun.which("bash")
 // 空 MCP 是产品入口的原始缺口，测试必须通过正常目录找到 execute。
-const layer = (flags: Partial<RuntimeFlags.Info> = {}, http?: HttpClient.HttpClient, codemode?: ConfigV1.Info["codemode"], env: Record<string, string | undefined> = {}, permission: ConfigV1.Info["permission"] = { "*": "allow" }) =>
+const layer = (flags: Partial<RuntimeFlags.Info> = {}, http?: HttpClient.HttpClient, codemode?: ConfigV1.Info["codemode"], env: Record<string, string | undefined> = {}, permission: ConfigV1.Info["permission"] = { "*": "allow" },
+  echo?: { live: Deferred.Deferred<MessageV2.ToolPart>; registered: Deferred.Deferred<void> },
+) =>
   LayerNode.compile(
     LayerNode.group([
       ToolRegistry.node,
+      Config.node,
+      Database.node,
       FSUtil.node,
       Agent.node,
       Session.node,
@@ -118,6 +127,19 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}, http?: HttpClient.HttpCli
                     code,
                     ...(input.system[1] ? { timeout: Number(input.system[1]) } : {}),
                     ...(input.system[2] !== undefined ? { environmentID: input.system[2] } : {}),
+                  }
+                  if (echo) {
+                    // SDK 的执行入口先登记调用；流中的同一声明可能在实时进度之后才到达。
+                    const job = yield* Effect.promise(() => Promise.resolve(execute(args, {
+                      toolCallId: "execute-stream", abortSignal: controller.signal, messages: input.messages,
+                    }))).pipe(Effect.forkScoped)
+                    const call = LLMEvent.toolCall({ id: "execute-stream", name, input: args })
+                    return Stream.concat(
+                      Stream.fromEffect(awaitWithTimeout(Deferred.await(echo.live), "missing live frame before echo").pipe(Effect.as(call))),
+                      Stream.fromEffect(Deferred.succeed(echo.registered, undefined).pipe(
+                        Effect.andThen(Fiber.join(job)), Effect.as(LLMEvent.finish({ reason: "stop" })),
+                      )),
+                    )
                   }
                   // 同一模型轮次并发发出两个真实调用，不在夹具中模拟取消、结算或持久化。
                   if (input.system[4] === "mixed") {
@@ -1057,6 +1079,102 @@ const resolveMcp = Effect.fn("TestExecute.resolveMcp")(function* (serverName = "
   // 模拟连接目录更新，只控制外部 discovery；接纳和拒绝仍走真实 Host。
   return { ...fixture, removeTools: Effect.sync(() => { for (const key of Object.keys(entries)) delete entries[key] }) }
 })
+
+for (const mode of ["off", "on", "echo", "cancel"] as const) {
+  const enabled = mode !== "off"
+  const echo = mode === "echo" ? { live: Deferred.makeUnsafe<MessageV2.ToolPart>(), registered: Deferred.makeUnsafe<void>() } : undefined
+  const display = testEffect(Layer.mergeAll(TestLLMServer.layer, layer({}, undefined, undefined, {}, {
+    "*": "allow", webfetch: enabled ? "auto" : "allow", approvals_reviewer: enabled ? "auto_review" : "user",
+    auto_review: { strict: enabled, model: `${provider.model.providerID}/${provider.model.id}` },
+  }, echo)))
+  const name = mode === "cancel" ? "cancel after review keeps the decision" : `review keeps live progress (${mode})`
+  display.instance(name, () => Effect.gen(function* () {
+    const llm = yield* TestLLMServer
+    const decision = { outcome: "allow", risk_level: "low", user_authorization: "high", rationale: "local fixture" }
+    yield* llm.tool("permission_review_decision", decision)
+    yield* llm.tool("permission_review_decision", decision)
+    const real = yield* PermissionReviewer.Service.pipe(Effect.provide(PermissionReviewer.layer.pipe(
+      Layer.provide(ProviderTest.fake({
+        getLanguage: () => Effect.succeed(createOpenAI({ baseURL: llm.url, apiKey: "fixture" }).responses(provider.model.id)),
+      }).layer),
+      Layer.provide(Layer.mock(Auth.Service)({ get: () => Effect.succeed(undefined) })),
+    )))
+    const live = echo?.live ?? (yield* Deferred.make<MessageV2.ToolPart>())
+    const updates: MessageV2.ToolPart[] = []
+    let reviewID: string | undefined
+    const fixture = yield* resolveTools().pipe(Effect.provideService(PermissionReviewer.Service, {
+      review: (request) => Effect.gen(function* () {
+        if (request.permission === "webfetch") {
+          reviewID = request.reviewID
+          yield* awaitWithTimeout(Deferred.await(live), "missing three calls before webfetch review")
+          if (echo) yield* awaitWithTimeout(Deferred.await(echo.registered), "tool declaration did not arrive")
+        }
+        return yield* real.review(request)
+      }),
+    }))
+    const observe = (event: { payload?: { type: string; properties?: { part?: MessageV2.Part } } }) => {
+      const part = event.payload?.properties?.part
+      if (part?.type !== "tool" || part.sessionID !== fixture.session.id || part.callID !== "execute-stream") return
+      if (part.state.status !== "running") return
+      if (event.payload?.type === "message.part.progress" && part.state.metadata?.toolCalls?.length === 3)
+        Deferred.doneUnsafe(live, Effect.succeed(part))
+      if (event.payload?.type === "message.part.updated" && reviewID && part.state.metadata?.autoReview?.reviewID === reviewID)
+        updates.push(part)
+    }
+    GlobalBus.on("event", observe)
+    yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", observe)))
+    const release = Promise.withResolvers<void>()
+    const requested = yield* Deferred.make<void>()
+    const server = yield* Effect.acquireRelease(Effect.sync(() => Bun.serve({
+      hostname: "127.0.0.1", port: 0, fetch: async () => {
+        Deferred.doneUnsafe(requested, Effect.void)
+        await release.promise
+        return new Response("ok")
+      },
+    })), (server) => Effect.promise(async () => {
+      release.resolve()
+      await server.stop(true)
+    }))
+    const code = `await tools.$opencode.glob({pattern:"*.ts"}); await tools.$opencode.glob({pattern:"*.md"}); await fetch("${server.url}");`
+    const run = yield* fixture.processor.process({
+      user: fixture.user, sessionID: fixture.session.id, model: provider.model, agent: fixture.agent,
+      system: [code], messages: [], tools: fixture.tools,
+    }).pipe(Effect.forkScoped)
+    yield* awaitWithTimeout(Deferred.await(requested), "review did not allow local HTTP", "8 seconds")
+    const progress = yield* awaitWithTimeout(Deferred.await(live), "expected live progress")
+    if (progress.state.status !== "running") throw new Error("Expected running Execute")
+    const state = progress.state
+    const calls = state.metadata?.toolCalls
+    expect(calls).toMatchObject([
+      { tool: "$opencode.glob", status: "completed" },
+      { tool: "$opencode.glob", status: "completed" },
+      { tool: "$codemode.fetch", status: "running" },
+    ])
+    if (mode === "cancel") {
+      yield* awaitWithTimeout(Fiber.interrupt(run), "approved Execute did not stop")
+      const parent = yield* fixture.sessions.getPart({
+        sessionID: fixture.session.id, messageID: progress.messageID, partID: progress.id,
+      })
+      expect(parent).toMatchObject({ state: { status: "error", metadata: { autoReview: {
+        status: "allowed", reviewID, sessionID: expect.any(String),
+        result: { risk_level: "low", user_authorization: "high", rationale: "local fixture" },
+      } } } })
+      return
+    }
+    if (enabled) {
+      yield* pollWithTimeout(Effect.sync(() => updates.some(p => p.state.status === "running" &&
+        p.state.metadata?.autoReview?.status === "allowed") || undefined), "missing allowed review")
+      for (const status of ["reviewing", "allowed"]) {
+        const frame = updates.find(p => p.state.status === "running" && p.state.metadata?.autoReview?.status === status)
+        expect(frame).toMatchObject({ id: progress.id, state: {
+          input: state.input, title: state.title, time: state.time, metadata: { toolCalls: calls },
+        } })
+      }
+    }
+    release.resolve()
+    yield* awaitWithTimeout(Fiber.join(run), "execute did not finish")
+  }), 20_000)
+}
 
 it.instance("execute fetch uses the host permission path and never sends its preflight requests", () => Effect.gen(function* () {
   const requests: string[] = []
