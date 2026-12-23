@@ -1,6 +1,6 @@
 diff --git a/dist/bounded.js b/dist/bounded.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..ea87d37978a71d4035748f5fa6cf64f85b090301
+index 0000000000000000000000000000000000000000..0cb3d86728d344d336c22f65bf163cbe15065513
 --- /dev/null
 +++ b/dist/bounded.js
 @@ -0,0 +1,177 @@
@@ -145,8 +145,8 @@ index 0000000000000000000000000000000000000000..ea87d37978a71d4035748f5fa6cf64f8
 +    const spans = title === null ? [] : layout.wrap(title).map(t => [[0, t, 'title']]);
 +    const tail = Math.max(...rows.map(row => cells(row.suffix)));
 +    const barWidth = Math.min(20, Math.max(3, Math.floor(layout.width / 3)), Math.max(1, layout.width - tail - 1));
-+    const labelWidth = Math.min(Math.max(...rows.map(row => layout.measure(row.label))), layout.width - barWidth - tail - 3);
-+    const x = labelWidth < 6 ? 0 : labelWidth + 2;
++    const labelWidth = layout.width - barWidth - tail - 3;
++    const x = labelWidth < 6 ? 0 : Math.min(labelWidth, Math.max(...rows.map(row => layout.measure(row.label)))) + 2;
 +    for (const row of rows) {
 +        const labels = layout.wrap(row.label, x ? labelWidth : layout.width);
 +        for (const line of labels) spans.push([[0, line]]);
@@ -559,7 +559,7 @@ index d77c1c03eb5173f62e9dbdfb06227ee9f58202c7..d44933edbaa81334d691a087d5c6f584
  //# sourceMappingURL=timeline.js.map
 diff --git a/dist/fit-graph.js b/dist/fit-graph.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..7d4ba2846cfd230b7a2ba6a98b79151e404ba736
+index 0000000000000000000000000000000000000000..40b53b896e7c7e737f03ce5261f0c4209b3e76f0
 --- /dev/null
 +++ b/dist/fit-graph.js
 @@ -0,0 +1,217 @@
@@ -709,29 +709,29 @@ index 0000000000000000000000000000000000000000..7d4ba2846cfd230b7a2ba6a98b79151e
 +}
 +
 +function stacked(graph, layout) {
-+    const ports = graph.nodes.map(() => []);
-+    const routes = graph.edges.map(edge => {
-+        const from = { label: caption(edge), head: edge.headFrom, group: edge.fromGroup };
-+        const to = { label: '', head: edge.headTo, group: edge.toGroup };
-+        ports[edge.from].push(from);
-+        ports[edge.to].push(to);
-+        return { edge, from, to };
++    const ports = graph.nodes.map(() => ({ side: [], label: '', arrow: '' })), ends = [];
++    let routes = graph.edges.toSorted((a, b) => Math.min(a.from, a.to) - Math.min(b.from, b.to)).map(edge => {
++        const free = ends.findIndex(last => last < Math.min(edge.from, edge.to));
++        const route = { edge, lane: free < 0 ? ends.length : free,
++            from: { label: caption(edge), head: edge.headFrom, group: edge.fromGroup }, to: { label: '', head: edge.headTo, group: edge.toGroup } };
++        ends[route.lane] = Math.max(edge.from, edge.to);
++        return route;
 +    });
-+    const ends = [];
-+    routes.sort((a, b) => Math.min(a.edge.from, a.edge.to) - Math.min(b.edge.from, b.edge.to));
-+    for (const route of routes) {
-+        const { from, to } = route.edge;
-+        const free = ends.findIndex(last => last < Math.min(from, to));
-+        route.lane = free < 0 ? ends.length : free;
-+        ends[route.lane] = Math.max(from, to);
-+    }
 +    const gutter = ends.length + 2;
 +    const available = layout.width - gutter;
-+    const labels = routes.map(r => r.from.label).filter(Boolean);
-+    const space = labels.length ? Math.max(graph.edgeMin + 2, Math.min(available - graph.nodeMin - 4,
-+        Math.floor(available / 2), Math.max(...labels.map(t => layout.measure(t))) + 2)) : 0;
-+    const x = gutter + space;
-+    const inner = layout.width - x - 4;
++    const labels = Math.max(0, ...routes.map(r => layout.measure(r.from.label)));
++    const space = labels ? Math.max(graph.edgeMin + 2, Math.min(available - graph.nodeMin - 4, Math.floor(available / 2), labels + 2)) : 0;
++    const x = gutter + space, inner = available - space - 4;
++    routes = routes.filter(({ edge, from, to }) => {
++        ports[edge.from].side.push(from);
++        if (graph.dir === 'down' && !graph.groups.length && !graph.nodes[edge.from].sections && Math.abs(edge.from - edge.to) === 1 &&
++            !ports[Math.min(edge.from, edge.to)].arrow && edge.line === 'solid' && from.head === 'none' && to.head === 'arrow' && !from.label.includes(layout.break) && cells(from.label) <= space) {
++            [ports[Math.min(edge.from, edge.to)].label, ports[Math.min(edge.from, edge.to)].arrow] = [from.label, edge.from < edge.to ? '▼' : '▲'];
++            return false;
++        }
++        ports[edge.to].side.push(to);
++        return true;
++    });
 +    if (inner < 2 || (space && space < 4)) return null;
 +    let y = 0;
 +    const boxes = graph.nodes.map((node, i) => {
@@ -741,7 +741,7 @@ index 0000000000000000000000000000000000000000..7d4ba2846cfd230b7a2ba6a98b79151e
 +            if (!labels.length) return;
 +            if (lines.length) lines.push('─'.repeat(inner));
 +            let row = lines.length;
-+            for (const port of ports[i]) {
++            for (const port of ports[i].side) {
 +                if (port.group !== group) continue;
 +                port.lines = port.label ? layout.wrap(port.label, space - 2) : [];
 +                row += port.lines.length;
@@ -759,12 +759,12 @@ index 0000000000000000000000000000000000000000..7d4ba2846cfd230b7a2ba6a98b79151e
 +    const w = 4 + Math.max(...boxes.map(b => Math.max(0, ...b.lines.map(cells))));
 +    if ((x + w) * y > MAX_CANVAS_CELLS) return null;
 +    const canvas = new Canvas(x + w, y - 1);
-+    for (const box of boxes) {
-+        canvas.curTag = box.node.classes?.join(' ');
-+        canvas.curHref = box.node.href;
-+        drawBox(canvas, { x, y: box.y, w, h: box.h }, box.lines, box.node.shape);
-+    }
-+    canvas.curTag = canvas.curHref = undefined;
++    boxes.forEach((box, i) => {
++        drawText(canvas, ports[i].label, x + (w >> 1) - 1 - cells(ports[i].label), box.y + box.h, 'edgeLabel');
++        drawText(canvas, ports[i].arrow, x + (w >> 1), box.y + box.h, 'edge');
++        drawBox(Object.assign(canvas, { curTag: box.node.classes?.join(' '), curHref: box.node.href }), { x, y: box.y, w, h: box.h }, box.lines, box.node.shape);
++        canvas.curTag = canvas.curHref = undefined;
++    });
 +    for (const { edge, lane, from, to } of routes) {
 +        canvas.curStyle = edge.line === 'dotted' ? STY_DOT : edge.line === 'thick' ? STY_THICK : STY_SOLID;
 +        canvas.segV(lane, from.y, to.y);
