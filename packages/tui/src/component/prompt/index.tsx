@@ -228,7 +228,11 @@ export function Prompt(props: PromptProps) {
   const editorContextLabelState = createMemo(() => editor.labelState())
   const [auto, setAuto] = createSignal<AutocompleteRef>()
   const workspace = usePromptWorkspace(props.sessionID)
-  const move = usePromptMove({ projectID: project.project, sessionID: () => props.sessionID })
+  const move = usePromptMove({
+    projectID: () => (props.sessionID ? sync.session.get(props.sessionID)?.projectID : undefined) ?? project.project(),
+    directory: () => location()?.directory ?? sdk.directory,
+    sessionID: () => props.sessionID,
+  })
   const [cursorVersion, setCursorVersion] = createSignal(0)
   const currentProviderLabel = createMemo(() => local.model.parsed().provider)
   const hasRightContent = createMemo(() => Boolean(props.right))
@@ -636,6 +640,16 @@ export function Prompt(props: PromptProps) {
         slashName: "warp",
         run: () => {
           workspace.open()
+        },
+      },
+      {
+        title: "Change working directory",
+        name: "session.cd",
+        category: "Session",
+        slashName: "cd",
+        run: () => {
+          dialog.clear()
+          ref.set({ input: "/cd ", parts: [] })
         },
       },
       {
@@ -1127,10 +1141,16 @@ export function Prompt(props: PromptProps) {
     if (workspace.creating() || move.creating()) return false
     if (auto()?.visible) return false
     if (!store.prompt.input) return false
+    if (store.mode === "normal" && /^\/cd(?:\s|$)/.test(store.prompt.input)) {
+      const value = store.prompt.input.slice(3).trim()
+      clearPrompt()
+      await move.cd(value)
+      return true
+    }
     const agent = local.agent.current()
     if (!agent) return false
     const trimmed = store.prompt.input.trim()
-    if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
+    if (["exit", "quit", ":q"].includes(trimmed)) {
       void exit()
       return true
     }

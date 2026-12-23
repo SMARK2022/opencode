@@ -1,3 +1,4 @@
+import { pick } from "remeda"
 import type {
   Message,
   Agent,
@@ -754,7 +755,7 @@ export const {
     const syncingSessions = new Map<string, Promise<void>>()
     type SessionTrace = {
       session?: Session | null
-      moved?: Pick<Session, "directory" | "path" | "workspaceID"> & { time: { updated: number } }
+      moved?: Pick<Session, "directory" | "path" | "workspaceID"> & { projectID?: string; time: { updated: number } }
     }
     const hydratingSessions = new Map<string, SessionTrace & { messages: Set<string>; parts: Set<string> }>()
     const listingSessions = new Set<Map<string, SessionTrace>>()
@@ -1030,7 +1031,6 @@ export const {
           break
 
         // #364：goal 事件：更新或清除 sidebar 中的 goal 状态
-        // TODO(sdk-regen): SDK 重新生成后移除 as string / as any，改用类型安全的 event.properties
         case "session.goal.updated" as string:
           if (deletedSessionIDs.has((event as any).properties.sessionID)) break
           setStore("session_goal", (event as any).properties.sessionID, (event as any).properties.goal)
@@ -1087,21 +1087,20 @@ export const {
 
         case "session.next.moved": {
           // 保存显式 undefined，移动回本地/根目录也要清掉旧 workspace/path。
-          touchSession(event.properties.sessionID, undefined, {
+          const placement = {
             directory: event.properties.location.directory,
+            ...pick(event.properties, ["projectID"]),
             path: event.properties.subdirectory,
             workspaceID: event.properties.location.workspaceID,
-            time: { updated: event.properties.timestamp },
-          })
+          }
+          touchSession(event.properties.sessionID, undefined, { ...placement, time: { updated: event.properties.timestamp } })
           const result = search(store.session, event.properties.sessionID, (s) => s.id)
           if (!result.found) break
           setStore(
             "session",
             result.index,
             produce((session) => {
-              session.directory = event.properties.location.directory
-              session.path = event.properties.subdirectory
-              session.workspaceID = event.properties.location.workspaceID
+              Object.assign(session, placement)
               session.time.updated = event.properties.timestamp
             }),
           )

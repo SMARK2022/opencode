@@ -1014,6 +1014,7 @@ export type SessionsHistoryOutput = {
           readonly timestamp: number
           readonly sessionID: string
           readonly location: { readonly directory: string; readonly workspaceID?: string }
+          readonly projectID?: string
           readonly subdirectory?: string
         }
       }
@@ -1666,6 +1667,7 @@ export type SessionsEventsOutput =
         readonly timestamp: number
         readonly sessionID: string
         readonly location: { readonly directory: string; readonly workspaceID?: string }
+        readonly projectID?: string
         readonly subdirectory?: string
       }
     }

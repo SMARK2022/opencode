@@ -220,9 +220,22 @@ function addLegacyErrorSchemas(spec: OpenApiSpec) {
   }
 }
 
+function reuseEventUnion(schemas: Record<string, OpenApiSchema>) {
+  const payload = schemas.GlobalEvent?.properties?.payload
+  if (!payload?.anyOf || !schemas.Event?.anyOf) return
+  const tag = (item: OpenApiSchema) => {
+    const schema = item.$ref ? schemas[item.$ref.slice("#/components/schemas/".length)] : item
+    return schema.properties?.type?.enum?.[0]
+  }
+  const types = new Set(schemas.Event.anyOf.map(tag))
+  const extra = payload.anyOf.filter((item) => !types.has(tag(item)))
+  payload.anyOf = [{ $ref: "#/components/schemas/Event" }, ...extra]
+}
+
 function collapseDuplicateComponents(spec: OpenApiSpec) {
   const schemas = spec.components?.schemas
   if (!schemas) return
+  reuseEventUnion(schemas)
   for (const name of Object.keys(schemas)) {
     const base = name.replace(/\d+$/, "")
     if (base === name || !schemas[base]) continue

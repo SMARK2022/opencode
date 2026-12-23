@@ -121,6 +121,39 @@ test("Down at the newest draft preserves text matching the first history entry",
   }, tmp.path)
 })
 
+test("TUI /cd moves the current session without files and sends a silent directory reminder", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const target = path.resolve(directory, "../other project")
+  let moved: unknown
+  let reminder: unknown
+  await withPrompt(
+    async (url, request) => {
+      if (url.pathname === "/experimental/control-plane/move-session") {
+        moved = await request?.json()
+        return json({})
+      }
+      if (url.pathname === `/session/${sessionID}/prompt_async`) {
+        reminder = await request?.json()
+        return json({})
+      }
+      return undefined
+    },
+    async (prompt) => {
+      prompt.set({ input: "/cd ../other project", parts: [] })
+      prompt.submit()
+      await wait(() => !!reminder)
+      expect(moved).toEqual({ sessionID, destination: { directory: target }, moveChanges: false })
+      expect(reminder).toMatchObject({
+        noReply: true,
+        parts: [{ type: "text", synthetic: true, text: expect.stringContaining(target) }],
+      })
+      expect(JSON.stringify(reminder)).not.toContain("still the same project")
+    },
+    tmp.path,
+  )
+})
+
 // #192：prompt 提交失败时 draft 必须保留——用户不会丢失输入
 test("failed TUI prompt submission keeps the draft text", async () => {
   await using tmp = await tmpdir()

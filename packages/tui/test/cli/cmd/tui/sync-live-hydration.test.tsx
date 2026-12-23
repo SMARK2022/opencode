@@ -461,6 +461,7 @@ test.each(["get", "project", "directory"] as const)("moved before %s initializat
     } }))
     emit(global({ id: `evt_${mode}_last_move`, type: "session.next.moved", properties: {
       sessionID, timestamp: 12, location: { directory: session.directory },
+      ...(mode === "get" ? { projectID: "proj_moved" } : {}),
       subdirectory: mode === "directory" ? "packages/tui/moved" : undefined,
     } }))
     // FIFO 后续事件证明 moved 已处理；无需等一个此时不应存在的 Session 行。
@@ -472,8 +473,20 @@ test.each(["get", "project", "directory"] as const)("moved before %s initializat
     // title/created/usage 来自 HTTP，placement 来自最后 delta；不能把半行标成 fullSynced。
     expect(sync.session.get(sessionID)).toMatchObject({
       title: full.title, cost: 1, tokens: full.tokens, time: { created: 0, updated: 12 },
+      projectID: mode === "get" ? "proj_moved" : full.projectID,
       directory: session.directory, path: mode === "directory" ? "packages/tui/moved" : undefined, workspaceID: undefined,
     })
+    emit(global({
+      id: `evt_${mode}_live_move`,
+      type: "session.next.moved",
+      properties: {
+        sessionID,
+        timestamp: 13,
+        location: { directory: session.directory },
+        projectID: "proj_live",
+      },
+    }))
+    await wait(() => sync.session.get(sessionID)?.projectID === "proj_live")
   } finally {
     resolveSnapshot(json([]))
     app.renderer.destroy()

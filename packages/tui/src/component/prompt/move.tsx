@@ -12,10 +12,14 @@ import { useHomeSessionDestination } from "../../routes/home/session-destination
 import { useProject } from "../../context/project"
 
 function moveReminderText(directory: string) {
-  return `<system-reminder>The user has changed the current working directory to "${directory}". This is still the same project but at a possibly new location; take this into account when working with any files from now on.</system-reminder>`
+  return `<system-reminder>The user has changed the current working directory to "${directory}". Use this directory for subsequent work. The project may have changed.</system-reminder>`
 }
 
-export function usePromptMove(input: { projectID: () => string | undefined; sessionID: () => string | undefined }) {
+export function usePromptMove(input: {
+  projectID: () => string | undefined
+  directory: () => string | undefined
+  sessionID: () => string | undefined
+}) {
   const dialog = useDialog()
   const sdk = useSDK()
   const sync = useSync()
@@ -40,7 +44,7 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
       const result = await sdk.client.v2.projectCopy.create(
         {
           projectID,
-          location: { directory: sdk.directory },
+          location: { directory: input.directory() },
           strategy: "git_worktree",
           directory: path.join(paths.worktree, projectID.slice(0, 6)),
           name: generated.data.name,
@@ -126,30 +130,29 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
       dialog.clear()
       return
     }
+    return move(sessionID, directory, choice === "yes")
+  }
+
+  async function move(sessionID: string, directory: string, moveChanges: boolean) {
     setProgress("Moving session")
     try {
       await sdk.client.experimental.controlPlane.moveSession(
         {
           sessionID,
           destination: { directory },
-          moveChanges: choice === "yes",
+          moveChanges,
         },
         { throwOnError: true },
       )
-      await sdk.client.session
-        .promptAsync({
+      await sdk.client.session.promptAsync(
+        {
           sessionID,
           directory,
           noReply: true,
-          parts: [
-            {
-              type: "text",
-              text: moveReminderText(directory),
-              synthetic: true,
-            },
-          ],
-        })
-        .catch(() => undefined)
+          parts: [{ type: "text", text: moveReminderText(directory), synthetic: true }],
+        },
+        { throwOnError: true },
+      )
       dialog.clear()
     } catch (error) {
       toast.error(error)
@@ -192,6 +195,26 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
   })
 
   return {
+    async cd(value: string) {
+      if (!value) {
+        toast.show({ message: "Directory is required", variant: "error" })
+        return
+      }
+      const sessionID = input.sessionID()
+      const expanded = value.replace(/^~(?=$|[\\/])/, () => paths.home)
+      if (sessionID) {
+        const base = sync.session.get(sessionID)?.directory ?? project.instance.directory()
+        return move(sessionID, path.resolve(base, expanded), false)
+      }
+      const current = homeDestination?.destination()
+      const directory = path.resolve(current?.type === "directory" ? current.directory : project.instance.directory(), expanded)
+      try {
+        const result = await sdk.client.path.get({ directory }, { throwOnError: true })
+        homeDestination?.setDestination({ type: "directory", directory, subdirectory: directory !== result.data.worktree })
+      } catch (error) {
+        toast.error(error)
+      }
+    },
     creating,
     creatingDots,
     finishSubmit,

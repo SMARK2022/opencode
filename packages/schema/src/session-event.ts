@@ -7,6 +7,7 @@ import { Event } from "./event"
 import { ProviderMetadata, ToolContent } from "./llm"
 import { Delivery } from "./session-delivery"
 import { Model } from "./model"
+import { Project } from "./project"
 import { DateTimeUtcFromMillis, NonNegativeInt, RelativePath } from "./schema"
 import { FileAttachment, Prompt } from "./prompt"
 import { SessionID } from "./session-id"
@@ -80,6 +81,7 @@ export const Moved = Event.define({
   schema: {
     ...Base,
     location: Location.Ref,
+    projectID: Project.ID.pipe(optional),
     subdirectory: RelativePath.pipe(optional),
   },
 })

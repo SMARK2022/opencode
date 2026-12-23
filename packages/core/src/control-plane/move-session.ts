@@ -1,13 +1,17 @@
 export * as MoveSession from "./move-session"
 
 import { Context, DateTime, Effect, Layer, Schema } from "effect"
+import { Database } from "../database/database"
 import { makeGlobalNode } from "../effect/app-node"
 import { EventV2 } from "../event"
+import { FSUtil } from "../fs-util"
 import { Git } from "../git"
 import { Location } from "../location"
 import { ProjectV2 } from "../project"
+import { ProjectTable } from "../project/sql"
 import { SessionV2 } from "../session"
 import { SessionEvent } from "../session/event"
+import { SessionPath } from "../session/path"
 import { SessionSchema } from "../session/schema"
 import { SessionStore } from "../session/store"
 import { AbsolutePath, RelativePath } from "../schema"
@@ -55,6 +59,7 @@ export class ResetSourceChangesError extends Schema.TaggedErrorClass<ResetSource
 
 export type Error =
   | SessionV2.NotFoundError
+  | FSUtil.FileSystemError
   | DestinationProjectMismatchError
   | CaptureChangesError
   | ApplyChangesError
@@ -73,28 +78,32 @@ const layer = Layer.effect(
     const events = yield* EventV2.Service
     const project = yield* ProjectV2.Service
     const sessions = yield* SessionStore.Service
+    const { db } = yield* Database.Service
+    const fs = yield* FSUtil.Service
 
     const moveSession = Effect.fn("MoveSession.moveSession")(function* (input: Input) {
       const current = yield* sessions.get(input.sessionID)
       if (!current) return yield* new SessionV2.NotFoundError({ sessionID: input.sessionID })
-      const directory = AbsolutePath.make(input.destination.directory)
+      const requested = path.resolve(current.location.directory, input.destination.directory)
+      if (!(yield* fs.isDir(requested)))
+        return yield* new FSUtil.FileSystemError({ method: "isDir", cause: `Directory unavailable: ${requested}` })
+      const directory = AbsolutePath.make(yield* fs.resolve(requested))
       if (current.location.directory === directory) return
 
-      const source = yield* project.resolve(current.location.directory)
       const destination = yield* project.resolve(directory)
-      if (current.projectID !== destination.id) {
-        return yield* new DestinationProjectMismatchError({ expected: current.projectID, actual: destination.id })
-      }
-
-      const moveChanges = input.moveChanges && source.directory !== destination.directory
-      const sourceRepository = moveChanges ? yield* git.repo.discover(current.location.directory) : undefined
-      if (moveChanges && !sourceRepository)
-        return yield* new CaptureChangesError({ message: "Source is not a Git repository" })
-      const patch = sourceRepository
-        ? yield* git.change
-            .capture({ repository: sourceRepository, path: current.location.directory })
+      let patch = Git.ChangeSet.make("")
+      if (input.moveChanges) {
+        if (current.projectID !== destination.id)
+          return yield* new DestinationProjectMismatchError({ expected: current.projectID, actual: destination.id })
+        const source = yield* project.resolve(current.location.directory)
+        if (source.directory !== destination.directory) {
+          const repository = yield* git.repo.discover(current.location.directory)
+          if (!repository) return yield* new CaptureChangesError({ message: "Source is not a Git repository" })
+          patch = yield* git.change
+            .capture({ repository, path: current.location.directory })
             .pipe(Effect.mapError((error) => new CaptureChangesError({ message: error.message })))
-        : Git.ChangeSet.make("")
+        }
+      }
       if (patch) {
         const repository = yield* git.repo.discover(directory)
         if (!repository) return yield* new ApplyChangesError({ message: "Destination is not a Git repository" })
@@ -103,10 +112,20 @@ const layer = Layer.effect(
           .pipe(Effect.mapError((error) => new ApplyChangesError({ message: error.message })))
       }
 
+      const projectRow = destination.vcs
+        ? { worktree: destination.directory, vcs: destination.vcs.type }
+        : { worktree: AbsolutePath.make("/") }
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: destination.id, ...projectRow, sandboxes: [] })
+        .onConflictDoNothing()
+        .run()
+        .pipe(Effect.orDie)
       yield* events.publish(SessionEvent.Moved, {
         sessionID: input.sessionID,
         location: Location.Ref.make({ directory }),
-        subdirectory: RelativePath.make(path.relative(destination.directory, directory).replaceAll("\\", "/")),
+        projectID: destination.id,
+        subdirectory: RelativePath.make(SessionPath.relative(projectRow.worktree, directory)),
         timestamp: yield* DateTime.now,
       })
 
@@ -144,5 +163,5 @@ const layer = Layer.effect(
 export const node = makeGlobalNode({
   service: Service,
   layer,
-  deps: [Git.node, EventV2.node, ProjectV2.node, SessionStore.node],
+  deps: [Database.node, FSUtil.node, Git.node, EventV2.node, ProjectV2.node, SessionStore.node],
 })
