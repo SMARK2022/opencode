@@ -1,5 +1,5 @@
 import path from "path"
-import { Effect, Schema } from "effect"
+import { Effect, Schema, SchemaGetter } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
@@ -25,7 +25,12 @@ const PatternList = Schema.Union([Schema.String, Schema.Array(Schema.String)])
 
 
 export const Parameters = Schema.Struct({
-  pattern: Schema.String.annotate({ description: "The regex pattern to search for in file contents" }),
+  pattern: Schema.String.annotate({ description: "The regex pattern to search for in file contents" }).pipe(
+    Schema.decode({
+      decode: SchemaGetter.transform((pattern) => pattern.replace(/^([^\r\n]*)\r?\n$/, "$1")),
+      encode: SchemaGetter.passthrough(),
+    }),
+  ),
   path: Schema.optional(Schema.String).annotate({
     description: "The directory to search in. Defaults to the current working directory.",
   }),

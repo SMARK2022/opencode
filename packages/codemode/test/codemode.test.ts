@@ -1931,6 +1931,20 @@ describe("input blocks", () => {
     await cell(block + "const saved = inputs.x; const get = () => inputs.x")
     const second = await cell("// @input: x <<END\nsecond\nEND\nreturn [saved, get()]")
     const next = await cell("return [saved, typeof inputs]")
+    const missing = await cell("return inputs.x")
+    expect(missing).toMatchObject({
+      ok: false,
+      error: {
+        kind: "ExecutionFailure",
+        message: expect.stringContaining("Input blocks are call-local. Declare them again, or reuse a saved variable."),
+        location: { line: 1, column: 8 },
+      },
+    })
+    expect(await cell("return missing")).toMatchObject({
+      ok: false,
+      error: { message: "Unknown identifier 'missing'. (line 1, col 8)" },
+    })
+    expect(CodeMode.description).toContain("save `inputs.<name>` in a variable")
     expect([second, next]).toMatchObject([
       { ok: true, value: ["first", "second"] },
       { ok: true, value: ["first", "undefined"] },
@@ -1970,6 +1984,22 @@ describe("input blocks", () => {
 })
 
 describe("TypeScript source diagnostics", () => {
+  test("a bad regex literal preserves its error and explains native escaping", async () => {
+    const invalid = await Effect.runPromise(CodeMode.execute({
+      code: String.raw`return /foo\\(/.test("foo(")`,
+    }))
+    if (invalid.ok) throw new Error("Expected parse failure")
+    expect(invalid.error.kind).toBe("ParseError")
+    expect(invalid.error.message).toContain("Unterminated group")
+    expect(invalid.toolCalls).toEqual([])
+    expect(invalid.error.message).toContain("For regex literals use native escaping")
+    expect(invalid.error.message).toContain(String.raw`/foo\(/`)
+    expect(CodeMode.description).toContain("Regex literals use native JavaScript escaping")
+    expect(await Effect.runPromise(CodeMode.execute({
+      code: String.raw`return /foo\(/.test("foo(")`,
+    }))).toMatchObject({ ok: true, value: true })
+  })
+
   test.each([
     ["const x = ;", "source line 1, column 11"],
     ["const first = 1;\nconst second: number = ;\nreturn first;", "source line 2, column 24"],

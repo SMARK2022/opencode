@@ -234,9 +234,12 @@ const normalizeError = (error: unknown): Diagnostic => {
   }
 
   if (error instanceof Error) {
+    const hint = error.name === "SyntaxError" && error.message.startsWith("Invalid regular expression:")
+      ? String.raw` For regex literals use native escaping, e.g. /foo\(/; for raw input blocks use new RegExp(inputs.pattern).`
+      : ""
     return {
       kind: error.name === "SyntaxError" ? "ParseError" : "ExecutionFailure",
-      message: publicErrorMessage(error.message),
+      message: publicErrorMessage(error.message + hint),
     }
   }
 
@@ -3422,7 +3425,10 @@ class Interpreter<R> {
     const binding = this.resolveBinding(name)
 
     if (!binding) {
-      throw new InterpreterRuntimeError(`Unknown identifier '${name}'.`, node).as("ReferenceError")
+      const hint = name === "inputs"
+        ? " Input blocks are call-local. Declare them again, or reuse a saved variable."
+        : ""
+      throw new InterpreterRuntimeError(`Unknown identifier '${name}'.${hint}`, node).as("ReferenceError")
     }
 
     // A parameter default that forward-references a later (not-yet-bound) parameter - JS TDZ.

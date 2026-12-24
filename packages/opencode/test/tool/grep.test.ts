@@ -4,8 +4,10 @@ import fs from "fs/promises"
 import os from "os"
 import path from "path"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Effect, Layer } from "effect"
+import { Effect, Layer, Schema } from "effect"
 import { GrepTool } from "../../src/tool/grep"
+import { OpenAIFreeform } from "@opencode-ai/llm"
+import { ToolJsonSchema } from "@/tool/json-schema"
 import { provideInstance, testInstanceStoreLayer, TestInstance } from "../fixture/fixture"
 import { SessionID, MessageID } from "../../src/session/schema"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -79,6 +81,60 @@ const git = Effect.fn("GrepToolTest.git")(function* (cwd: string, args: string[]
 })
 
 describe("tool.grep", () => {
+  it.instance("prepares a terminal newline before matching and asking permission", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const content = "needle(\n needle( \n"
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, "keep.ts"), content))
+      yield* Effect.promise(() => Bun.write(path.join(test.directory, "skip.js"), content))
+      const info = yield* GrepTool
+      const grep = yield* info.init()
+      const custom = OpenAIFreeform.resolve({
+        name: "grep",
+        description: grep.description,
+        freeform: grep.freeform,
+        inputSchema: { ...ToolJsonSchema.fromSchema(grep.parameters) },
+      }, ["text", "lark"])
+      if (!custom) throw new Error("Expected Freeform")
+      const requests: unknown[] = []
+      const context: Tool.Context = {
+        ...ctx,
+        ask: (request) => Effect.sync(() => { requests.push(request) }),
+      }
+      const pattern = String.raw` needle\( `
+      const options = {
+        path: test.directory,
+        include: ["*.ts", "*.js"],
+        exclude: "*.js",
+        timeout: 5000,
+      }
+      for (const ending of ["\n", "\r\n"]) {
+        const original = { ...options, pattern: pattern + ending }
+        const raw = OpenAIFreeform.toRaw(custom, original)
+        const decoded = JSON.parse(OpenAIFreeform.parse(custom, raw).input)
+        const prepared = Schema.decodeUnknownSync(grep.parameters)(decoded)
+        expect(prepared).toEqual({ ...options, pattern })
+        expect(Schema.decodeUnknownSync(grep.parameters)(prepared)).toEqual(prepared)
+        const result = yield* grep.execute(decoded, context)
+        expect(result.metadata.matches).toBe(1)
+        expect(result.output).toContain("keep.ts")
+        expect(result.output).not.toContain("skip.js")
+        expect(original.pattern).toBe(pattern + ending)
+        expect(requests).toContainEqual(expect.objectContaining({
+          permission: "grep",
+          patterns: [pattern],
+          metadata: { ...options, pattern },
+        }))
+        const plain = yield* grep.execute(original, context)
+        expect(plain.metadata.matches).toBe(1)
+      }
+      for (const pattern of ["needle\nother", "needle\n\n", "\n"]) {
+        const failed = yield* Effect.exit(grep.execute({ ...options, pattern }, context))
+        expect(failed._tag).toBe("Failure")
+      }
+    }),
+  )
+
   rooted.live("basic search", () =>
     Effect.gen(function* () {
       const info = yield* GrepTool

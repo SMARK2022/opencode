@@ -6,6 +6,8 @@ Batch independent calls with Promise.all; use Promise.allSettled when partial re
 Calls: await tools.<namespace>.<name>(args). Use the catalog's exact paths and argument shapes; special names use bracket notation. Tools return their declared data or text. A failed call throws; structured error results remain data to inspect.
 
 Put regexes or multi-line text in input blocks at the start of the script and read them as `inputs.<name>` without JS escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it.
+Input blocks are call-local; save `inputs.<name>` in a variable to reuse it in the same environment.
+Regex literals use native JavaScript escaping, e.g. `/foo\(/`; use `new RegExp(inputs.pattern)` for raw input blocks.
 // @input: pattern <<'END'
 \badd\s*\(
 END
