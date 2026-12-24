@@ -21,6 +21,7 @@ import { SessionProcessor } from "@/session/processor"
 import { SessionTools } from "@/session/tools"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { ToolRegistry } from "@/tool/registry"
+import { ToolJsonSchema } from "@/tool/json-schema"
 import type { TaskPromptOps } from "@/tool/task"
 import { Truncate } from "@/tool/truncate"
 // 调用生产配置入口，验证缺省环境值不会遮盖 JSON 中的显式 false。
@@ -499,7 +500,14 @@ const resolveTools = Effect.fn("TestExecute.resolveTools")(function* (
   const other = ProviderTest.info({ name: "Other" })
   const own = ProviderTest.info({ name: "My Gateway", models: {
     "vendor/atlas-v2": latest,
+    "vendor/atlas-v2-twin": latest,
     "vendor/atlas-v1": { ...latest, release_date: "2024-06-01" },
+    "vector-alias": { ...latest, name: "Vector alias", family: "text-embedding", api: { ...latest.api, id: "text-embedding-3-small" } },
+    "voyage/voyage-4-lite": { ...latest, name: "Voyage", family: "voyage", api: { ...latest.api, id: "voyage/voyage-4-lite" } },
+    "workers-ai/@cf/baai/bge-m3": { ...latest, name: "BGE", family: "bge", api: { ...latest.api, id: "workers-ai/@cf/baai/bge-m3" } },
+    "bge-multilingual-gemma2": { ...latest, name: "BGE Gemma", family: "gemma", api: { ...latest.api, id: "bge-multilingual-gemma2" } },
+    "nvidia/nv-embedcode-7b-v1": { ...latest, name: "EmbedCode", family: undefined, api: { ...latest.api, id: "nvidia/nv-embedcode-7b-v1" } },
+    "whisper-large-v3": { ...latest, name: "Whisper", family: "whisper", capabilities: { ...latest.capabilities, input: { ...latest.capabilities.input, text: false, audio: true } } },
     "vendor/image": { ...latest, capabilities: { ...latest.capabilities, output: { ...latest.capabilities.output, text: false } } },
   } })
   const catalog = ProviderTest.fake({ list: () => Effect.succeed({ gateway: other, openai: own }) })
@@ -515,17 +523,21 @@ const resolveTools = Effect.fn("TestExecute.resolveTools")(function* (
       const first = await tools.$opencode.models({provider:"My Gateway",query:"atlas CHAT",limit:1});
       const last = await tools.$opencode.models({provider:"OPENAI",all:true,offset:first.next});
       const empty = await tools.$opencode.models({query:"unknown"});
-      return {found:found.items.map(item=>item.path),browse:browse.providers.map(p=>p.models.map(m=>m.id)),first,last,empty};
+      const cross = await tools.$opencode.models({all:true,offset:2,limit:2});
+      const excluded = await Promise.all(["vector-alias","voyage-4-lite","bge-m3","bge-multilingual-gemma2","nv-embedcode","whisper"].map(query=>tools.$opencode.models({query})));
+      return {found:found.items.map(item=>item.path),browse:browse.providers.map(p=>p.models.map(m=>m.id)),first,last,empty,cross,excluded};
     ` }, { toolCallId: "discover-models", abortSignal: new AbortController().signal, messages: [] })))
     const data = JSON.parse(scriptResult(result).output)
     expect(data.found).toContain("tools.$opencode.models")
-    expect(data.browse).toEqual([["openai/vendor/atlas-v2"], ["gateway/gpt-5.2"]])
-    expect(data.first).toEqual({ total: 2, next: 1, providers: [{ id: "openai", name: "My Gateway", models: [{
+    expect(data.browse).toEqual([["openai/vendor/atlas-v2", "openai/vendor/atlas-v2-twin"], ["gateway/gpt-5.2"]])
+    expect(data.first).toEqual({ total: 3, next: 1, providers: [{ id: "openai", name: "My Gateway", models: [{
       id: "openai/vendor/atlas-v2", name: "Atlas Chat", released: Date.UTC(2025, 0, 1), variants: ["high", "default"],
       cost: { input: 0, output: 0, cache: { read: 0, write: 0 } }, status: "active",
     }] }] })
-    expect(data.last).toMatchObject({ total: 2, next: null, providers: [{ models: [{ id: "openai/vendor/atlas-v1" }] }] })
+    expect(data.last).toMatchObject({ total: 3, next: null, providers: [{ models: [{ id: "openai/vendor/atlas-v2-twin" }, { id: "openai/vendor/atlas-v1" }] }] })
     expect(data.empty).toEqual({ total: 0, next: null, providers: [] })
+    expect(data.cross).toMatchObject({ total: 4, next: null, providers: [{ models: [{ id: "openai/vendor/atlas-v1" }] }, { models: [{ id: "gateway/gpt-5.2" }] }] })
+    expect(data.excluded).toEqual(Array.from({ length: 6 }, () => ({ total: 0, next: null, providers: [] })))
   }))
 }
 
@@ -544,8 +556,8 @@ it.instance("a Session rule revokes an advertised models leaf before its invocat
   expect(parts.some(part => part.type === "tool" && part.tool === "models")).toBe(false)
 }))
 
-for (const name of ["models", "execute"]) {
-  it.instance(`a custom ${name} keeps its own tool surface`, () => Effect.gen(function* () {
+for (const { name, enabled } of [{ name: "models", enabled: true }, { name: "execute", enabled: true }, { name: "models", enabled: false }]) {
+  testEffect(layer({}, undefined, enabled)).instance(`a custom ${name} keeps its own tool surface (Code Mode ${enabled})`, () => Effect.gen(function* () {
     const instance = yield* TestInstance
     const directory = path.join(instance.directory, ".opencode", "tool")
     yield* Effect.promise(() => mkdir(directory, { recursive: true }))
@@ -555,6 +567,11 @@ for (const name of ["models", "execute"]) {
     const direct = fixture.tools[name]?.execute
     if (!direct) throw new Error("Expected custom tool")
     expect(yield* Effect.promise(() => Promise.resolve(direct({}, { toolCallId: "custom", messages: [] })))).toMatchObject({ output: "custom" })
+    if (!enabled) {
+      expect(fixture.tools.execute).toBeUndefined()
+      expect(fixture.instructions).toEqual([])
+      return
+    }
     if (name === "execute") {
       expect(fixture.tools.models).toBeDefined()
       expect(fixture.instructions).toEqual([])
@@ -1040,7 +1057,8 @@ background.instance("execute composes structured todos, answers and resumable ta
   const pending = yield* Effect.promise(() => Promise.resolve(execute({code: `
     const todos = await tools.$opencode.todowrite({todos:[{content:"inspect",status:"in_progress",priority:"high"}]});
     const answers = await tools.$opencode.question({questions:[{question:"Continue?",header:"Test",options:[]}]});
-    const task = await tools.$opencode.task({description:"typed foreground",prompt:"reply",subagent_type:"general"});
+    const model = (await tools.$opencode.models({query:"gpt-5.2"})).providers[0].models[0].id;
+    const task = await tools.$opencode.task({description:"typed foreground",prompt:"reply",subagent_type:"general",model});
     const background = await tools.$opencode.task({description:"typed background",prompt:"reply",subagent_type:"general",background:true});
     return {todos,answers,task,background};
   `}, {toolCallId:"execute-values", abortSignal:new AbortController().signal, messages:[]}))).pipe(Effect.forkScoped)
@@ -1055,6 +1073,9 @@ background.instance("execute composes structured todos, answers and resumable ta
   expect(data.answers).toEqual({answers:[["continue"]]})
   expect(data.task.status).toBe("completed")
   expect(data.task.content).toBe("child reply")
+  expect((yield* sessions.get(SessionID.make(data.task.sessionID))).model).toEqual({
+    id: provider.model.id, providerID: provider.model.providerID, variant: "default",
+  })
   expect(data.background.status).toBe("running")
   // 恢复身份必须与真实子调用一致，不能靠另造一个看似有效的字符串满足输出schema。
   const ids = (yield* sessions.messages({sessionID:fixture.session.id})).flatMap((message) => message.parts)
@@ -2475,6 +2496,21 @@ it.instance("published composition example samples actual files", () =>
   }),
 )
 
+for (const enabled of [true, false]) {
+  testEffect(layer({ experimentalBackgroundSubagents: true }, undefined, enabled)).instance("Task model field follows Code Mode with background enabled " + enabled, () =>
+    Effect.gen(function* () {
+      const fixture = yield* resolveTools()
+      const registry = yield* ToolRegistry.Service
+      const task = (yield* registry.tools({ providerID: provider.model.providerID, modelID: provider.model.id, agent: fixture.agent }))
+        .find(tool => tool.id === "task")
+      if (!task) throw new Error("Expected Task")
+      const schema = ToolJsonSchema.fromTool(task)
+      expect(Boolean(schema.properties?.model)).toBe(enabled)
+      expect(schema.properties?.background).toBeDefined()
+    }),
+  )
+}
+
 for (const input of [
   { flags: {} },
   { flags: { OPENCODE_CODEMODE: "false" } },
@@ -2492,20 +2528,19 @@ for (const input of [
       const mode = yield* configuration(input.config)
       const enabled = mode.enabled
       const retained = !enabled || mode.keepTools
-      expect(Boolean(fixture.tools.models)).toBe(!enabled)
-      expect(yield* registry.ids()).toContain("models")
+      const task = (yield* registry.tools({ providerID: provider.model.providerID, modelID: provider.model.id, agent: fixture.agent }))
+        .find(tool => tool.id === "task")
+      if (!task) throw new Error("Expected Task")
+      const schema = ToolJsonSchema.fromTool(task)
+      expect(Boolean(schema.properties?.model)).toBe(enabled)
+      expect(schema.properties?.background).toBeUndefined()
+      expect(fixture.tools.models).toBeUndefined()
+      expect((yield* registry.ids()).includes("models")).toBe(enabled)
       expect(Boolean(fixture.tools.execute)).toBe(enabled)
       expect(Boolean(fixture.tools.read)).toBe(retained)
       expect((yield* registry.ids()).includes("execute")).toBe(enabled)
       expect(fixture.instructions.length > 0).toBe(enabled)
-      if (!enabled) {
-        const direct = fixture.tools.models?.execute
-        if (!direct) throw new Error("Expected direct models tool")
-        const result = yield* Effect.promise(() => Promise.resolve(direct({}, { toolCallId: "direct-models", abortSignal: new AbortController().signal, messages: [] })))
-        if (!isRecord(result) || typeof result.output !== "string") throw new Error("Expected a model tool receipt")
-        expect(JSON.parse(result.output)).toMatchObject({ providers: [{ models: [{ id: "openai/gpt-5.2" }] }] })
-        return
-      }
+      if (!enabled) return
       // Execute-only 必须真实调用目录里的 read，不能只验证隐藏后的名称列表。
       const instance = yield* TestInstance
       yield* Effect.promise(() => Bun.write(path.join(instance.directory, "mode.txt"), "mode succeeds"))

@@ -202,6 +202,30 @@ it.instance(
 )
 
 it.instance(
+  "chat model classification follows the actual model behind a configured alias",
+  () => Effect.gen(function* () {
+    yield* setProcessEnv("OPENAI_API_KEY", "test-api-key")
+    const providers = yield* list
+    const models = providers[ProviderV2.ID.openai].models
+    expect(Provider.isChatModel(models["text-embedding-3-small"])).toBe(false)
+    expect(Provider.isChatModel(models["vector-alias"])).toBe(false)
+    expect(Provider.isChatModel(models["embedding-chat-alias"])).toBe(true)
+  }),
+  {
+    config: {
+      provider: {
+        openai: {
+          models: {
+            "vector-alias": { id: "text-embedding-3-small" },
+            "embedding-chat-alias": { id: "gpt-5.2" },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
   "custom provider with npm package",
   Effect.gen(function* () {
     const providers = yield* list

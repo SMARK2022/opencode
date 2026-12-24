@@ -13,7 +13,8 @@ import { ProviderTransform } from "@/provider/transform"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
-import { Effect, Exit, Option, Schema, Scope } from "effect"
+import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
+import { Effect, Exit, Option, Schema, Scope, Struct } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Permission } from "@/permission"
@@ -87,8 +88,6 @@ const BaseParameterFields = {
   }),
 }
 
-const BaseParameters = Schema.Struct(BaseParameterFields)
-
 export const Parameters = Schema.Struct({
   ...BaseParameterFields,
   background: Schema.optional(Schema.Boolean).annotate({
@@ -128,7 +127,7 @@ const requestedModel = Effect.fn("TaskTool.requestedModel")(function* (
   const full = yield* provider.getModel(ref.providerID, ref.id).pipe(
     Effect.mapError(() => new Error(`Model "${ref.providerID}/${ref.id}" is not available.`)),
   )
-  if (!full.capabilities.output.text)
+  if (!Provider.isChatModel(full))
     return yield* Effect.fail(new Error(`Model "${requested}" is not a chat model.`))
   if (ref.variant !== undefined && !Object.hasOwn(full.variants ?? {}, ref.variant))
     return yield* Effect.fail(new Error(`Variant "${ref.variant}" is not available for "${ref.providerID}/${ref.id}".`))
@@ -165,18 +164,28 @@ export const TaskTool = Tool.define(
     const scope = yield* Scope.Scope
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const codeMode = yield* Effect.promise(() => import("./code-mode"))
+
+    const validateEnabledOptions = Effect.fnUntraced(function* (
+      params: Schema.Schema.Type<typeof Parameters>,
+      codemode: ConfigV1.Info["codemode"],
+    ) {
+      if (params.model !== undefined && !(yield* codeMode.configuration(codemode)).enabled)
+        yield* Effect.fail(new Error("Task model override requires Code Mode"))
+      if (params.background === true && !flags.experimentalBackgroundSubagents) {
+        yield* Effect.fail(
+          new Error("Background subagents require OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true"),
+        )
+      }
+    })
 
     const run = Effect.fn("TaskTool.execute")(function* (
       params: Schema.Schema.Type<typeof Parameters>,
       ctx: Tool.Context,
     ) {
       const cfg = yield* config.get()
+      yield* validateEnabledOptions(params, cfg.codemode)
       const runInBackground = params.background === true
-      if (runInBackground && !flags.experimentalBackgroundSubagents) {
-        return yield* Effect.fail(
-          new Error("Background subagents require OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true"),
-        )
-      }
 
       const parent = yield* sessions.get(ctx.sessionID)
       let current = parent
@@ -574,15 +583,21 @@ export const TaskTool = Tool.define(
       )
     })
 
-    return {
-      description: flags.experimentalBackgroundSubagents
-        ? [TaskPrompt.description, BACKGROUND_DESCRIPTION].join("\n\n")
-        : TaskPrompt.description,
-      parameters: Parameters,
-      output: Schema.Struct({ sessionID: Schema.String, status: Schema.Literals(["running", "completed"]), content: Schema.String }),
-      jsonSchema: flags.experimentalBackgroundSubagents ? undefined : ToolJsonSchema.fromSchema(BaseParameters),
-      execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
-        run(params, ctx).pipe(Effect.orDie),
-    }
+    return () => Effect.gen(function* () {
+      const cfg = yield* config.get()
+      const omitted: Array<"background" | "model"> = []
+      if (!flags.experimentalBackgroundSubagents) omitted.push("background")
+      if (!(yield* codeMode.configuration(cfg.codemode)).enabled) omitted.push("model")
+      return {
+        description: flags.experimentalBackgroundSubagents
+          ? [TaskPrompt.description, BACKGROUND_DESCRIPTION].join("\n\n")
+          : TaskPrompt.description,
+        parameters: Parameters,
+        output: Schema.Struct({ sessionID: Schema.String, status: Schema.Literals(["running", "completed"]), content: Schema.String }),
+        jsonSchema: omitted.length ? ToolJsonSchema.fromSchema(Parameters.mapFields(Struct.omit(omitted))) : undefined,
+        execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
+          run(params, ctx).pipe(Effect.orDie),
+      }
+    })
   }),
 )

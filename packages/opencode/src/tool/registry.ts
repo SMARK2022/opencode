@@ -294,9 +294,10 @@ const layer = Layer.effect(
 
     const all: Interface["all"] = Effect.fn("ToolRegistry.all")(function* () {
       const s = yield* InstanceState.get(state)
-      // 在共同列表出口关闭 Execute，工具选择器、HTTP 和调试入口保持一致。
+      // 在共同列表出口关闭 Execute 和原生模型查询，同名自定义工具仍保留。
       const mode = yield* codemode()
-      return ([...s.builtin, ...s.custom] as Tool.Def[]).filter((tool) => tool.id !== "execute" || mode.enabled)
+      return ([...s.builtin, ...s.custom] as Tool.Def[]).filter((tool) =>
+        mode.enabled || (tool.id !== "execute" && !(tool.id === ModelsTool.id && tool.runtimeParameters)))
     })
 
     const ids: Interface["ids"] = Effect.fn("ToolRegistry.ids")(function* () {

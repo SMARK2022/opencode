@@ -8,8 +8,8 @@ const parameters = Schema.Struct({
   query: Schema.optionalKey(Schema.String).annotate({ description: "Search model names and IDs." }),
   provider: Schema.optionalKey(Schema.String).annotate({ description: "Filter by provider ID or name." }),
   all: Schema.optionalKey(Schema.Boolean).annotate({ description: "Include older versions of each model family." }),
-  limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }))).annotate({ description: "Page size; defaults to 20." }),
-  offset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))).annotate({ description: "Number of matching models to skip." }),
+  limit: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 })).annotate({ description: "Page size; defaults to 20." }).pipe(Schema.withDecodingDefault(Effect.succeed(20))),
+  offset: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).annotate({ description: "Number of matching models to skip." }).pipe(Schema.withDecodingDefault(Effect.succeed(0))),
 })
 
 const output = Schema.Struct({
@@ -46,43 +46,44 @@ export const ModelsTool = Tool.define("models", Effect.gen(function* () {
       const own = message.info.role === "assistant" ? message.info.providerID : undefined
       const filter = input.provider?.toLowerCase()
       const terms = input.query?.toLowerCase().split(/\s+/).filter(Boolean) ?? []
-      const matching = Object.entries(providers)
+      const offset = input.offset
+      const end = offset + input.limit
+      const selected: Array<(typeof output.Type)["providers"][number]> = []
+      let total = 0
+      for (const [providerID, info] of Object.entries(providers)
         .filter(([id, info]) => filter === undefined || id.toLowerCase() === filter || info.name.toLowerCase() === filter)
-        .sort(([a], [b]) => Number(b === own) - Number(a === own) || a.localeCompare(b))
-        .flatMap(([providerID, info]) => {
-          const rows = Object.entries(info.models)
-            .filter(([id, model]) => model.capabilities.output.text &&
-              terms.every(term => `${providerID}/${id} ${model.name}`.toLowerCase().includes(term)))
-            .map(([id, model]) => ({
-              id,
-              model,
-              released: Date.parse(model.release_date) || 0,
-              providerID,
-              name: info.name,
-            }))
-            .sort((a, b) => b.released - a.released || a.id.localeCompare(b.id))
-          return rows.filter((row) => input.all || terms.length > 0 || !row.model.family ||
-            rows.find(other => other.model.family === row.model.family)?.released === row.released)
-        })
-      const offset = input.offset ?? 0
-      const end = offset + (input.limit ?? 20)
-      const page = matching.slice(offset, end)
-      const value = {
-        total: matching.length,
-        next: end < matching.length ? end : null,
-        providers: Array.from(new Map(page.map(row => [row.providerID, row.name])), ([id, name]) => ({
-          id,
-          name,
-          models: page.filter(row => row.providerID === id).map(row => ({
-            id: `${id}/${row.id}`,
+        .sort(([a], [b]) => Number(b === own) - Number(a === own) || a.localeCompare(b))) {
+        let rows = Object.entries(info.models)
+          .filter(([id, model]) => Provider.isChatModel(model) &&
+            terms.every(term => `${providerID}/${id} ${model.name}`.toLowerCase().includes(term)))
+          .map(([id, model]) => ({ id, model, released: Date.parse(model.release_date) || 0 }))
+          .sort((a, b) => b.released - a.released || a.id.localeCompare(b.id))
+        if (!input.all && terms.length === 0) {
+          const latest = new Map<string, number>()
+          rows = rows.filter(row => {
+            const family = row.model.family
+            if (!family) return true
+            if (!latest.has(family)) latest.set(family, row.released)
+            return latest.get(family) === row.released
+          })
+        }
+        const page = rows.slice(Math.max(0, offset - total), Math.max(0, end - total))
+        total += rows.length
+        if (page.length === 0) continue
+        selected.push({
+          id: providerID,
+          name: info.name,
+          models: page.map(row => ({
+            id: `${providerID}/${row.id}`,
             name: row.model.name,
             released: row.released,
             variants: Object.keys(row.model.variants ?? {}),
             cost: row.model.cost,
             status: row.model.status,
           })),
-        })),
+        })
       }
+      const value = { total, next: end < total ? end : null, providers: selected }
       return {
         title: "Available models",
         metadata: {},

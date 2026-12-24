@@ -119,7 +119,7 @@ function isNotebookTool(entry: CatalogEntry) {
 }
 
 export function isExecutePreferredTool(entry: CatalogEntry) {
-  return isNotebookTool(entry) || (!entry.mcpStructured && entry.id === "models" && !!entry.runtimeParameters)
+  return isNotebookTool(entry) || (entry.id === "models" && !!entry.runtimeParameters)
 }
 
 export interface CodeModeHost {

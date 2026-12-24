@@ -1438,6 +1438,14 @@ export const Model = Schema.Struct({
 }).annotate({ identifier: "Model" })
 export type Model = Types.DeepMutable<Schema.Schema.Type<typeof Model>>
 
+// 目录没有用途字段，检索模型虽标记文本输出，实际返回向量或排序分数。
+const retrievalModel = /(?:^|[/._-])(?:embeddings?|embed(?:code)?|rerank(?:er|ing)?|e5|bge|voyage)(?:$|[/._-])/i
+
+export function isChatModel(model: Model) {
+  return model.capabilities.input.text && model.capabilities.output.text &&
+    !retrievalModel.test(model.api.id) && !retrievalModel.test(model.family ?? "")
+}
+
 export const Info = Schema.Struct({
   id: ProviderV2.ID,
   name: Schema.String,

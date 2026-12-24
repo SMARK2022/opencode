@@ -2,9 +2,9 @@
 
 > Status: verified
 >
-> Revision: R11
+> Revision: R14
 >
-> Approved revision: R11
+> Approved revision: R14
 >
 > Audit mode: full-scope
 >
@@ -12,7 +12,7 @@
 >
 > Implementation allowed: no further material changes without revision or rework
 >
-> Last updated: 2026-12-22
+> Last updated: 2026-12-24
 
 ## 1. Verbatim Requirement
 
@@ -24,15 +24,35 @@
 
 2026-12-22 21:19 用户再次确认发布方式：“请你将你的分支rebase到新的上面。” R9–R11 的发布父节点更新为最新 DEV，原分支与 PR 不变。
 
-新行为取代原来的 Code Mode-only 全局隐匿要求：**与 Notebook 相同的模式分流**，原生 Execute 存在时从普通模型工具列表和首轮内联目录移除，保留 Execute 的 search 与调用；当模式关闭或按既有 keep_tools 规则保留直接入口时，普通模型工具可用。按原统一选择过滤处理权限和替代 Execute，不再附加专用注册、属性或运行时路径。原 Task/YAML 范围不缩减。
+2026-12-22 当时行为是与 Notebook 同一模式分流（当时 OFF 允许直接 models）；2026-12-24 的后续原文覆盖 OFF 的产品行为，ON 的原统一选择过滤规则、权限和替代 Execute 继续生效。
+
+2026-12-24 用户原文（Dot 会话 13:56:21 JST）：
+
+> OK，1的话你可以进行相应的调整。2的话呢，我的理解是你不需要调整，因为Default本身反正我不觉得说你应该调整2这个。然后对于3这个，我认为是关闭Code Mode之后，它就可以把这个参数隐藏了。以及这些说明都隐藏了，也就是说这个字段，这个Prompt对应的这个提示字段，它本身就是一个可插入式的。如果Code Mode是打开的，它就插入。Code Mode是关闭的，那就关闭这个模型选择的功能。你可以进行完整的这个PR的工作树的拉取，拉取到你本地之后，我的理解是这样的，你刚刚说它符合Polytail，但是我的理解Polytail Polytail不只是你说的那些东西，它还有说希望说有一些东西的修改，在尽量在根源处修改，不要在下游泛化处这个影影响泛化的地方去进行修改。然后同时相应的这个修改应当降低它应用这个优化呀，一些修改的这个门槛，而避免说非得在某些非常非常极其特别的一些情况下才能享受到一些收益，享受到一些内容。对，差不多是这种思路。所以现在需要你做一件事情，就是说把那个工作树拉下来，然后同时去进行调整。然后如果有一些内容你认为是那些内容引入了一些问题，那你可以将其修改撤回到共同基线的那个一些Hunk段。对，也就是最终，如果你觉得某一些逻辑不合适，那你应该考虑的是说把这个其实让在你的新的commit里面，把那个内容撤回到共同基线段，而不是说又改成一个其他的版，又改成一个其他的这个和原来的相似，但又不完全一样的版本。我这个意思不是说你相对于共同基线不能改，而是说你这个内容，你如果觉得它本身共同基线更好，那你就直接把它去那个对应的Hunk还原成共同基线，而不是说你想还原，但你还原了一半，然后又又又又创造了一些新的Diff。对，反正我们的核心目标就是说以尽量小，尽量不是尽量小，就是相对于共同基线，尽量少的这个Hunk改动，以及更加精简泛化的这种改动来使获得这些收益。同时避免去增加过多的一些这个参数传递以及这种不必要的中间变量持有，还有创造这种不必要的内存开销
+
+2026-12-24 用户原文（Dot 会话 13:57:18 JST）：
+
+> 按照完整的Workflow来走，然后最终提交，最终你的内容，就是你拉取，然后去按照Workflow走完之后你进行分支的更新以及Commit，然后就是Commit到那个对应的那个PR的分支里面，这样PR就会更新。不要创建新的PR。或者新的分支。不需要合并到主线，只操作对应的Commit的PR。
+
+2026-12-24 用户原文（Dot 会话 14:02:26 JST）：
+
+> 哦，是这样的，我发现这个对应的这个Commit内容，它好像有Conflict，所以你可以去进行Rebase一下。
+
+2026-12-24 用户原文（Dot 会话 14:02:49 JST）：
+
+> Rebase的话，你可以这样，就是把之前的Commit去，就是把整个机，就是把整个Commit或者整个PR都去Rebase到对应的一个最新版，然后再去把这个Commit回放出来，然后再去构建你的Commit，然后这样两个Commit，最后你Force提交就OK。
+
+最新目标：Mode OFF 时关闭原生 models 查询以及 Task 显式调用选模（参数和字段说明均不展示，显式传参拒绝）；普通 Task、YAML 角色模型及已有 child 选择不受影响。Mode ON 保持批准的 Notebook 式统一分流（原生 Execute 可用时优先 Execute；既有 keep_tools、权限与同名扩展规则不变）。用户明确放弃本轮对具名 default 并发续调问题的额外调整；现有 default 逻辑及串行回归原样保留。确认第一性修复聊天模型分类、精简共同基线 diff 并验证目录工作量。目标终态 verified-implementation-and-commit，旧提交纯 rebase 到最新 DEV，第二个 commit 修订，精确 force-with-lease 更新原 PR 分支，不新建分支/PR，不合并主线。
 
 ## 2. Explicit Non-Goals
 
-目标是 fork 日常 CLI 的现有 task/execute 路径。原生 V2 builtins 当前没有 Code Mode（core/src/tool/builtins.ts 明列后续工作），不移植整套 V2 runtime/插件和非聊天模型商店。不改 CLI 全局模型字符串、SDK/HTTP 端点实现（其统一 Registry 列表自然包含 models）、模型权限策略、订阅凭据、调度、后台作业生命周期。独立分支，不合并。
+目标是 fork 日常 CLI 的现有 task/execute 路径。原生 V2 builtins 当前没有 Code Mode（core/src/tool/builtins.ts 明列后续工作），不移植整套 V2 runtime/插件和非聊天模型商店。不改 CLI 全局模型字符串、整个 Provider.list/getModel 的兼容合同、SDK/HTTP 端点实现（统一 Registry 列表仅在 Mode ON 含原生 models）、模型权限策略、订阅凭据、调度、后台作业生命周期；不新增属性、开关、依赖、状态表或修改已被用户暂缓的 default 恢复逻辑。独立分支，不合并。
 
 ## 3. Repository Context
 
 基线 94326a224577f5e4360674d9ebd523a260e65b9c，dev1-smark，干净克隆后建立 subagent-model-selection。R9 保留该原始需求固定基线，发布父提交更新为 DEV 已有 tip `661e14932026785a6feb33b569f20d9116534164`；同一远程 PR 分支、单提交，用户旧提交只撤回一次，独立当前检出用于在上游现有内容之上验证。适用 AGENTS.md 根/packages/opencode/test 与包级，CONTEXT.md V1 Session/Agent/Provider 分工、docs/adr/README.md（唯一 ADR 为 triage）、workflow、first-principles-planning、first-principles-engineering、canonical-plan 与 tdd。使用包内 bun test、正常 hooks、中文 conventional commit。
+
+当前发布共同基线为远端 DEV `0bef02f5688b73f60c1b1c6c9096bc7805514caf`；原始固定基线 `94326a224577f5e4360674d9ebd523a260e65b9c` 不变。原 PR 头 `a8221a8c23d766bf047d281697de5c6281b61980` 与 DEV 的 merge-base 为 `661e149`；已实际 fetch，干净 detached 工作树执行 `git rebase --onto 0bef02f 661e149 HEAD`，唯一冲突 execute.test.ts 的夹具同时保留 DEV echo/Config/Database 与 PR Provider.node/providerLayer：echo 仍为第六个参数，providerLayer 第七个参数、仅目录测试传入；其余变动自动回放，纯提交 `2f497ea55789903d244a7f31bf2b97c755dbf869`。git range-diff 确认唯一实质回放变化为该夹具合并；真实 Execute 测试 91 pass/0 fail/1006 assertions（22.40s）。此提交不带本轮修改；工作树无其他用户改动。最新 user 指示采用两提交并 force-with-lease，推送前重核远端 head/base。适用 repo AGENTS、opencode/test/schema AGENTS、CONTEXT、唯一 ADR、Workflow、first-principles-planning、policy、template；本 checkout 的 .opencode/skills 缺 diagnosing-bugs 与 tdd，环境已列技能也无二者，按 policy 的同等 red-green 条款执行并如实记录。
 
 ## 4. Files and Evidence Read
 
@@ -40,51 +60,65 @@
 
 R7 增补证据：`plugin/index.ts` 内置 `VscodeBridgePlugin` → `plugin/vscode-bridge.ts` 六个 tool → `tool/registry.ts` plugin.list/fromPlugin 以及原生 Tool.init + builtin → `session/tools.ts` inventory/eligible/catalog/executeOnly → `tool/code-mode.ts` searchOnly → `packages/codemode/src/tool-runtime.ts` prepare/searchIndex；原生 `runtimeParameters` 来自 `tool/tool.ts` 的原始 Decoder，插件 wrapper 不提供；`cli/cmd/debug/agent.handler.ts` 和 `server/routes/instance/httpapi/handlers/experimental.ts` 均正常读 registry；`session/tools.ts` 的 context.extra 已携带本轮 model；`util/record.ts` 为既有 type guard。R6 精确 head e31905b 已在隔离工作区按用户授权 reset --soft 到固定 R1 基线 94326a2，所有原改动保留。Ponytail 原则：删除重复注册、调用和临时装配，复用既有共享谓词与测试，不增属性和配置。
 
+本轮新增当前源码证据：`core/src/models-dev.ts:73–122`、`core/src/v1/config/provider.ts:24–96` 与 V1 `provider/provider.ts:1424–1438,1615–1667,1820–1948,2156–2209,2332–2355` 均无用途型字段；实际 API id/family 与输入/输出模态已有明确来源，config alias 真实 API id 独立于 registry key。`test/tool/fixtures/models-api.json` 5634 条记录、159 provider；67 条明确 Embedding/Reranking 的条目文本模态，另 18 条经官方模型合同确认的检索记录被目录描述误写为通用助手（Voyage 10、BGE 7、NV-EmbedCode 1）；22 条输出文本却无文本输入（音频/视频）。`tool/task.ts:69–99,120–134,157–175,577–585`、`tool/tool.ts:160–193`、`tool/registry.ts:240–387`、`tool/code-mode.ts:12–20,117–123`、`session/tools.ts:635–685`、`tool/json-schema.ts:24–26`、`config/config.ts:700–736`、V1 ShellTool init 及 core Task background schema omit 是共享 config 和运行守卫证据；HTTP/debug/内部 named Task 路径已检查。测试源 `test/session/execute.test.ts` 目录/模式/自定义覆盖 fixture，`test/tool/task.test.ts` 实际 YAML/显式/active child fixtures，`test/provider/provider.test.ts` 真实配置 alias，`test/fake/provider.ts`，`test/preload.ts`，parameters 快照都读到。R12 隔离验证见 §18；原始固定基线历史证据保留在 §22–24。
+
 ## 5. Current Behavior
 
 Markdown → ConfigAgentV1.Info → Agent 合并时 Provider.parseModel 不拆 #。TaskTool 取得 parent assistant；next.model 优先，否则用 parent 模型/variant；显式覆盖无槽位。恢复写入、首轮和 nudge 分别重建模型选择；SessionPrompt 在省略 variant 且 agent/model 相同时有默认值补全。SessionTools 读 registry.tools 建 inventory，经 ToolSelection.filter 后生成 Execute catalog 和 direct schemas；真实嵌套调用重读权限与可用成员。原始基线无模型目录。R6 中 models 在 SessionTools 的 installModelCatalog 额外挂入 inventory，又用 localAvailable 绕开 registry.ids；现按用户新要求移除两处，收敛到已存在的 Notebook 注册与可见性分流。
 
+当前纯 rebase 复现 two root causes：Provider 模态是通用能力字段，两个新消费者都把 output.text 当聊天分类，真实 retrieval API id 及输入能力没有用于用途判断；所有 mode 中 Task 静态 model schema/运行分支均存在，Registry.all 仅在 OFF 过滤 execute，不过滤原生 models。模式 OFF 的不正确表面来自动参与入口的 owner，非 prompt/chat 展示层。models 当前 flatMap 每个 provider 的全部匹配行、重复复制 providerID/name、默认 family 对每行 find、分页时再按 provider 重分组，实际成本集中在此投影。
+
 ## 6. Supported Input Domain and Reachability
 
-用户传 task.model 或 Markdown 前置 model；格式 provider/model 或 provider/vendor/model#variant，provider 取首个 / 前，# 后非空且唯一。显式 variant 必须可用。Agent 独立 variant 字段仍可用，二者同给时独立字段优先。没有指定时继承 fork 现有角色或父模型。查询仅投影 V1 已启用可聊天模型；同名模型来自不同提供者则使用完整复合 ID。Code Mode 的关闭、keep_tools、配置拒绝、同名插件取代原生 execute 都是已发布入口。
+用户传 task.model 或 Markdown 前置 model；格式 provider/model 或 provider/vendor/model#variant，provider 取首个 / 前，# 后非空且唯一。显式 variant 必须可用。Agent 独立 variant 字段仍可用，二者同给时独立字段优先。没有指定时继承 fork 现有角色或父模型。查询仅投影 V1 已启用可聊天模型；同名模型来自不同提供者则使用完整复合 ID。Code Mode 的关闭、keep_tools、配置拒绝、同名插件取代原生 execute 都是已发布入口。Code Mode OFF 仍可由用户/内部 Task 入口送入完整参数，故 Task owner 拒绝显式 model；默认及后台功能维持。普通 YAML 与已存选择仍受原 parser 和 Provider 档位规则约束。聊天模型分类型输入为 Provider 已启用 Model，文本 prompt 要求 input.text 和 output.text，真实 api.id/family 的 retrieval token 来自目录；不从用户可任意起名的 registry alias 猜用途。
 
 ## 7–9. Invariants, first divergence and responsibility
 
 |ID|约束|首处缺口/owner|已有行为|
 |---|---|---|---|
-|C|原生 models 与 Notebook 共享 Execute 优先分流，可搜索、调用、分页与筛选；模式关闭可直调；保持同名扩展既有覆盖；不泄露 provider options|原始基线 Registry 未注册 models；R6 SessionTools 特设私有注入，偏离正常入口；Provider.list 已提供就绪数据|execute.test.ts 的真实模式矩阵、同名自定义工具、会话限制与真实 search|
+|C|原生 models 与 Notebook 共享 Execute 优先分流，可搜索、调用、分页与筛选；模式关闭不公开原生 models；保持同名扩展既有覆盖；不泄露 provider options|原始基线 Registry 未注册 models；R6 SessionTools 特设私有注入，偏离正常入口；Provider.list 已提供就绪数据|execute.test.ts 的真实模式矩阵、同名自定义工具、会话限制与真实 search|
 |R|配置与 task 参数消费同一完整引用，保留 provider/model/variant|schema Model.Ref 已表示三元组但未提供上游 parser；Agent 使用不拆 variant 的旧接口|agent/config 已支持 Markdown 和单独 variant|
-|T|显式覆盖 > agent 配置 > 父消息；同 agent resume 无 override 保留 child 已选模型，指定则切换|Task 参数无 model，选择晚于 create，resume/nudge 各自投影|task.test.ts 已有 resume/xhigh 和 nudge、权限用例|
+|T|Mode ON 显式覆盖 > agent 配置 > 父消息；同 agent resume 无 override 保留 child 已选模型，ON 指定则切换|Task 参数无 model，选择晚于 create，resume/nudge 各自投影|task.test.ts 已有 resume/xhigh 和 nudge、权限用例|
+
+|M|目录和显式选模共用准确到现有目录证据的聊天模型分类：支持文本输入+输出且排除真实 retrieval 模型|Provider owner 未提供判定；两个消费者的 output.text 同时误收 85 已确认 retrieval、22 音视频专用目录条目|隔离真实 Execute catalog 红，Task 无效模型真实入口与 Provider alias fixture|
+|D|关闭 Code Mode 时原生目录不可发现，Task 无 model 提示，明确传入 model 在写会话前失败；开启模式保持原行为，background 独立开关不变|Task schema 和 run owner 均忽略 mode，Registry.all 仅过滤 execute；OFF 实际测试中 model 属性存在且调用成功|真实 execute 配置矩阵、Task OFF 显式调用红、四格 schema probe|
+|L|目录按已排序 provider、最新 family 日期和分页合同返回相同值，避免持有完整跨 provider 行表/重复查找|models.ts flatMap 全局 matching、每行 find/按页重复分组；实际 155935 比较/5466 text rows，最大 provider 617|实测 960 对照参数输出字节相同；详见 §18|
+|P|纯 rebase 历史提交 + 一个独立修订 commit，远端仅原分支, hooks/Guard/CI, 不合并|当前 PR base 已移动，实际 merge-tree conflict|已独立纯回放，91 Execute 测试绿，git range-diff 核对|
 
 ## 10. Single Approved Primary Path
 
-1. 移入上游纯 Model.Ref.parse 到 packages/schema/src/model.ts；沿用现有 ID brands；Agent 的 model 分支经它得到 modelID/providerID，加合并的 variant。仅新引用入口采用；全局 Provider.parseModel 和其它调用者保持原语义。无 model 的既有 variant-only 配置保持现状。
-2. 在共用 BaseParameterFields 增加可选 model / 描述（仅用户指定时覆盖）；新建和恢复均先解析显式引用，经现有 Provider.getModel 检查 provider/model、可聊天输出与指定 variant；无效覆盖在任何 child 写入前报错。仅在选择角色配置时，Task 调用共享的 Agent.modelVariant(agent, model, provider)：把原 createUserMessage 内的“配置 provider/model 一致、Provider.getModel、ModelNotFoundError 视为无选项、当前 variants 中有此 key 才采用”的原逻辑提取到 agent/agent.ts。普通 Prompt 同样调用该函数，Task 将经其解析的结果一次性持久化并传入精确提示路径；角色缺省、配置档已禁用时得到 undefined。父消息取已执行的 provider/model/variant；仅当没有明确选择、已存 child 选择或角色配置时，复用当前 DEV `ProviderTransform.inheritedVariant(ctx.extra?.model, variant)` 过滤父 Astra Persistent 隐式继承。显式和已存 child 档以 R8 已批准选择为准。将 currentModel 既有的存储→提示映射原样移入 session/session.ts 的 Session.promptModel；当前提示和 Task 读取已存 child 共享此函数：id→modelID、providerID 复用、存储 "default" 或缺省→消息无 variant，其余真实档原样。目录保留真实命名档 `default`，显式 #default 按与其它真实档相同的 Provider 校验。仅 Task 恢复已保存 child 的 "default" 时，还从现有 Session.findMessage 取这个 child 最近一条 user 消息（不向前搜索某个匹配型号的老消息）；若其 providerID/modelID 都与当前保存选择相同且其消息内 variant 正是 "default"，复用该真实档。否则采用 Session.promptModel 的通常解码。普通 Prompt 读取路径维持旧合同；不改 ACP、DB schema 或全局哨兵。反向写入由当前消息模型 `User.model.variant` 的声明 owner `packages/schema/src/v1/session.ts` 承担：把普通 Prompt 已有的 `id: model.modelID, providerID: model.providerID, variant: model.variant ?? "default"` 存储投影原样提取为纯 `storedModel(model: User["model"])` export。普通 Prompt 写入与 Task 预写/恢复直接从现有 `@opencode-ai/schema/session-v1` 导入并共享它；只在从消息模型到 Session 存储的投影中补哨兵，原本允许缺省的 Session V1 API 和其他写入者保持原样。将一次决定的 {providerID,modelID,variant} 交给 sessions.create 或 setAgentModel、两轮 ops.prompt 和原有元数据投影。resume 同角色沿用持久的 child 选择；若无 child 选择则回到已有 agent/父规则；换角色用该角色的配置，未配置时依从上游已有 child 模型；父任务后台完成通知保留当前 DEV 原样的父档位公式 `variant === "persistent" || currentParent.model?.variant === "persistent" ? currentParent.model?.variant : variant`。TaskPromptOps 的 prompt 函数传入完整 model 时，私有 prompt(input, exactModel=true) 把该判定交给 createUserMessage；普通调用和无 model 的父通知仍用默认 false。仅在 !exactModel 时应用现有 Agent 默认档回填。传入 variant 保持原值，包括 undefined；消息的默认档为 undefined，Session 库继续使用已有 "default" 哨兵。不开辟公开 flag 或新模型类型。
-3. R7：models 转为普通原生 `ModelsTool = Tool.define("models", ...)`；在 `tool/registry.ts` 与 task/read 等同一 `Effect.all` + `builtin` 表登记。Registry 已依赖 Provider.node 和 Agent，`Tool.init` 与现有插件覆盖顺序均复用；`all/ids/tools` 无新增接口或特殊列表。`SessionTools.resolve` 恢复 R1 前的统一 inventory 初始化和 `(yield* registry.ids()).includes(id)`，删除 installModelCatalog、localAvailable、hostedModels 以及两处 SessionPrompt 因临时 Tool.init 而新增的 Agent/Provider 装配，`test/session/tools.test.ts` 同样删除对应两个临时 mock（该文件回到基线）。保留 `allowed`/`selected` 原权限过滤、runChild、ctx.ask 和 MCP 查询。`tool/code-mode.ts` 保留 Notebook ID 来源和既有 `isNotebookTool` 为私有谓词（Notebook 专属提示仅在 Notebook 存在才出现）；将唯一共用分流谓词命名 `isExecutePreferredTool`，使用既有 `isNotebookTool(entry) || (entry.id === "models" && !!entry.runtimeParameters && !entry.mcpStructured)`。后半项复用已有原生来源识别，避免把同名自定义/MCP 工具误归类；不新建 Tool.Def/CatalogEntry 属性、配置、权限或注入函数。现有 `describeCatalog` 的 `searchOnly` 和 `SessionTools` 的 `hasExecute && isExecutePreferredTool` 都调用此谓词，保持 Notebook 逻辑和专属提示。原生 models 在 Execute 开启的混合/纯模式下不在模型顶层 schema 或首轮内联签名，真实 search 索引包含它。模式关闭显示直接 tools.models；若原生 Execute 被权限拒绝或被自定义工具替代，严格沿用 Notebook 既有模式规则（混合/保留直接入口时 models 直调；纯 Execute 模式已有全局去除普通工具规则保持原状）。Registry ids / debug / HTTP 管理列表与 Notebook 一样现在包含 models；这些列表不是 Provider Turn 的顶层工具表。用户同名 models 扩展仍以 registry 最后注册项覆盖；混合模式保留原直接入口。原生查询的排序复用 Task 的当前助手消息读取路径：使用已经持久化的 `ctx.sessionID`、`ctx.messageID` 调用 `MessageV2.get`，取 `info.role === "assistant"` 时的类型明确的 `info.providerID`；Registry 已有 Database 依赖，Models 捕获现有 `Database.Service`。普通 SessionTools 与 debug agent 均先保存当前助手消息，真实上下文无需新属性、额外注入或 unknown 解码。此变更只将 R6 自建叶移回工具 owner，未引入第二种查询实现。
-4. 模型工具的参数与投影放在 tool/models.ts：读取当前 Provider.list 的启用项，使用 registry keys（不是 api.id）与 variant 名，筛聊天输出；支持 query/provider/offset/limit（默认20，最多100）及 all（默认浏览仅各 provider/family 最新日期，搜索或 all 展开）。有当前 provider 上下文则其优先，其后 ID、发布日期、确定性 ID；按页返回 total/next/providers，组内只暴露完整 id、name、variants、可用的 cost/status/release 字段。无 provider/模型敏感 options、密钥或连接配置；outputSchema 与 program.value 对应，走宿主已有解码与工具记录。调用名沿 fork tools.$opencode.models。
+1. 移入上游纯 Model.Ref.parse 到 packages/schema/src/model.ts；沿用现有 ID brands；Agent 的 model 分支经它得到 modelID/providerID 和独立 variant 优先级；保留纯回放中 `applyConfiguredModel` 的完整原 helper 和调用 hunk（直接按当前纯回放 HEAD 精确还原，不创造替换版本）。实际 Guard 证明内联扩大 Agent.state 的 cc-excess 14→17，已用相同 shape.measure 隔离验证精确还原后回到14；该 helper 是 Guard 要求的必要局部职责分解。保留共享 Agent.modelVariant。仅新引用入口采用；全局 Provider.parseModel 和其它调用者保持原语义。无 model 的既有 variant-only 配置保持现状。
+2. 在共用 BaseParameterFields 增加可选 model / 描述（仅用户指定时覆盖）；TaskTool 与 V1 ShellTool 一样在实例内 init thunk 解码已有 `codeMode.configuration(cfg.codemode)`（包含 JSON 和 env override），无需新 cfg 字段、传参或独立读取 env；字段裁剪沿既有 background wire schema 同一机制，用 `Parameters.mapFields(Struct.omit(omitted))` 一次去除 OFF 的 model、background 不启用的 background（有隐藏字段时 ToolJsonSchema.fromSchema，四格已验证，保留 full runtime decoder 供显式报错）。删除仅为旧 background 展示而存在的 BaseParameters；Task.run 取得现有 cfg 后，将已存在的 background 开关校验和新增 OFF model 校验合并为同一 Task owner 内的私有 `validateEnabledOptions(params, cfg.codemode)`（Effect.fnUntraced，捕获已有 flags/codeMode），在访问会话、审批、Provider 之前调用。仅在 params.model 已提供时解码共享 configuration；background 仍且仅 true 时拒绝未启用。无新增配置读取、公开参数、状态或 fallback；Guard 真实 cc-excess 25>23，同一 shape.measure 实验将大 run 降至21，保持原错误语义和入口。原外层 TaskPrompt.description 无模型查询文字，只有 model 字段描述，裁剪即隐藏。新建和恢复均先解析 ON 显式引用，经现有 Provider.getModel 检查 provider/model、共享 Provider.isChatModel 与指定 variant；无效覆盖在任何 child 写入前报错。仅在选择角色配置时，Task 调用共享的 Agent.modelVariant(agent, model, provider)：把原 createUserMessage 内的“配置 provider/model 一致、Provider.getModel、ModelNotFoundError 视为无选项、当前 variants 中有此 key 才采用”的原逻辑提取到 agent/agent.ts。普通 Prompt 同样调用该函数，Task 将经其解析的结果一次性持久化并传入精确提示路径；角色缺省、配置档已禁用时得到 undefined。父消息取已执行的 provider/model/variant；仅当没有明确选择、已存 child 选择或角色配置时，复用当前 DEV `ProviderTransform.inheritedVariant(ctx.extra?.model, variant)` 过滤父 Astra Persistent 隐式继承。显式和已存 child 档按本节已定义的选择保持不变。将 currentModel 既有的存储→提示映射原样移入 session/session.ts 的 Session.promptModel；当前提示和 Task 读取已存 child 共享此函数：id→modelID、providerID 复用、存储 "default" 或缺省→消息无 variant，其余真实档原样。目录保留真实命名档 `default`，显式 #default 按与其它真实档相同的 Provider 校验。本轮用户明确暂缓具名 default 并发队列的已知问题，不修改下文既有选择/恢复、消息/存储或队列实现；原有所有串行测试保留。仅 Task 恢复已保存 child 的 "default" 时，还从现有 Session.findMessage 取这个 child 最近一条 user 消息（不向前搜索某个匹配型号的老消息）；若其 providerID/modelID 都与当前保存选择相同且其消息内 variant 正是 "default"，复用该真实档。否则采用 Session.promptModel 的通常解码。普通 Prompt 读取路径维持旧合同；不改 ACP、DB schema 或全局哨兵。反向写入由当前消息模型 `User.model.variant` 的声明 owner `packages/schema/src/v1/session.ts` 承担：把普通 Prompt 已有的 `id: model.modelID, providerID: model.providerID, variant: model.variant ?? "default"` 存储投影原样提取为纯 `storedModel(model: User["model"])` export。普通 Prompt 写入与 Task 预写/恢复直接从现有 `@opencode-ai/schema/session-v1` 导入并共享它；只在从消息模型到 Session 存储的投影中补哨兵，原本允许缺省的 Session V1 API 和其他写入者保持原样。将一次决定的 {providerID,modelID,variant} 交给 sessions.create 或 setAgentModel、两轮 ops.prompt 和原有元数据投影。resume 同角色沿用持久的 child 选择；若无 child 选择则回到已有 agent/父规则；换角色用该角色的配置，未配置时依从上游已有 child 模型；父任务后台完成通知保留当前 DEV 原样的父档位公式 `variant === "persistent" || currentParent.model?.variant === "persistent" ? currentParent.model?.variant : variant`。TaskPromptOps 的 prompt 函数传入完整 model 时，私有 prompt(input, exactModel=true) 把该判定交给 createUserMessage；普通调用和无 model 的父通知仍用默认 false。仅在 !exactModel 时应用现有 Agent 默认档回填。传入 variant 保持原值，包括 undefined；消息的默认档为 undefined，Session 库继续使用已有 "default" 哨兵。不开辟公开 flag 或新模型类型。
+3. R7：models 转为普通原生 `ModelsTool = Tool.define("models", ...)`；在 `tool/registry.ts` 与 task/read 等同一 `Effect.all` + `builtin` 表登记。Registry 已依赖 Provider.node 和 Agent，`Tool.init` 与现有插件覆盖顺序均复用；`all/ids/tools` 无新增接口或特殊列表。`SessionTools.resolve` 恢复 R1 前的统一 inventory 初始化和 `(yield* registry.ids()).includes(id)`，删除 installModelCatalog、localAvailable、hostedModels 以及两处 SessionPrompt 因临时 Tool.init 而新增的 Agent/Provider 装配，`test/session/tools.test.ts` 同样删除对应两个临时 mock（该文件回到基线）。保留 `allowed`/`selected` 原权限过滤、runChild、ctx.ask 和 MCP 查询。`tool/code-mode.ts` 保留 Notebook ID 来源和既有 `isNotebookTool` 为私有谓词（Notebook 专属提示仅在 Notebook 存在才出现）；将唯一共用分流谓词命名 `isExecutePreferredTool`，使用 `isNotebookTool(entry) || (entry.id === "models" && !!entry.runtimeParameters)`；runtimeParameters 只由原生 Tool.init 捕获、MCP/custom 不提供，删除重复 mcpStructured 判断，Notebook 原谓词保持。后半项复用已有原生来源识别，避免把同名自定义/MCP 工具误归类；不新建 Tool.Def/CatalogEntry 属性、配置、权限或注入函数。现有 `describeCatalog` 的 `searchOnly` 和 `SessionTools` 的 `hasExecute && isExecutePreferredTool` 都调用此谓词，保持 Notebook 逻辑和专属提示。原生 models 在 Execute 开启的混合/纯模式下不在模型顶层 schema 或首轮内联签名，真实 search 索引包含它。在 Registry.all 的现有 mode.enabled 过滤中同时排除 OFF 原生 models（以 id 和 runtimeParameters 识别原生，不删同名 plugin/MCP，原 execute 过滤原样保留），让 ids、tools、debug 与 HTTP 同一源列表一致。Mode ON 时若原生 Execute 被权限拒绝或被同名自定义工具替代，严格沿用 Notebook 既有模式规则（混合/保留直接入口时 models 可直调；纯 Execute 既有规则不变）。不再向 OFF 模型工具列表、提示和目录注册原生 models。用户同名 models 扩展仍以 registry 最后注册项覆盖；混合模式保留原直接入口。原生查询的排序复用 Task 的当前助手消息读取路径：使用已经持久化的 `ctx.sessionID`、`ctx.messageID` 调用 `MessageV2.get`，取 `info.role === "assistant"` 时的类型明确的 `info.providerID`；Registry 已有 Database 依赖，Models 捕获现有 `Database.Service`。普通 SessionTools 与 debug agent 均先保存当前助手消息，真实上下文无需新属性、额外注入或 unknown 解码。此变更只将 R6 自建叶移回工具 owner，未引入第二种查询实现。
+4. 分类放在 V1 Provider owner，导出纯 `isChatModel(model: Model)`：`input.text && output.text` 且真实 API id 或 family 不命中检索用途 token `/(?:^|[/._-])(?:embeddings?|embed(?:code)?|rerank(?:er|ing)?|e5|bge|voyage)(?:$|[/._-])/i`。目录/Task 都调用这一 owner，拒绝把用户别名当真实模型 ID；无统一类型字段，因此只根据源已有能力和已验证真实 retrieval token，当前模型分类证据范围仅检索、输入/输出文本能力，其他不具备明确用途合同的模型保留现有 Provider 合同，不改变 Provider.list/getModel 的通用消费行为。工具参数和分页投影在 tool/models.ts：读取当前 Provider.list 的启用项，使用 registry keys（不是 api.id）与 variant 名，调用 Provider.isChatModel；支持 query/provider/offset/limit（默认20，最多100）及 all；limit、offset 缺省值20、0移到两者已有 Schema 解码所有者 `Schema.withDecodingDefault(Effect.succeed(...))`，沿现有 WebFetch format 模式；工具消费已解码值，删除生成器中两处 ?? 默认，不改 wire optional、验证范围和返回字段。实际 Schema/ToolJsonSchema 隔离探针验证缺省、显式 100/3、0/101/-1 拒绝，wire 无 required；Guard 同一 shape.measure 由2降至0（默认浏览仅各 provider/family 最新日期，搜索或 all 展开）。有当前 provider 上下文则其优先，其后 ID、发布日期、确定性 ID；按已经排序的 provider 逐组过滤、按日期/id排序；默认浏览时以临时 family→最新日期 Map 对已排序行单次筛选（同日版本保留，与无 family、query/all 原语义一致）。仅持有当个 provider 的候选行和实际页结果；按此前累计 total 计算该组 slice 起止边界，累加总数，非空页组直接投影。保留原 total/next/providers，组内只暴露完整 id、name、variants、可用的 cost/status/release 字段；删除 flatMap 全局 matching、每行重复 find、页内 Map+重复 filter 及候选 row 的 providerID/name 复制。所有 query/provider/all/offset/limit 行为不变；实际页仍按模型条数计数（不是 provider）。无 provider/模型敏感 options、密钥或连接配置；outputSchema 与 program.value 对应，走宿主已有解码与工具记录。调用名沿 fork tools.$opencode.models。
 
 ## 11–12. Secondary path and workaround
 
-保留原生/替换 Execute、直接工具和 MCP 查找既有合同；代码模式关时正常直连工具仍可用。task 的 invalid task_id、后台、nudge 均经过同一次模型选择。不增加 fallback、第二个 YAML loader、模型缓存、环境开关或备用 Provider。删三处重复的 next.model ? undefined : variant 分支。R7 沿统一 registry 去掉额外宿主安装和 availability 分支及其服务补装；没有额外回退路径。
+保留原生/替换 Execute、直接工具和 MCP 查找既有合同；Mode OFF 正常直接工具与同名扩展仍可用，仅新的原生 models 与调用时模型 override 明确关闭（用户要求的模式分支，不是失败后替代）。无新 alternate success path，诊断分支比率 0%。task 的 invalid task_id、后台、nudge 均经过同一次模型选择。不增加 fallback、第二个 YAML loader、模型缓存、环境开关或备用 Provider。删三处重复的 next.model ? undefined : variant 分支。R7 沿统一 registry 去掉额外宿主安装和 availability 分支及其服务补装；删除 models 全局候选表和重复分组、重复分类条件和 BaseParameters；applyConfiguredModel 由于实际 Guard 约束完整恢复纯回放版，不保留中间内联。没有额外回退路径。
 
 ## 13–15. Traceability and file plan
 
 |需求/概念|目标文件及职责|外部观察|
 |---|---|---|
-|C 登记/可见性/字段投影|packages/opencode/src/tool/{models,registry,code-mode}.ts 与 src/session/tools.ts：原生登记、共享 Execute 优先谓词、原 inventory 与 registry.ids 检查；prompt.ts 清除临时装配|test/session/execute.test.ts：真正 search 结果含 models、首轮签名不含、混合和纯模式顶层隐藏、模式关闭直调、权限拒绝过滤、同名扩展按既有规则；查询字段及分页不变|
+|C 登记/可见性/字段投影|packages/opencode/src/tool/{models,registry,code-mode}.ts 与 src/session/tools.ts：原生登记、共享 Execute 优先谓词、原 inventory 与 registry.ids 检查；prompt.ts 清除临时装配|test/session/execute.test.ts：真正 search 结果含 models、首轮签名不含、混合和纯模式顶层隐藏、模式关闭不出现原生 models、权限拒绝过滤、同名扩展按既有规则；查询字段及分页不变|
 |R/实例和调用复用上游解析|packages/schema/src/model.ts，packages/opencode/src/agent/agent.ts|test/tool/task.test.ts 读真实 Markdown，子 prompt 得到具名渠道与档位|
 |T/存储投影|packages/opencode/src/session/session.ts 提取原 currentModel 的读取投影；prompt.ts 与 task.ts 共用|同一 child 无档首轮及恢复的实际消息，两次无档；Session 仍 default|
 |T/动态优先、更新已有选择及后续两轮|packages/opencode/src/tool/task.ts；处理明确无档位，在 src/session/prompt.ts 的内部 task prompt 边界映射，不添加公共选项|test/tool/task.test.ts 覆盖选择、无效值无新会话、同会话覆盖/沿用与 nudge；在现有 test/session/prompt.test.ts 验证实际消息|
 |T/公开工具请求协议|既有 `packages/opencode/test/tool/__snapshots__/parameters.test.ts.snap` 的 `task` JSON Schema 快照项目|`test/tool/parameters.test.ts` 通过 `ToolJsonSchema.fromSchema(Parameters)` 检查模型接收的工具 schema；`properties.model` 为可选字符串，`required` 和其余项目保持原值|
-|验收过程|本文件；独立分支与 PR|两道独立审计与 CI|
+|M/共同 Provider 分类|packages/opencode/src/provider/provider.ts 纯 isChatModel；tool/models.ts 与 task.ts 调用；无分类字段或 Provider 通用列表修改|实际 Provider alias 和真实目录数据来源；真实 Execute 搜索/默认页排除 retrieval 与转录，普通多模态保留；Task 显式真实 retrieval/alias/转录拒绝无 child 写入|
+|D/Code Mode 模型能力开关|tool/registry.ts 原 all 出口；task.ts init thunk 共享 mode 解码、单次 schema 裁剪、run 复用 cfg 并在原信任入口拒绝 OFF model|execute.test.ts 模式矩阵含 JSON/env/keepTools、schema model 属性/说明和 registry.ids/实际工具，兼顾 background on/off；task.test.ts 实际 YAML/no override 与 OFF 显式新建/恢复无副作用|
+|L/分页工作量|tool/models.ts 同一查询 owner 直接逐组分页及 latest Map；旧输出语义不变|跨 provider 页边界、all/default/query、同日并列、空页；当前真实 fixture 960 对照探针及工作量|
+|验收过程|本文件；既有 branch、两个 commit 与 PR|两道独立审计、真实本地 Guard/typecheck/tests 与远端 CI、精确 lease|
 
 ## 16–17. TDD and comments
 
-每条 slice 在改对应 production 之前跑红：① YAML provider/nested-id#variant 的实际 task 提示与存储；②调用时 model 覆盖 YAML、无效 variant 拒绝、新建→继续→显式换档、nudge；③真实 Execute 脚本实际返回预期 provider-qualified ID/variant、provider/query 筛选与分页的 total/next/空页，混合/仅 Execute/关闭/禁用入口/替换 Execute 四类已有契约用已有夹具联查；无网络模型请求。按仓库规则不留仅验证中间实现的断言。只为确有必要的 variant default/已有原生身份识别写简短中文原因注释。R7 改现有模型查询测试增加真实 search，验证返回 `$opencode.models` 并调用；模式矩阵将始终隐藏、registry.ids 不含与 denied 始终隐藏的过时断言改为 Notebook 一致的预期；自定义 execute 测试预期混合模式直接 models 可用，同名自定义 models 的测试仍通过。用原始基线证实新增能力红：models 缺失；用 R6 证实旧实现对直接入口/搜索优先范围不满足新需求。其他任务/模型配置/快照回归照旧。
+每条 slice 在改对应 production 之前跑红：① YAML provider/nested-id#variant 的实际 task 提示与存储；②调用时 model 覆盖 YAML、无效 variant 拒绝、新建→继续→显式换档、nudge；③真实 Execute 脚本实际返回预期 provider-qualified ID/variant、provider/query 筛选与分页的 total/next/空页，混合/仅 Execute/关闭/禁用入口/替换 Execute 既有契约用已有夹具联查；无网络模型请求。按仓库规则不留仅验证中间实现的断言。只为确有必要的 variant default/已有原生身份识别写简短中文原因注释。模式矩阵以 ON 存在/可搜索、OFF 隐藏原生工具和 Task 字段作为同一正反用例；删掉中间 R7 本身引入的 OFF 直调断言及实际执行，保留 base 对普通工具、Notebook、custom execute/models 与权限的原断言补足 ON/OFF，新增 background 矩阵沿已有 fixture 原样。Task 的新 ON 模型选择测试新增 retrieval/alias/转录（真实数据/配置项，包括 voyage/voyage-4-lite、workers-ai/@cf/baai/bge-m3，以及 family=gemma 的 bge-multilingual-gemma2 和 family 缺失的 nv-embedcode-7b-v1），明确拒绝无 child；OFF 复用 YAML fixture 但只验证正常 YAML、提供显式 model 的新建和恢复失败且无持久化变更，结合 ON 行为为完整回归（原始固定基线没有任何调用时选模和目录，因此 ON 即 red；OFF 为原 baseline 应保留的联查）。目录新增跨 provider/页边界以及同日版本保留，覆盖原始基线根本不存在的功能；不为已撤回的中间实现保留断言。单用 model status/成本/variants 现有快照及业务测试保持。
 
 ## 18. Verification
 
-在 packages/opencode 运行 bun test --timeout 30000 test/tool/task.test.ts、bun test --timeout 30000 test/session/execute.test.ts，以及受影响区域 test/agent/agent.test.ts、test/config/config.test.ts、test/session/prompt.test.ts 和 bun run typecheck；schema 在其包中运行对应检查。最后 git diff --check、必要的实际仓库 commit/push hooks、更新既有 PR #19 的 `subagent-model-selection`，只对该远端分支以 e31905b24e1a0e4d68ffd4e439677463805fa2a1 为 lease 预期执行 force-with-lease，不新建远端分支、不合并；检查该 PR 的实际 required jobs。若基础设施失败精准重试；自身回归撤回本次提交到工作区修改、复审、仅对该分支 --force-with-lease。
+实际 Bun 1.4.4 及冻结依赖 2389 packages 已安装。正式 red/green，packages/opencode 运行 `bun test --timeout 30000 test/session/execute.test.ts test/tool/task.test.ts test/provider/provider.test.ts`，先选择专项行为、扩至完整三文件，再运行 R11 原10文件全量回归（含 provider 测试共11文件），schema `bun test ./test`；两包 `bun run typecheck`（opencode 可按 repo 原已验证完整单线程配置）。根目录 `git diff --check`、真实 `bun script/guard/gate.ts commit --message <commit-msg>`，正常 Git hooks，独立实现审计后创建第二 commit。实际旧 commit 2f497ea 已回放；当前远端 head a8221a8 与 base 0bef02f，推送前重查真实 ref；使用明确授权的 `git push --force-with-lease=refs/heads/subagent-model-selection:a8221a8c23d766bf047d281697de5c6281b61980 origin HEAD:refs/heads/subagent-model-selection`，若本地无 git auth，GitHub 已授权用户 SMARK2022 的 connector 可将实际已验证两提交树上传为 blobs/tree/commit，校验每个树 SHA 与 local commit 完全一致，保留两提交的先后关系与内容，通过 expected_sha=旧 HEAD 的 ref 更新（前提满足、明确拒绝时不替换工具规避）；远端 commit SHA 可因作者元数据变化，记录本地与远端真实 SHA。只有两提交准确、PR no conflict、真实 required jobs 通过才完成。若 CI transient 按授权重试；确定性当前回归修订同计划重新验收，保留旧回放提交，不合并、不建新分支/PR。
+
+当前实际隔离反馈：复制 HEAD 测试到 /tmp/pr19-plan-probe（相对 import 转绝对、依赖链接），正常 package bun test 指定该文件 `-t 'Execute browses and pages|execute display switches'`：5 pass/4 fail/94 assertions，目录包含 openai/text-embedding-3-small、三个 OFF 场景实际 model=true。实际 Task fixture 只读副本指定 codemode:false，`-t 'selects the child model from Markdown'`：0 pass/1 fail/1 assertion，OFF 的有效 #low 实际成功（Expected true/isFailure, received false）。候选 schema 独立运行真实 `ToolJsonSchema.fromSchema(Parameters.mapFields(Struct.omit(omitted)))`，四格 model/background 恰与对应 enabled 一致，三个 required 键不变；无正式生产测试改动。真实 models dataset 5634：67 个明确描述 retrieval 记录全部命中；完整扫描还识别 18 个误标描述：10 个 Voyage、7 个 BGE（含 family=gemma 模型）、1 个 NV-EmbedCode（无 family）；共85条。实际目录 ID/family 扫描命中85条，四个实际反例均由扩展后的单一 regex 排除，未按通用描述、tool_call 或其他泛化 token 误杀普通聊天模型。主要一手合同：Voyage https://docs.voyageai.com/docs/embeddings 与 https://docs.voyageai.com/docs/choose-a-model；BGE https://developers.cloudflare.com/workers-ai/models/bge-m3/ 与 https://huggingface.co/BAAI/bge-multilingual-gemma2；NVIDIA https://huggingface.co/nvidia/NV-EmbedCode-7b-v1。22 条音频/视频专用确无文本输入。R13 用 /tmp/pr19-plan-probe/pagination.mjs 重跑同一分类、相同 provider 排序及 query/provider/all/offset/limit 960 组合字节一致；实际5359 个可聊天候选，最大 provider 617，原跨供应商持有完整候选表，候选逐组最多持有617个行（不计输入本已有目录）；同一机器50轮查询计算 5.34ms→3.30ms；family 计算探针此前 155935 次比较降为每行一次访问。这不是端到端 CI 性能声明。原始固定基线缺失 models/Task model/YAML #variant，保留此前真实红/绿记录；纯 rebase 91/0 是独立旧提交验证。
 
 隔离实验：在独立临时副本运行现有 test/session/prompt.test.ts 角色 xhigh 场景，追加一次真实 taskOps.prompt（同模型、无档、noReply），检查生成 user 消息及 Session.get。基线 message=xhigh、session=xhigh，断言失败；应用 §10 私有 exactModel 后 message=null（无档）、session=default，原有普通 prompt 断言与新增断言均过（1 测试/6 断言）。生产工作树此前仅 plan 变动。
 
@@ -106,7 +140,7 @@ R7 独立验证（2026-12-22，Bun 1.4.4，工作目录 packages/opencode）：�
 
 ## 19–20. Budget, risks, follow-up
 
-R6 原有 13 个文件为已验证参考。R7 增加 registry.ts、code-mode.ts 两个既有文件的窄改动，删除 test/session/tools.test.ts 中临时 mock（该文件回到基线），预计共 14 个文件含计划；本轮 production 净减少约 15–25 行，不改锁文件、工作流、外部组件。实际风险为同 provider 多渠道 ID、同模型默认档被二次推断、权限与可见性泄漏，均有上述 seam。R7 调查实际读取 registry.tools/ids 的 debug agent 与 HTTP 工具列表；新登记自然可见，和 Notebook 一致。分类表共享两个消费者；无新增概念、依赖、通用配置或脚本沙箱分支。无需用户选择。Follow-up：原生 V2 独立 runtime 的 Code Mode 未实现，针对现有 fork CLI 的移植不扩展该 runtime。拒绝建立泛化模型路由、权限例外或强制真实付费调用。
+纯回放相对最新共同基线 15 文件；生产 10 文件 +244/-64=+180 行。新调整的生产范围仅 5 个实质位置：Provider 分类（新增文件进 diff 是 provider.ts，既有文件）、Task 参数及调用入口、Registry.all 现有过滤、models 查询投影、Agent 恢复纯回放 helper（本轮无新增 diff）、code-mode 删除重复条件。估算实际 production 总净增小于 215 行，以行为及 hunk 为准；不为净行数弱化完整性，当前 Guard 真实要求的必要职责拆分以相同 shape 测量复核、正式 staged Guard 再跑。测试预计新增或调整 execute.test.ts、task.test.ts、provider.test.ts，schema 静态 ON 快照及其余既有测试保持。不增加不必要参数或状态；新增 Provider owner 判定与 Task 私有 feature 校验分别承担共享域分类和真实执行门禁，分页默认规范化进原 schema 不需新 helper。无其他生成物、锁文件、工作流、外部组件。精确预算验证 `git diff --numstat 0bef02f HEAD/工作树`，与纯回放同基线比较生产 hunk、增删行、净增及被还原 hunk。用户选定本轮不改 default，并发队列中两个 default 语义映射同值但消息稍后出现是已确认 follow-up；原 R11 串行语义及测试保持。其他 follow-up：原生 V2 Code Mode 未实现；上游无类型字段的第三方任意 ID 用途无法全量判断，现有已验证规则不声称覆盖不可识别 provider。真实风险：配置 alias 与 API id 不同、同日排序、关闭模式但元素由 custom/plugin 替代；上面有实测/真实测试 seam。不增无证据 fallback、配置、缓存或权限例外，无新诊断决策。
 
 ## 21. Audit Contract
 
@@ -726,3 +760,209 @@ SessionTools 的生产差异只有分类谓词的导入和调用两处。已删�
 
 ## Release verdict
 APPROVE：放行 R11 的上述实际实现树，可按既定流程提交并更新原 PR。远端 Guard 以新提交的实际结果为准。
+
+
+## R12 Revision Delta（2026-12-24）
+
+- Source：§1 四条原始 user 消息；取代 R11 的 OFF 直接模型目录及无条件 Task model。显式用户决定不调整已确认的 default 并发问题。
+- Changed body：§1–20 全部仍有效的旧行为在同一完整文档保留，增加 M/D/L/P、对应所有者/入口/测试及实际反馈；删除过时 OFF 直调测试与说明；删除单用 helper 和重复查找/全局候选持有，保留原 model parser、role/default/存储、Task nudge、Notebook、原生权限和插件规则。
+- Fixed R1 baseline 94326a2；当前发布共同基线 0bef02f；原 HEAD a8221a8 纯回放 2f497ea，唯一冲突的两方夹具语义保留。交付两个 commit，旧提交公开历史重放 + 新提交；仅预期旧 HEAD 精确 lease 更新原分支。纯回放 91 pass，0 fail；新方案实际 red 和隔离验证见 §18。无当前 R12 正式生产改动。
+- Plan audit R12：pending, full-scope。
+
+### R12 independent plan audit, round 1 (full scope), Dot adversarial_auditor, GPT-6.2 Astra Ultra
+
+## Blocking findings
+
+### B-01：两个目录中已有的向量模型仍会被当成聊天模型
+
+- Violated invariant: M 要求目录与 Task 显式选模排除已确认的检索模型。
+- Evidence class: observed
+- Producer and execution path: Provider 从目录读入模型 ID、family 和模态；`ModelsTool` 与 `TaskTool.requestedModel` 都将使用计划中的 `Provider.isChatModel`。我对仓库中两条实际记录运行了 §10.4 的完整判断：`voyage/voyage-4-lite`（family `voyage`）与 `workers-ai/@cf/baai/bge-m3`（family `bge`）均为文本输入、文本输出，判断结果均为 `true`。
+- Source evidence: `packages/opencode/test/tool/fixtures/models-api.json:7437–7450,76817–76830`；`packages/opencode/src/provider/provider.ts:1615–1667`；`packages/opencode/src/tool/models.ts:53–65`；`packages/opencode/src/tool/task.ts:124–135,300–320`。[Voyage 的模型文档](https://docs.voyageai.com/docs/embeddings)和 [Cloudflare 的 BGE-M3 接口](https://developers.cloudflare.com/workers-ai/models/bge-m3/)均确认这些模型返回向量。
+- Canonical-plan evidence: §6、§7–9 M、§10.4、§18。§18 的 67/67 只统计描述明确标注用途的记录；上面两条的目录描述都把它们写成通用助手，故跳过了真正的反例。
+- Responsibility owner: 已选定的 V1 Provider 聊天模型分类入口。
+- Concrete behavioral consequence: 启用相应 provider 后，原生目录会推荐这两个模型；Task 接受显式选择并先创建或更新子会话，随后将聊天任务发往向量模型。
+- Pre-R1 baseline behavior on the same path: 固定基线没有可推荐它们的原生模型目录或可显式指定它们的 Task 参数；纯回放版本仅检查文本输出，同样误收。R12 所承诺的这项修复在具体目录条目上尚未完成。
+- Round basis: introduced by delta
+- Minimal correction direction: 在同一个 Provider 判定里覆盖目录中已核实的检索家族，并用上述真实条目验目录和 Task 两个消费者；无需扩展 Provider 通用接口、改变默认模型或引入在线查询。
+
+## Non-blocking findings
+
+无。
+
+## Follow-up
+
+维持具名 `default` 并发续调与原生 V2 Code Mode 两项既有范围决定。无法识别的自定义模型可以保留为局限；B-01 中两个已知 API 模型有明确的提供者合同。
+
+## Rejected speculation
+
+未要求按 `tool_call` 淘汰不能调用工具的聊天模型，也未要求识别所有未来的第三方别名。
+
+## Requirement and traceability coverage
+
+已复核固定基线、纯回放后的实际改动及 R12 完整需求。`git range-diff` 显示冲突整合保留了 DEV 的 echo 测试夹具与 PR 的 Provider 测试夹具。Task 的展示协议与实际解码可分别裁剪和拒绝；Registry 共同出口覆盖 Session、HTTP 与 debug；YAML 配置、child 恢复、分页和现有权限路径均有可执行验证。仅 M 的分类实验漏掉上述有生产者证据的记录。
+
+## Primary-path and fallback verdict
+
+模式开关归 Task 与 Registry，分类由 Provider 统一提供，目录按 provider 分页。B-01 可在既定路径修正，无需备用成功路径。
+
+## Release verdict
+
+BLOCK：canonical plan R12 暂不放行。
+
+## R13 Revision Delta（2026-12-24）
+
+- R12 B-01 已核实：Voyage 官方文档、Cloudflare/BAAI 模型卡证实实际 API 是 embedding；全目录扫描再确认 BGE family=gemma 与 NV-EmbedCode 无 family 两个真实模型，核验官方模型卡。修订 §4/6/7–9 M、§10.4、§13–18：仅扩大同一 Provider 判定有证据的 token 为 embedcode、bge、voyage，增加上述真实记录的 tests；无新接口、属性、层、分支或机制。85 个匹配，逐组分页 960 对照再次通过。
+- 旧 R12 判决保留；全部原始需求、其他 owner/路径、固定/发布基线、两提交和真实验证维持。R13 独立 plan full-scope 待审。
+
+### R13 independent plan audit, round 2 (full scope), Dot adversarial_auditor, GPT-6.2 Astra Ultra
+
+## Blocking findings
+
+No blocking findings.
+
+## Non-blocking findings
+
+无。
+
+## Follow-up
+
+保持具名 `default` 并发续调、原生 V2 Code Mode 和无法识别用途的第三方自定义模型三项既有范围决定。
+
+## Rejected speculation
+
+无需扩大模型类型定义、引入用途查询服务，或以 `tool_call` 等通用能力作为聊天模型的必要条件。
+
+## Requirement and traceability coverage
+
+R12 B-01 已解决。独立检查目录中含 `voyage`、`bge`、`embedcode` 的 22 条实际记录，并对照 R13 的正式分类表达式逐项验证，均正确排除。包括 family 为 `gemma` 的 BGE 模型、无 family 的 NV-EmbedCode，以及前轮两个实际反例。新增识别范围有提供者合同和目录记录支撑。
+
+完整复审保留了 Task/YAML 选模、恢复、Code Mode 开关、Notebook 共用分流、权限、分页和原分支两提交的发布合同。其余路径、验证与责任归属保持不变。
+
+## Primary-path and fallback verdict
+
+Provider 统一承担模型分类；Task 和 models 共用该判断。R13 只扩大经证实的分类条件，无新增接口、备用路径或额外状态。
+
+## Release verdict
+
+APPROVE：仅放行 canonical plan R13。正式回归、Guard 和独立实现审计仍须通过。
+
+## R14 Revision Delta（2026-12-24）
+
+- R13 plan audit 已放行，R13 实际行为测试 red/green：Execute catalog red 0/1（多收6条）→ 1/0、11 assertions；Task 分类 red 0/1、24 assertions → Task/Provider 2/0、34 assertions；mode red 7/5/131 → 17/0/359。正式 11 文件首次全量 768 pass/1 skip/1 fail、16 snapshots、3658 assertions，唯一失败 `coalesces direct shell progress without changing final output` 的实际输出 `opencode: line 5: bun: command not found`，是登录 shell PATH；已用 /tmp/pr19-bash-env 的 BASH_ENV 验证 bash -lc bun --version=1.4.4，任务阶段原 11 文件整套重跑，未改测试逻辑。Schema 15 pass/0 fail/55 assertions，两包完整 typecheck 均退出0。
+- 实际 staged `bun script/guard/gate.ts commit --message /tmp/pr19-r13-commit-msg` 失败（56s）：cc-excess Agent.state 17>允许14、ModelsTool execute 2>允许0、TaskTool.execute 25>允许23。三项真实门禁导致停止实施，未提交。仅对已证实 Guard 错误修订既有 owner：Agent 精确恢复纯回放 HEAD 的 applyConfiguredModel 及调用；models 的 limit/offset 缺省在原 Schema decode 定义（既有 WebFetch 格式，wire/schema fail boundary 不变），Task 把前置两种 feature guard 归一私有 validator，内部只传已拥有 params/codemode，不增加配置读取，代码 owner 不变。未修改任何普通路径、功能范围、模型类型、队列或用户指定的两提交合同。
+- 隔离真实 `script/guard/shape.measure` 对原文件与 /tmp/pr19-plan-probe/r14-{agent,models,task}.ts 候选执行，Agent 对应 finding 17→14；Models 2→0；Task 25→21，depth/await/poll 均0。真实 Schema 与 ToolJsonSchema 代码探针：{}→limit20/offset0；{limit100,offset3} 原值；limit0/101、offset-1 全拒绝；JSON schema 两属性仍为 optional 原约束。正式 Guard 必须实际通过，不以 shape probe 替代。
+- R14 full-scope plan audit pending；本轮尚未应用这三项修订，已有 R13 源码/测试保留供修订验证。
+
+### R14 independent plan audit, round 3 (full scope), Dot adversarial_auditor, GPT-6.2 Astra Ultra
+
+## Blocking findings
+
+No blocking findings.
+
+## Non-blocking findings
+
+无。
+
+## Follow-up
+
+保留具名 `default` 并发续调、原生 V2 Code Mode 和无法识别用途的自定义模型三项既有范围决定。
+
+## Rejected speculation
+
+无需调整 Guard 阈值、改变工具公开参数或新建配置读取路径。
+
+## Requirement and traceability coverage
+
+已复核 R14 完整方案、当前 R13 staged diff 与三个隔离候选。Agent 候选精确恢复纯回放版本；models 将分页默认值移入既有 Schema 解码声明；Task 在原执行入口统一校验两个功能开关。三项均直接对应实际 Guard 失败，保持原有行为及错误边界。
+
+R13 的分类、模式开关、YAML、恢复、分页、权限和原 PR 两提交交付要求继续保留。
+
+## Primary-path and fallback verdict
+
+三项修订均保留单一主路径。新增 Task 私有校验器负责明确的前置门禁，分页默认值由 Schema owner 处理，不增加额外配置、状态或备用成功路径。
+
+## Release verdict
+
+APPROVE：仅放行 canonical plan R14。正式 staged Guard、完整回归和独立实现审计仍须通过。
+
+## R14 Implementation Evidence (2026-12-24)
+
+### Actual files and diff
+
+Fixed pre-R1 baseline 94326a2；发布共同基线 0bef02f（完整 SHA 0bef02f5688b73f60c1b1c6c9096bc7805514caf）；原 PR a8221a8、纯回放 2f497ea55789903d244a7f31bf2b97c755dbf869。后续第二提交当前 index 9 个路径：
+
+- `packages/opencode/src/provider/provider.ts`：共享真实 API ID/family 与 text input/output 判定。
+- `packages/opencode/src/tool/models.ts`：Provider 分类、逐 provider 分类排序及分页、分页默认值 Schema owner。
+- `packages/opencode/src/tool/task.ts`：显式请求复用同分类，Task owner 统一 mode/background 入口校验，实例 init 的展示 schema 裁剪；不改 YAML、resume/default、nudge、后台通知。
+- `packages/opencode/src/tool/registry.ts`：现有 all 共同出口 OFF 排除原生 models，保留自定义。
+- `packages/opencode/src/tool/code-mode.ts`：基于已有原生 runtimeParameters 去掉重复的 MCP 条件，保留 Notebook 原判定和两处分流。
+- `packages/opencode/test/{provider/provider,session/execute,tool/task}.test.ts`：真实 config alias、目录 retrieval/转录、同日和跨 provider 分页；Code Mode 及 background 四格、custom OFF、ON Execute 查询后显式 Task、OFF 新建/恢复拒绝无副作用、YAML 和此前回归。
+- 本 plan，记录真实反馈及原始审计。
+
+Agent 的 R13 内联完整撤回到纯回放 HEAD，第二提交无 Agent hunk。未动共享 Ref parser / storedModel / SessionPrompt / Session 的原有合约、default 恢复逻辑或其他 module；无 dependency、config、generated、CI 文件改动。第二提交生产 5 文件 +78/-53=+25；总 PR 相对 0bef02f 17 文件（11 生产、5 测试/快照、本 plan），生产 +288/-83=+205；纯回放 +244/-64=+180。生产 hunk 40→48，新增由明确分类、实际 mode 能力关闭和减少全目录计算支撑。实际目录隔离 5359 可用候选，最大 provider 617；不持有跨 provider 的全量匹配行。
+
+### Red-Green and Verification
+
+- 纯回放原 commit，packages/opencode `bun test --timeout 30000 test/session/execute.test.ts`：91 pass、0 fail、1006 assertions，22.40s。与 DEV 夹具语义合并前唯一冲突保留两份，range-diff 核对。
+- R13 实际正式 red：目录 test 0/1 6断言（多收6真实类型）；Task selection 0/1 24断言；模式/Task 7/5 131断言。正式 green：目录 1/0 11断言；Task/Provider 2/0 34断言；模式与集成 17/0 359断言。误把拒绝 Execute 的 ON 情形当 OFF 导致一个测试错误，按纯回放原断言精确恢复，未改正式语义。
+- R14 专项在新增真实 Execute 选模链后 19 pass/0 fail/371 assertions；随后 Guard 报 Task helper consistent-return，移除两个 `return` 仅保留 Effect.fail 的原失败语义；正式 Guard 通过。最终 tsgo 发现类型引用 `Config.Info` 不导出，按已存在的 `ConfigV1.Info["codemode"]` 类型导入修正；无 runtime 变化，最终完整 typecheck 退出0，相同源码最终 19 pass/0 fail/371 assertions（8.31s）。
+- 全量原反馈命令（工作目录 packages/opencode）：`BASH_ENV=/tmp/pr19-bash-env bun test --timeout 30000 test/session/execute.test.ts test/session/tools.test.ts test/tool/registry.test.ts test/tool/code-mode.test.ts test/tool/code-mode-integration.test.ts test/tool/task.test.ts test/session/prompt.test.ts test/agent/agent.test.ts test/config/config.test.ts test/tool/parameters.test.ts test/provider/provider.test.ts`。R13 首次：768 pass/1 skip/1 fail，16 snapshots/3658 assertions，唯一实际失败为登录 Shell 缺 bun；BASH_ENV 仅恢复真实工具链 PATH，单项1/0。R14 全套 769 pass/1 原有 skip/0 fail，16 snapshots/3660 assertions，154.60s；在纯 lint 修正后复跑全套 769/1/0，同16快照3660断言，157.34s（并行中发生无运行语义影响的类型导入修正；最终类型、19专项和Guard对最终实际树再次完成）。原测试 skip 为 projector disabled 已存在，未删弱化断言。
+- packages/schema 最终 `bun test ./test` 15/0、55 assertions；`bun run typecheck` 退出0；packages/opencode `GOMAXPROCS=1 GOMEMLIMIT=3000MiB bun run typecheck --singleThreaded` 最终退出0。
+- 根 `bun script/guard/gate.ts commit --message /tmp/pr19-r13-commit-msg`：R13 三条 cc-excess；R14 接受后的首次 consistent-return 1（helper 只 yield fail，非成功回退）；第二次55.3s通过；最终实际 type-only 修订后54.9s通过。git diff --check、git diff --cached --check 无问题。未改规则或例外。
+- 真实原始反馈：catalog/search 排除5类向量/rerank真实模型及 audio-only，默认与搜索结果正确，分页同日/跨 provider、actual Execute models→Task 选模成功。OFF 的 direct provider schema 隐藏 model、native models 不登记在公开列表，手动显式新建/恢复拒绝且 child 模型和数量不变；ON 和 custom/Notebook/后台一并绿。960目录隔离对照证据与 85条名称合同记录见 §18。
+
+### Actual secondary path / remaining verification
+
+一套 Provider 分类、一套 Task feature gate、一个 registry 出口、一套分页输出；未增加 fallback 或其他状态。具名 default 并发恢复用户已明确暂缓；第三方未提供类型的未知用途和 native V2 Code Mode follow-up 保留。未调用真实付费模型；实际 Provider/Execute 测试使用仓库固定样本与 HTTP/LLM fixture。
+
+发布阶段尚未完成：独立实施审计通过后正常 hook 创建第二 commit、根 pre-push typecheck/官方 Guard、精确 lease 更新原 branch，核对远端 HEAD、两个 commit、PR mergeability 和 actual CI。已查 guardPlan(`0bef02f..candidate`) bench=true/linux；现有 pre-push 官方脚本要求有凭据的 gh preflight（自动产生、清理临时 preflight/<SHA> 分支），Dot cloud gh auth status 尚未登录，用户明确不创建新分支，已向用户询问是否允许 Guard 自身的一次性临时分支。无用户确认不得创建额外远端分支；未对远端做任何修改。该发布阶段等待与本地实际实现审核分开，不能提前声明完整交付或用 API 绕过未通过的门禁。
+
+### R14 independent implementation audit, round 1 (full scope), Dot adversarial_auditor, GPT-6.2 Astra Ultra
+
+## Blocking findings
+
+No blocking findings.
+
+## Non-blocking findings
+
+无。
+
+## Follow-up
+
+保留具名 `default` 并发续调、原生 V2 Code Mode 和用途未知的第三方自定义模型。正式 commit、远端发布门禁及 PR 检查待完成。
+
+## Rejected speculation
+
+无需增加独立工具注册路径、工具属性、模型用途配置或备用成功路径。
+
+## Requirement and traceability coverage
+
+已对照固定基线 `94326a2`、发布共同基线 `0bef02f`、批准的 R14 和实际 staged tree `3c34362c5f10e3d9e36a1ad091911f75c9ecb6cf`，复核全部 17 个变更文件及其直接调用路径。
+
+- Code Mode 关闭时，原生 models 与 Task 的 model 参数从工具展示中移除，显式选模在会话写入前拒绝。
+- Code Mode 开启时，真实 Execute 查询可直接用于 Task 选模；保留 Notebook 分流、权限和自定义工具合同。
+- YAML、子会话恢复、显式档位、具名 default 及 Persistent 继承回归保留。
+- Provider 统一分类，分页仅保留单 provider 候选与实际页结果。
+- Agent 内联完整还原至纯回放版本；未引入中间替代实现。
+
+## Primary-path and fallback verdict
+
+所有生产改动均映射至批准方案。一个 Registry 出口、一套 Provider 分类、一次 Task 模型选择、一处存储投影。新增私有校验器符合 Guard 要求，保持原执行门禁和错误行为。无备用成功路径。
+
+## Code quality verdict
+
+独立读取实际验证日志并核对 staged diff：
+
+- Guard 通过，54.9 秒。
+- OpenCode 11 文件回归：769 通过、1 项原有跳过、0 失败，16 快照、3660 断言。
+- 最终专项：19 通过、0 失败。
+- Schema：15 通过、0 失败。
+- 两包类型检查通过，diff 检查无问题。
+- 三类原始故障均有真实红信号及对应绿色回归。
+
+未发现未经批准的生产改动、弱化断言或新增依赖。
+
+## Release verdict
+
+APPROVE：放行 R14 的上述实际 staged tree，可按规定创建第二个 commit。远端发布仍须满足用户授权与仓库正式门禁，并核验原 PR 的两个提交、冲突状态及实际 CI 结果。
