@@ -1420,3 +1420,24 @@ it.instance(
   })),
   { git: true },
 )
+
+it.instance(
+  "compares captured trees without including later worktree changes",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      yield* write(`${tmp.path}/a.txt`, "captured change")
+      yield* rm(`${tmp.path}/b.txt`)
+      yield* write(`${tmp.path}/new.txt`, "captured addition")
+      const after = yield* snapshot.track()
+      if (!after) throw new Error("Missing captured tree")
+      yield* write(`${tmp.path}/late.txt`, "later change")
+      yield* write(`${tmp.path}/a.txt`, tmp.extra.aContent)
+      const patch = yield* snapshot.patch(before, after)
+      expect(patch.hash).toBe(before)
+      expect(patch.files.sort()).toEqual(["a.txt", "b.txt", "new.txt"].map((file) => fwd(tmp.path, file)))
+      expect((yield* snapshot.patch(after, after)).files).toEqual([])
+      expect((yield* snapshot.patch(before)).files).toContain(fwd(tmp.path, "late.txt"))
+    }),
+  ),
+  { git: true },
+)

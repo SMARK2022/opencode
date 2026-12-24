@@ -12,7 +12,7 @@
  * tools internally during multi-step processing before emitting events.
  */
 import { expect } from "bun:test"
-import { Effect, Layer } from "effect"
+import { Deferred, Effect, Fiber, Layer, Stream } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import fs from "fs/promises"
 import path from "path"
@@ -27,13 +27,16 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { provideTmpdirServer } from "../fixture/fixture"
-import { testEffect } from "../lib/effect"
+import { awaitWithTimeout, testEffect } from "../lib/effect"
 import { TestLLMServer } from "../lib/llm-server"
 
 import { LSP } from "@/lsp/lsp"
 import { MCP } from "../../src/mcp"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { RuntimeFlags } from "@/effect/runtime-flags"
+import { LLM } from "@/session/llm"
+import { Permission } from "@/permission"
+import { LLMEvent, OpenAIFreeform } from "@opencode-ai/llm"
 
 const mcp = Layer.succeed(
   MCP.Service,
@@ -128,6 +131,151 @@ const providerCfg = (url: string) => ({
     },
   },
 })
+
+for (const mode of ["write", "execute", "cancel"] as const) {
+  testEffect(Layer.empty).live(`prepares snapshot during ${mode} input streaming`, () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const tail = yield* Deferred.make<void>()
+      const authorized = yield* Deferred.make<void>()
+      const stopped = yield* Deferred.make<void>()
+      let sent = false
+      let file = ""
+      const permissions = Layer.effect(
+        Permission.Service,
+        Effect.gen(function* () {
+          const base = yield* Permission.Service
+          return Permission.Service.of({
+            ...base,
+            beginExecute: (input) =>
+              base.beginExecute(input).pipe(Effect.tap(() => Deferred.succeed(authorized, undefined))),
+          })
+        }),
+      ).pipe(Layer.provide(LayerNode.compile(Permission.node)))
+      yield* provideTmpdirServer(
+        Effect.fnUntraced(function* ({ dir }) {
+          const sessions = yield* Session.Service
+          const prompt = yield* SessionPrompt.Service
+          const chat = yield* sessions.create({ permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+          file = path.join(dir, "streamed.txt")
+          const run = yield* prompt
+            .prompt({
+              sessionID: chat.id,
+              agent: "build",
+              parts: [{ type: "text", text: file }],
+            })
+            .pipe(Effect.forkChild)
+          yield* awaitWithTimeout(Deferred.await(started), "capture did not start before remaining input", "10 seconds")
+          expect(yield* Effect.promise(() => Bun.file(file).exists())).toBe(false)
+          if (mode === "cancel") {
+            yield* prompt.cancel(chat.id)
+            yield* awaitWithTimeout(Deferred.await(stopped), "capture was not canceled")
+            yield* Fiber.join(run)
+            return
+          }
+          yield* Deferred.succeed(tail, undefined)
+          if (mode === "execute")
+            yield* awaitWithTimeout(Deferred.await(authorized), "permission preparation waited on snapshot")
+          expect(yield* Effect.promise(() => Bun.file(file).exists())).toBe(false)
+          yield* Deferred.succeed(release, undefined)
+          yield* Fiber.join(run)
+          expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("done")
+          const parts = (yield* MessageV2.filterCompactedEffect(chat.id))
+            .flatMap((message) => message.parts)
+            .filter((part): part is SessionV1.ToolPart => part.type === "tool")
+          const write = parts.find((part) => part.tool === "write")
+          expect(write?.metadata?.worktree).toBe("declared")
+          expect(parts.find((part) => part.tool === "execute")?.metadata?.worktree).toBeUndefined()
+        }),
+        { git: true, config: providerCfg },
+      ).pipe(
+        Effect.provide(
+          LayerNode.compile(root, [
+            [MCP.node, mcp],
+            [LSP.node, lsp],
+            [Permission.node, permissions],
+            [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
+            [
+              Snapshot.node,
+              Layer.mock(Snapshot.Service, {
+                init: () => Effect.void,
+                track: () =>
+                  Deferred.succeed(started, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.as("tree"),
+                    Effect.onInterrupt(() => Deferred.succeed(stopped, undefined)),
+                  ),
+                patch: () => Effect.succeed({ hash: "tree", files: [] }),
+              }),
+            ],
+            [
+              LLM.node,
+              Layer.mock(LLM.Service, {
+                stream: (input) => {
+                  const prepared = Stream.fromEffect(input.onRequestPrepared?.({}) ?? Effect.void).pipe(Stream.drain)
+                  if (sent || !input.tools.write)
+                    return Stream.concat(
+                      prepared,
+                      Stream.make(
+                        LLMEvent.textStart({ id: "done" }),
+                        LLMEvent.textDelta({ id: "done", text: "done" }),
+                        LLMEvent.textEnd({ id: "done" }),
+                        LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+                        LLMEvent.finish({ reason: "stop" }),
+                      ),
+                    )
+                  sent = true
+                  const args = { filePath: file, content: "done" }
+                  const name = mode === "execute" ? "execute" : "write"
+                  const body =
+                    "// @input: text <<'END'\nDon't parse tools.$opencode.bash( as code.\nEND\nawait tools.$opencode.write("
+                  const prefix =
+                    mode === "execute"
+                      ? OpenAIFreeform.streamStart(
+                          { field: "code", format: { type: "text" } },
+                          '// @options: {"timeout":600000}\n' + body,
+                        )
+                      : '{"filePath":'
+                  const code = body + JSON.stringify(args) + ")"
+                  const value = name === "execute" ? { code } : args
+                  return Stream.concat(
+                    prepared,
+                    Stream.concat(
+                      Stream.make(
+                        LLMEvent.stepStart({ index: 0 }),
+                        LLMEvent.toolInputStart({ id: "stream", name }),
+                        LLMEvent.toolInputDelta({ id: "stream", name, text: prefix }),
+                      ),
+                      Stream.fromEffect(
+                        Deferred.await(tail).pipe(
+                          Effect.andThen(
+                            Effect.promise(async () => {
+                              const execute = input.tools[name]?.execute
+                              if (!execute) throw new Error("Missing tool")
+                              await execute(value, {
+                                toolCallId: "stream",
+                                messages: input.messages,
+                                abortSignal: new AbortController().signal,
+                              })
+                            }),
+                          ),
+                          Effect.as(LLMEvent.stepFinish({ index: 0, reason: "tool-calls" })),
+                        ),
+                      ),
+                    ),
+                  )
+                },
+              }),
+            ],
+          ]),
+        ),
+        Effect.ensuring(Deferred.succeed(tail, undefined)),
+        Effect.ensuring(Deferred.succeed(release, undefined)),
+      )
+    }),
+  )
+}
 
 testEffect(
   LayerNode.compile(root, [

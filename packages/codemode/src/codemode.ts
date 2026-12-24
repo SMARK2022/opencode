@@ -5,6 +5,7 @@ import { parseInputBlocks, type ProgramSource } from "./input-blocks.js"
 import { Environment } from "./interpreter/model.js"
 import { type HostTool, type HostTools, type Services, type ToolDescription, ToolRuntime } from "./tool-runtime.js"
 import type { Definition } from "./tool.js"
+export { observeCalls } from "./call-stream.js"
 
 /** A tool call admitted during an execution. */
 export type { ToolCall, ToolCallEnded, ToolCallHooks, ToolCallStarted, ToolDescription } from "./tool-runtime.js"

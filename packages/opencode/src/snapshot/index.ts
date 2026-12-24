@@ -39,7 +39,7 @@ export interface Interface {
   readonly init: () => Effect.Effect<void>
   readonly cleanup: () => Effect.Effect<void>
   readonly track: () => Effect.Effect<string | undefined>
-  readonly patch: (hash: string) => Effect.Effect<Patch>
+  readonly patch: (hash: string, after?: string) => Effect.Effect<Patch>
   readonly restore: (snapshot: string, files?: string[]) => Effect.Effect<void>
   readonly revert: (patches: Patch[], recovery?: Recovery) => Effect.Effect<string | undefined>
   readonly diff: (hash: string) => Effect.Effect<string>
@@ -369,12 +369,17 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           ).pipe(optional(undefined))
         })
 
-        const patch = Effect.fnUntraced(function* (hash: string) {
-          return yield* locked("capture",
+        const patch = Effect.fnUntraced(function* (hash: string, after?: string) {
+          if (after === hash) return { hash, files: [] }
+          return yield* locked(after ? "read" : "capture",
             Effect.gen(function* () {
-              yield* add()
+              if (!after) yield* add()
               const result = yield* checked(
-                [...quote, ...args(["diff", "--cached", "--no-ext-diff", "--name-only", "-z", hash, "--", "."])],
+                [...quote, ...args([
+                  "diff", "--no-ext-diff", "--name-only", "-z",
+                  ...(after ? [hash, after] : ["--cached", hash]),
+                  "--", ".",
+                ])],
                 {
                   cwd: state.directory,
                 },
@@ -727,8 +732,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
       track: Effect.fn("Snapshot.track")(function* () {
         return yield* InstanceState.useEffect(state, (s) => s.track())
       }),
-      patch: Effect.fn("Snapshot.patch")(function* (hash: string) {
-        return yield* InstanceState.useEffect(state, (s) => s.patch(hash))
+      patch: Effect.fn("Snapshot.patch")(function* (hash: string, after?: string) {
+        return yield* InstanceState.useEffect(state, (s) => s.patch(hash, after))
       }),
       restore: Effect.fn("Snapshot.restore")(function* (snapshot: string, files?: string[]) {
         return yield* InstanceState.useEffect(state, (s) => s.restore(snapshot, files))

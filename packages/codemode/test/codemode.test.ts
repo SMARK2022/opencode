@@ -7,6 +7,49 @@ import { CodeMode, Tool, toolError } from "../src/index.js"
 const run = (tool: Tool.Definition<never>) =>
   Effect.runPromise(CodeMode.make({ tools: { host: { call: tool } } }).execute("return await tools.host.call({})"))
 
+describe("streaming call observation", () => {
+  test("observes a split call before its arguments close, once per path", () => {
+    const observe = CodeMode.observeCalls()
+    let source = ""
+    const calls = ["await tools.ho", "st.wri", "te", "(", '{ content: "unfinished'].flatMap((delta) => {
+      source += delta
+      return observe(source)
+    })
+    expect(calls).toEqual([["host", "write"]])
+    expect(observe(source + '" }); await tools.host.write(')).toEqual([])
+  })
+
+  test("ignores literal and input-block call text while observing executable prefixes", () => {
+    const observe = CodeMode.observeCalls()
+    const source = [
+      "// @input: note <<'END'",
+      "Don't tokenize tools.host.falsePositive(",
+      "END",
+      '// tools.host.comment(',
+      'const text = "tools.host.string("; const re = /tools.host.regex\\(/;',
+      'const template = `tools.host.template(`;',
+      "const local = { tools: { host: { write: () => 1 } } }; local.tools.host.write();",
+      "local?.tools.host.write();",
+      "await tools.host.read(",
+    ].join("\n")
+    const calls = Array.from(source).flatMap((_, index) => observe(source.slice(0, index + 1)))
+    expect(calls).toEqual([["host", "read"]])
+    expect(observe(source + '{}); await tools.other.run(')).toEqual([["other", "run"]])
+  })
+
+  test("accepts an unfinished fenced source and interpolated template calls", () => {
+    const observe = CodeMode.observeCalls()
+    expect(observe('```javascript\nconst s = `${await tools.host.write(')).toEqual([["host", "write"]])
+  })
+
+  test("observes keyword member names split across chunks", () => {
+    const observe = CodeMode.observeCalls()
+    const source = "await tools.default.delete("
+    const calls = Array.from(source).flatMap((_, index) => observe(source.slice(0, index + 1)))
+    expect(calls).toEqual([["default", "delete"]])
+  })
+})
+
 class UnsafeHostError extends Schema.TaggedErrorClass<UnsafeHostError>()("UnsafeHostError", {
   reason: Schema.String,
 }) {}

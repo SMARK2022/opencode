@@ -3,7 +3,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Image } from "@/image/image"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Cause, Deferred, Effect, Exit, Layer, Context, Option, Scope, Schema, Semaphore } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Context, Option, Scope, Schema, Semaphore } from "effect"
 import * as Stream from "effect/Stream"
 import { Agent } from "@/agent/agent"
 import { Config } from "@/config/config"
@@ -141,6 +141,11 @@ export const ownAssistant = Effect.fnUntraced(function* (input: { sessionID: Ses
   return (assistant: SessionV1.Assistant) => { message = assistant }
 })
 
+export type StreamingTool = LLM.StreamInput["tools"][string] & {
+  worktree?: Tool.Def["worktree"]
+  observeInput?: () => (raw: string) => boolean
+}
+
 export interface Handle {
   readonly toolDisplay?: Session.ToolDisplay
   readonly message: SessionV1.Assistant
@@ -164,7 +169,7 @@ export interface Handle {
     },
   ) => Effect.Effect<void>
   readonly process: (
-    streamInput: LLM.StreamInput & { history?: readonly MessageV2.WithParts[]; requiredHandoff?: boolean }
+    streamInput: LLM.StreamInput & { tools: Record<string, StreamingTool>; history?: readonly MessageV2.WithParts[]; requiredHandoff?: boolean }
   ) => Effect.Effect<Result>
 }
 
@@ -240,7 +245,7 @@ const layer = Layer.effect(
     const database = yield* Database.Service
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
-      // #557：懒快照——纯文本/只读请求不再白付一次 git 扫描；baseline 推迟到首个副作用 Tool。
+      // 纯文本和只读请求不捕获工作区；副作用声明可提前准备基线。
       const ctx: ProcessorContext = {
         assistantMessage: input.assistantMessage,
         sessionID: input.sessionID,
@@ -273,11 +278,27 @@ const layer = Layer.effect(
         if (!review || next.state.status === "pending") return next
         return { ...next, state: { ...next.state, metadata: { ...next.state.metadata, autoReview: review } } }
       }
-      // 并发副作用工具共享同一基线及失败；等待者取消不能让另一工具绕过捕获。
-      // 基线在真实执行前建立，不能依赖稍后才到达的provider step事件。
+      const snapshotScope = yield* Scope.fork(scope)
+      const observers = new Map<string, (raw: string) => boolean>()
+      // 声明先启动，真实执行等待同一个任务；观察源码本身不授予工作区归因。
       const captureToolSnapshot = yield* Effect.cached(
-        snapshot.track().pipe(Effect.tap((hash) => Effect.sync(() => (ctx.snapshot = hash)))),
+        snapshot.track().pipe(
+          Effect.tap((hash) => Effect.sync(() => (ctx.snapshot = hash))),
+          Effect.forkIn(snapshotScope, { startImmediately: true }),
+        ),
       )
+      const prepareInput = Effect.fnUntraced(function* (id: string, item: StreamingTool | undefined, raw?: string) {
+        if (!item || ctx.snapshot) return
+        if (item.worktree === "declared" || item.worktree === "ambient") {
+          yield* captureToolSnapshot
+          return
+        }
+        if (raw === undefined) return
+        const observe = observers.get(id) ?? item.observeInput?.()
+        if (!observe) return
+        observers.set(id, observe)
+        if (observe(raw)) yield* captureToolSnapshot
+      })
 
       // 只撤回当前不完整尝试，不能把整个 Message 或已执行工具当作可重放副作用。
       const discardIncompleteAttempt = Effect.fn("SessionProcessor.discardIncompleteAttempt")(function* () {
@@ -305,6 +326,7 @@ const layer = Layer.effect(
         if (!ctx.hasToolCall) {
           ctx.toolcalls = {}
           ctx.toolInputBuffer = {}
+          observers.clear()
         }
       // 输出上限也复用此入口，串行元数据写以免覆盖并行工具的获胜终态。
       }, toolPermit.withPermits(1))
@@ -381,7 +403,8 @@ const layer = Layer.effect(
           // #557：execute 可能早于 tool-input-start；同步登记让事件创建路径也能持久化同一 policy。
           // none 不进入 gate，纯读取 Tool 因而不启动 git 子进程；policy 在 plugin/Permission 前登记，拒绝执行也保留归因边界。
           ctx.toolWorktree[toolCallID] = worktree
-          yield* captureToolSnapshot
+          const capture = yield* captureToolSnapshot
+          yield* Fiber.join(capture)
           ctx.snapshotActive = !!ctx.snapshot
         }
         return yield* toolPermit.withPermits(1)(
@@ -716,7 +739,7 @@ const layer = Layer.effect(
 
       const pendingSnapshot = () => ctx.snapshotActive && !aborted ? ctx.snapshot : undefined
 
-      const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
+      const handleEvent = Effect.fnUntraced(function* (value: StreamEvent, tools: Record<string, StreamingTool>) {
         switch (value.type) {
           case "reasoning-start":
             if (value.id in ctx.reasoningMap) return
@@ -757,6 +780,7 @@ const layer = Layer.effect(
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
             yield* updateToolCall(value)
+            yield* prepareInput(value.id, tools[value.name])
             yield* logPartStart("tool", { callID: value.id, partID: ctx.toolcalls[value.id]?.partID })
             return
 
@@ -766,6 +790,7 @@ const layer = Layer.effect(
             if (pending?.state.status !== "pending") return
             // 上游 LLMEvent 使用 text；仅累积内存，不能恢复逐 token 的 durable PartUpdated 写入。
             ctx.toolInputBuffer[value.id] = (ctx.toolInputBuffer[value.id] ?? "") + value.text
+            yield* prepareInput(value.id, tools[pending.tool], ctx.toolInputBuffer[value.id])
             yield* logFirstDelta("tool", pending.id, "raw", value.text.length)
             // raw 是既有 V1 wire 字段；consumer 在 pending state 内应用，不创造顶层 part.raw。
             yield* session.updatePartDelta({
@@ -786,6 +811,7 @@ const layer = Layer.effect(
               return { ...match, state: { ...match.state, raw: match.state.raw + buffered } }
             })
             delete ctx.toolInputBuffer[value.id]
+            observers.delete(value.id)
             return
           }
 
@@ -905,7 +931,7 @@ const layer = Layer.effect(
           // #139：中断时跳过慢 git snapshot，优先完成终端态清理
           // #139：aborted 后 snapshot 非关键路径
           // #557：一个 step 内多个副作用 Tool 共用 before/after，Patch 只生成一次；Patch 为空仍推进 baseline。
-              const patch = yield* snapshot.patch(before)
+              const patch = yield* snapshot.patch(before, completedSnapshot)
               if (patch.files.length) {
                 yield* session.updatePart({
                   id: PartID.ascending(),
@@ -1087,6 +1113,7 @@ const layer = Layer.effect(
         ctx.toolcalls = {}
         // cleanup 终态提交后清空，重试与下一次 process 不继承上次工具的残片。
         ctx.toolInputBuffer = {}
+        observers.clear()
         ctx.assistantMessage.time.completed = Date.now()
         // 工具终态及 raw 提交后再发布助手；中断继承 ensuring 保护，error/completed 与账本同事务提交后才通知。
         // 普通完成仍允许取消阻塞 callback；prompt caller 的 ownAssistant 继续负责其已注册的归属。
@@ -1134,6 +1161,7 @@ const layer = Layer.effect(
       const process: Handle["process"] = Effect.fn(
         "SessionProcessor.process",
       )(function* (streamInput) {
+        observers.clear()
         timing = { startedAt: Date.now(), firstStreamEvent: false, firstDelta: new Set() }
         yield* Effect.logInfo("process", {
           "session.id": input.sessionID,
@@ -1247,7 +1275,7 @@ const layer = Layer.effect(
                     timing.firstStreamEvent = true
                     yield* streamTiming("ai.first_event", { event: event.type })
                   }
-                  yield* handleEvent(event)
+                  yield* handleEvent(event, streamInput.tools)
                 }),
               ),
               Stream.takeUntil(() => ctx.needsCompaction),
@@ -1321,7 +1349,7 @@ const layer = Layer.effect(
         // #237：timing 复位在 end 之后——下一轮次重新起算，避免跨 request 累计 duration
         timing = undefined
         return result
-      })
+      }, Effect.ensuring(Scope.close(snapshotScope, Exit.void)))
 
       return {
         get message() {

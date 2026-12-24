@@ -16,7 +16,7 @@ import { Truncate } from "@/tool/truncate"
 import { Plugin } from "@/plugin"
 import type { TaskPromptOps } from "@/tool/task"
 import type { GoalTurnContext } from "@/tool/goal"
-import { type Tool as AITool, tool, jsonSchema, type ToolExecutionOptions } from "ai"
+import { tool, jsonSchema, type ToolExecutionOptions } from "ai"
 import { Cause, Clock, Effect, Exit, Schema } from "effect"
 import { Question } from "@/question"
 import { MessageV2 } from "./message-v2"
@@ -28,6 +28,7 @@ import { EffectBridge } from "@/effect/bridge"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { isRecord } from "@/util/record"
+import { observeWorktree } from "@/util/code-input"
 import { isDeepStrictEqual } from "node:util"
 import { describeCatalog, fetchHTTP, isNotebookTool, makeExecutionBudget, type CatalogEntry } from "@/tool/code-mode" // 人工等待只暂停父执行预算。
 
@@ -105,7 +106,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // #557：Goal chronology 惰性加载——真实 goal Tool 启动才查询，同 step 共享 loader 结果。
   loadGoalTurn?: Effect.Effect<GoalTurnContext | undefined>
 }) {
-  const tools: Record<string, AITool> = {}
+  const tools: Record<string, SessionProcessor.StreamingTool> = {}
   const run = yield* EffectBridge.make()
   const plugin = yield* Plugin.Service
   const permission = yield* Permission.Service
@@ -654,19 +655,26 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       .filter((entry) => (mode.enabled && !mode.keepTools) || (hasExecute && isNotebookTool(entry)))
       .map((entry) => entry.id),
   )
+  const inputObservers: Record<string, SessionProcessor.StreamingTool["observeInput"]> = {
+    execute: yield* observeWorktree(eligible.execute, catalog, inventory),
+  }
   for (const item of Object.values(eligible)) {
     if (executeOnly.has(item.id)) continue
     const schema = ProviderTransform.schema(input.model, ToolJsonSchema.fromTool(item))
     // Provider 只负责参数呈现；直接与嵌套入口都继续复用工具原来的运行时校验。
-    tools[item.id] = tool({
-      description: item.description,
-      inputSchema: jsonSchema(schema),
-      ...(item.freeform && { freeform: item.freeform }),
-      execute: async (args, options) => {
-        const { program, ...result } = await invoke(item, args, options)
-        return result
-      },
-    })
+    tools[item.id] = {
+      ...tool({
+        description: item.description,
+        inputSchema: jsonSchema(schema),
+        ...(item.freeform && { freeform: item.freeform }),
+        execute: async (args, options) => {
+          const { program, ...result } = await invoke(item, args, options)
+          return result
+        },
+      }),
+      worktree: item.worktree,
+      observeInput: inputObservers[item.id],
+    }
   }
 
   // 上游将稳定说明放工具定义，动态目录放当轮指令；V1保持原provider-turn边界。
