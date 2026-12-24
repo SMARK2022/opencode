@@ -406,7 +406,7 @@ const live: Layer.Layer<
                   }
                   if (args.type === "stream" && input.onRequestPrepared) {
                     // middleware 此处已得到 SDK 的 JSON Schema 工具与变换后消息。
-                    // OAuth/workflow 的 system 没有重复进入普通 messages。
+                    // workflow 的 system 单独传递，其他请求的固定规则已在消息前缀中。
                     await bridge.promise(input.onRequestPrepared({
                       system: isWorkflow ? prepared.system : [],
                       messages: args.params.prompt, tools: args.params.tools, providerOptions: args.params.providerOptions,

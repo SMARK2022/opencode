@@ -884,13 +884,10 @@ describe("PermissionV2", () => {
       expect(breakdown.tools).toBeGreaterThan(0)
       expect(breakdown.messages.userText).toBeGreaterThan(0)
       expect(breakdown.messages.assistantText).toBe(0)
-      // OAuth的策略正文只计instructions；JSON包装开销仍沿共享估算器分配。
-      if (oauth) expect(breakdown.instructions).toBeGreaterThan(0)
-      if (!oauth) {
-        expect(breakdown.system).toBeGreaterThan(0)
-        expect(breakdown.instructions).toBe(0)
-      }
+      expect(breakdown.system).toBeGreaterThan(0)
+      expect(breakdown.instructions).toBe(0)
     }
+    return yield* Effect.void
   }))
 
   it.effect("persists live native review traces and keeps outcomes through tool settlement", () => Effect.gen(function* () {

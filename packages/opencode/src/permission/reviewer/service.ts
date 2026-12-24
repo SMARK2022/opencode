@@ -562,7 +562,7 @@ export const layer = Layer.effect(
             const sessionID = persist?.sessionID ?? "permission-reviewer"
             // #209：合并 provider options 与 model.options——与 SessionPrompt 保持一致的 provider 适配，避免 reviewer 流缺少必要选项
             // 评审档最后合并，避免继承的主会话高档覆盖本次低effort选择。
-            const baseOptions = mergeOptions(
+            const options = mergeOptions(
               mergeOptions(
                 ProviderTransform.options({ model, sessionID, providerOptions: providerInfo.options }),
                 model.options,
@@ -571,14 +571,7 @@ export const layer = Layer.effect(
             )
             const isOpenaiOauth =
               isOpenaiOauthProvider(providerInfo.id, buildBaseProviderMap(cfg.provider ?? {})) && authInfo?.type === "oauth"
-            // OpenAI OAuth/Codex 后端要求顶层 instructions；普通 Responses 会把
-            // system message 降成 input item，但 Codex 路径会因此 400。这里只移动
-            // 可信 reviewer 指令，transcript、precheck reason 和 planned action 仍留在
-            // user message，避免把不可信证据提升成高优先级指令。
-            const reviewerInstructions = isOpenaiOauth
-              ? messages.flatMap((message) => (message.role === "system" ? [message.content] : [])).join("\n")
-              : undefined
-            const reviewerMessages = isOpenaiOauth ? messages.filter((message) => message.role !== "system") : messages
+            // 可信审查规则保留为 system，命令、历史和重试证据始终留在 user。
             // [local-smark] 提取 tool 定义常量，使 tool() 和 toolsText 共用同一 schema 序列化，
             // 避免重复调用产生不一致的序列化结果
             const assessmentSchema = ToolJsonSchema.fromSchema(Assessment)
@@ -588,10 +581,7 @@ export const layer = Layer.effect(
             // 计算并附到 step-finish part，使 tokenAccounting 的 breakdown 非 null。
             // 公式与 prompt.ts 一致：inputChars = [system, rawMessages, tools].join("\n").length
             const toolsText = `Tool: permission_review_decision\n${toolDescription}\n${JSON.stringify(assessmentSchema)}`
-            // conversationMessages 排除 system message：非 OAuth 时 system 在 messages 中，
-            // OAuth 时 reviewerMessages 已过滤。system 单独计入 system/instructions 分区，
-            // 避免 messages.total 与 system 重复累加。
-            const conversationMessages = reviewerMessages.filter((m) => m.role !== "system")
+            const conversationMessages = messages.filter((m) => m.role !== "system")
             const rawMessagesText = JSON.stringify(conversationMessages)
             let userTextChars = 0
             for (const m of conversationMessages) {
@@ -601,11 +591,9 @@ export const layer = Layer.effect(
             const systemMessage = messages.find((m) => m.role === "system")
             const systemText = typeof systemMessage?.content === "string" ? systemMessage.content : ""
             const inputChars = [systemText, rawMessagesText, toolsText].join("\n").length
-            // OAuth 路径下 system 被提取为顶层 instructions：system 分区=0，instructions=systemText。
-            // 非 OAuth 路径下 system 保留为 system message：system=systemText，instructions=0。
             const inputBreakdown = {
-              system: isOpenaiOauth ? 0 : systemText.length,
-              instructions: isOpenaiOauth ? systemText.length : 0,
+              system: systemText.length,
+              instructions: 0,
               skills: 0,
               tools: toolsText.length,
               messages: {
@@ -618,7 +606,6 @@ export const layer = Layer.effect(
                 total: rawMessagesText.length,
               },
             }
-            const options = reviewerInstructions ? { ...baseOptions, instructions: reviewerInstructions } : baseOptions
             // #261：Reviewer 复用主聊天 provider hook——Codex 清理不支持的 output caps、Copilot 禁用不兼容的 tool streaming
             // 合成消息不暴露 reviewer prompt 文本或证据——这些仍在有界 reviewer prompt 内
             const hookSessionID = persist?.sessionID ?? SessionID.descending()
@@ -644,6 +631,7 @@ export const layer = Layer.effect(
               maxOutputTokens: ProviderTransform.maxOutputTokens(model),
               options,
             })
+            if (isOpenaiOauth && params.options.systemMessageMode === "remove") params.options.systemMessageMode = "developer"
             const headers = yield* plugin.trigger("chat.headers", hookInput, { headers: {} })
             // #209：wrapLanguageModel 注入 message 归一化中间件——reviewer 流与 SessionPrompt 共享同一 provider 适配层
             const result = streamText({
@@ -663,7 +651,7 @@ export const layer = Layer.effect(
                   },
                 ],
               }),
-              messages: [...reviewerMessages],
+              messages: [...messages],
               tools: {
                 permission_review_decision: tool({
                   description: toolDescription,

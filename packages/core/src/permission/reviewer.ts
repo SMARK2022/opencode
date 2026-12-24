@@ -141,17 +141,16 @@ const layer = Layer.effect(Service, Effect.gen(function* () {
             model: selected.model, prompt: attemptPrompt,
             // reviewer直接调用LLM而不经过V1插件，同一OpenAI会话仍需使用相同代理亲和身份。
             ...(selected.model.provider === "openai" ? { http: { headers: { "session-id": session.id } } } : {}),
-            // 逐次移动同一可信原话；证据与协议修复提示始终留在user通道。
-            ...(selected.openaiOAuth ? { providerOptions: { openai: { instructions: system } } } : { system }),
+            // 可信规则与 user 中的证据、协议修复提示分开传递。
+            system,
             tools: Tool.toDefinitions({ permission_review_decision: Tool.make({
               description: "Submit the structured allow/deny decision for this permission review.",
               parameters: PermissionReviewerSchema.Assessment, success: Schema.Unknown,
             }) }),
           })
         const onPrepared = (body: unknown) => Effect.sync(() => {
-          // 同一次compile的最终正文包含真正发出的工具；OAuth策略只归instructions，不重复归system正文。
           inputEstimate = {
-            ...Token.estimateRequest(body, samples, selected.openaiOAuth ? [{ kind: "instructions", text: system }] : []),
+            ...Token.estimateRequest(body, samples, []),
             contextLimit: selected.model.defaults?.limits?.context ?? selected.model.route.defaults.limits?.context ?? 0,
           }
           // Started读取本尝试的估算；原有Ended仍独立确认真实用量与费用。

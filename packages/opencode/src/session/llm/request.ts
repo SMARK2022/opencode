@@ -63,14 +63,12 @@ const mergeOptions = (target: Record<string, any>, source: Record<string, any> |
   mergeDeep(target, source ?? {}) as Record<string, any>
 
 export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: PrepareInput) {
-  // #114：别名 openai 用 npm 识别 oauth 指令路径（prepare 无 config map）
-  // #114：instructions 字段与 system 消息互斥，误判会重复注入
   const isOpenaiOauth =
     input.auth?.type === "oauth" &&
     isOpenaiOauthByModelNpm(input.provider.id, input.model.api.npm)
   // 复用最终权限/user.tools 过滤；同一工具对象随后用于 SDK/native 请求，不读取 registry 全集。
   const tools = resolveTools(input)
-  // 指引在 prompt transform 和 OAuth instructions 构造之前进入 system，避免漏掉其中一种运行时。
+  // 工具指引在 prompt transform 之前进入 system，两个运行时共用。
   const toolGuidance = SystemContextBuiltIns.toolUsage(Object.keys(tools).filter(ToolSelection.isUserConfigurable))
   const system = [
     [
@@ -116,8 +114,6 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     delete options.reasoningSummary
     delete options.include
   }
-  if (isOpenaiOauth) options.instructions = system.join("\n")
-
   const params = yield* input.plugin.trigger(
     "chat.params",
     {
@@ -138,6 +134,9 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     },
   )
 
+  // OAuth 固定规则不能被 SDK 的 remove 选项丢弃。
+  if (isOpenaiOauth && params.options.systemMessageMode === "remove")
+    params.options.systemMessageMode = "developer"
   const history = yield* Effect.gen(function* () {
     if (!input.astra) return input.messages
     const effort = params.options.reasoningEffort
@@ -147,7 +146,7 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     }
     return result.messages
   })
-  const messages = isOpenaiOauth || input.isWorkflow
+  const messages = input.isWorkflow
     ? history
     : [...system.map((content): ModelMessage => ({ role: "system", content })), ...history]
 

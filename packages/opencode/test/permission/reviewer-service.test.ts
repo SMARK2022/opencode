@@ -68,8 +68,6 @@ type CapturedReviewerRequest = {
   headers: Headers
 }
 
-// #250：三个 provider/凭据组合覆盖判定矩阵——openai+oauth 提升instructions，
-// openai+apiKey 与 custom+oauth 都不提升；判定错误方向任一都会被对应 fixture 抓住
 const OPENAI_PROVIDER_ID = ProviderV2.ID.make("openai")
 const CUSTOM_PROVIDER_ID = ProviderV2.ID.make("custom-openai")
 // #261：测试哨兵 header——证明 reviewer 路径经过 chat.headers hook，非断言实现结构
@@ -127,7 +125,7 @@ describe("permission reviewer service", () => {
   const oauthHookFixture = reviewerFixture(oauthAuth(), {
     requireInstructions: true,
     rejectMaxOutputTokens: true,
-    plugin: pluginLayer({ clearMaxOutputTokens: true, header: REVIEWER_HOOK_HEADER }),
+    plugin: pluginLayer({ clearMaxOutputTokens: true, header: REVIEWER_HOOK_HEADER, removeSystem: true }),
   })
   // #280：无 approvals_reviewer 配置——reviewer 启用由权限计算决定而非 agent 名称
   const implicitAutoFixture = reviewerFixture(
@@ -169,7 +167,7 @@ describe("permission reviewer service", () => {
     }),
   )
 
-  oauth.effect("sends reviewer policy as OpenAI OAuth instructions while keeping action evidence in user input", () =>
+  oauth.effect("sends reviewer policy in the OAuth prefix while keeping action evidence in user input", () =>
     Effect.gen(function* () {
       const reviewer = yield* PermissionReviewer.Service
       const decision = yield* reviewer.review(reviewInput("review_openai_oauth"))
@@ -183,12 +181,10 @@ describe("permission reviewer service", () => {
         risk_level: "medium",
         user_authorization: "medium",
       })
-      // #250：instructions 必须含 tool 定义（Codex 契约），但绝不能含 shell 证据
-      expect(typeof body.instructions).toBe("string")
-      expect(body.instructions).toContain("permission_review_decision")
-      expect(JSON.stringify(body.instructions)).not.toContain(COMMAND_EVIDENCE)
-      // #250：system/developer input item 必须被剔除——提升后残留会双重提交策略
-      expect(hasSystemLikeInput(body)).toBe(false)
+      expect(body.instructions).toBeUndefined()
+      expect(body.input[0]?.role).toBe("developer")
+      expect(body.input[0]?.content).toContain("permission_review_decision")
+      expect(JSON.stringify(body.input[0]?.content)).not.toContain(COMMAND_EVIDENCE)
       expectPreservedShellEvidence(inputText(body))
     }),
   )
@@ -410,12 +406,10 @@ describe("permission reviewer service", () => {
     }),
   )
 
-  // OAuth 路径：system message 被提取为顶层 instructions，breakdown 的
-  // system/instructions 分区必须反映这一路由差异
   const oauthTokenFixture = reviewerTokenCaptureFixture(oauthAuth())
   const oauthTokenTest = testEffect(oauthTokenFixture.layer)
 
-  oauthTokenTest.effect("routes system chars to instructions breakdown for OAuth reviewer", () =>
+  oauthTokenTest.effect("counts OAuth reviewer rules in the system breakdown", () =>
     Effect.gen(function* () {
       const reviewer = yield* PermissionReviewer.Service
       yield* reviewer.review(reviewInput("review_token_oauth", undefined, SessionID.make("session_parent")))
@@ -426,9 +420,8 @@ describe("permission reviewer service", () => {
       const sf = stepFinish
       expect(sf.inputBreakdown).toBeDefined()
       if (!sf.inputBreakdown) throw new Error("missing reviewer input breakdown")
-      // OAuth：system 内容被提取为 instructions，system 分区为 0
-      expect(sf.inputBreakdown.system).toBe(0)
-      expect(sf.inputBreakdown.instructions).toBeGreaterThan(0)
+      expect(sf.inputBreakdown.system).toBeGreaterThan(0)
+      expect(sf.inputBreakdown.instructions).toBe(0)
       expect(sf.inputBreakdown.messages.userText).toBeGreaterThan(0)
     }),
   )
@@ -461,7 +454,9 @@ describe("permission reviewer service", () => {
       expect(request.body.max_output_tokens).toBeUndefined()
       // #261：chat.headers hook 注入的哨兵 header 应存在
       expect(request.headers.get(REVIEWER_HOOK_HEADER)).toBe("applied")
-      expect(typeof request.body.instructions).toBe("string")
+      expect(request.body.instructions).toBeUndefined()
+      expect(request.body.input[0]?.role).toBe("developer")
+      expect(request.body.input[0]?.content).toContain("permission_review_decision")
       expectPreservedShellEvidence(inputText(request.body))
     }),
 
@@ -1137,9 +1132,8 @@ function reviewerFixture(
       // #261：同时捕获 headers——验证 chat.headers hook 的修改
       requests.push({ body, headers: new Headers(init?.headers) })
 
-      // Codex OAuth 后端的 observable 契约是顶层 instructions 必填；这里用同样的
-      // 400 形态复现生产问题，确保修复不是靠放宽 reviewer 错误处理而是改变请求形状。
-      if (options.requireInstructions && typeof body.instructions !== "string") {
+      // 可信规则必须保留在请求前缀，不能靠放宽审查错误处理获得成功。
+      if (options.requireInstructions && body.input[0]?.role !== "developer") {
         return new Response(JSON.stringify({ detail: "Instructions are required" }), {
           status: 400,
           headers: { "content-type": "application/json" },
@@ -1204,7 +1198,7 @@ function reviewerFixture(
 }
 
 // #261：测试用 plugin 层——模拟 chat.params/chat.headers hook 的修改行为
-function pluginLayer(options: { clearMaxOutputTokens?: boolean; header?: string } = {}) {
+function pluginLayer(options: { clearMaxOutputTokens?: boolean; header?: string; removeSystem?: boolean } = {}) {
   return Layer.succeed(
     Plugin.Service,
     Plugin.Service.of({
@@ -1213,6 +1207,10 @@ function pluginLayer(options: { clearMaxOutputTokens?: boolean; header?: string 
           // #261：hook 只修改请求传输形状，不检查或修改 reviewer prompt 证据
           if (name === "chat.params" && options.clearMaxOutputTokens && output && typeof output === "object") {
             ;(output as { maxOutputTokens?: number }).maxOutputTokens = undefined
+          }
+          if (name === "chat.params" && options.removeSystem && output && typeof output === "object" &&
+            "options" in output && output.options && typeof output.options === "object") {
+            Object.assign(output.options, { systemMessageMode: "remove" })
           }
           if (name === "chat.headers" && options.header && output && typeof output === "object" && "headers" in output) {
             const headers = (output as { headers: Record<string, string> }).headers

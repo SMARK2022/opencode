@@ -15,6 +15,7 @@ import { MCP } from "@/mcp"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
 import { Provider } from "@/provider/provider"
+import { ProviderTransform } from "@/provider/transform"
 import { Session } from "@/session/session"
 import { SessionGoal } from "@/session/goal"
 import { SessionProcessor } from "@/session/processor"
@@ -42,6 +43,7 @@ import { LLMEvent } from "@opencode-ai/llm"
 import { MessageV2 } from "@/session/message-v2"
 import { PermissionReviewer } from "@/permission/reviewer/service"
 import { createOpenAI } from "@ai-sdk/openai"
+import { streamText } from "ai"
 import { Auth } from "@/auth"
 import { Database } from "@opencode-ai/core/database/database"
 import { GlobalBus } from "@/bus/global"
@@ -576,11 +578,11 @@ it.instance("native scalar shortcuts keep canonical object inputs and current pe
   }),
 )
 
-it.instance("execute catalog reaches final system and OAuth instructions with upstream invocation guidance", () =>
+it.instance("execute catalog preserves final system and OAuth rules with upstream invocation guidance", () =>
   Effect.gen(function* () {
     const plugin = yield* Plugin.Service
     const flags = yield* RuntimeFlags.Service
-    const model = { ...provider.model, api: { ...provider.model.api, id: "gpt-6-astra" } }
+    const model = { ...provider.model, api: { ...provider.model.api, id: "gpt-6-astra" }, options: { systemMessageMode: "remove" } }
     const notebooks = ["summary", "source", "edit", "run", "output", "env"].map((name) => `vscode_notebook_${name}`)
     // 用真实registry生成目录，再走两种provider共同的最终请求准备，避免仅证明TXT存在。
     for (const scenario of [
@@ -610,17 +612,26 @@ it.instance("execute catalog reaches final system and OAuth instructions with up
           isWorkflow: false,
           auth: oauth ? { type: "oauth", access: "test", refresh: "test", expires: 0 } : undefined,
         })
-        // OAuth只使用instructions，普通请求只使用system消息；目录不能重复或漏送。
-        const system = oauth
-          ? String(prepared.params.options.instructions)
-          : prepared.messages
-              .filter((message) => message.role === "system")
-              .map((message) => message.content)
-              .join("\n")
+        const system = prepared.messages
+          .filter((message) => message.role === "system")
+          .map((message) => message.content)
+          .join("\n")
         expect(system).toContain("Project instruction.")
         expect(system).toContain("User-provided instruction.")
         expect(system.includes("Prefer execute when you can chain dependent tool calls")).toBe(enabled)
-        expect(prepared.messages.filter((message) => message.role === "system")).toHaveLength(oauth ? 0 : 1)
+        expect(prepared.messages.filter((message) => message.role === "system")).toHaveLength(1)
+        const bodies: unknown[] = []
+        const sdk = createOpenAI({ apiKey: "offline", fetch: Object.assign(async (url: RequestInfo | URL, init?: RequestInit) => {
+          bodies.push(await new Request(url, init).json())
+          return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
+        }, { preconnect() {} }) })
+        yield* Effect.promise(() => streamText({
+          model: sdk.responses(model.api.id), messages: prepared.messages,
+          providerOptions: ProviderTransform.providerOptions(model, prepared.params.options), maxRetries: 0,
+        }).consumeStream())
+        expect(bodies[0]).not.toHaveProperty("instructions")
+        expect(bodies[0]).toHaveProperty("input.0.role", oauth ? "developer" : "user")
+        if (oauth) expect(bodies[0]).toHaveProperty("input.0.content", expect.stringContaining("Project instruction."))
         expect(system.match(/^# Code Mode$/gm) ?? []).toHaveLength(enabled ? 1 : 0)
         expect(notebooks.filter((name) => prepared.tools[name])).toEqual(enabled ? [] : notebooks)
         expect(system).not.toContain("tools.$opencode.vscode_notebook_")

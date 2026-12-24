@@ -1,6 +1,7 @@
 import { afterEach, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Cause, Effect, Exit } from "effect"
+import { Cause, Effect, Exit, Layer } from "effect"
+import { createOpenAI } from "@ai-sdk/openai"
 import path from "path"
 import * as fs from "node:fs/promises"
 import { fileURLToPath } from "node:url"
@@ -17,6 +18,7 @@ import { Plugin } from "../../src/plugin"
 import { Provider } from "../../src/provider/provider"
 import { Skill } from "../../src/skill"
 import { Truncate } from "../../src/tool/truncate"
+import { ProviderTest } from "../fake/provider"
 
 const agentLayer = (flags: Partial<RuntimeFlags.Info> = {}) =>
   LayerNode.compile(
@@ -45,6 +47,50 @@ const expectDefaultAgentError = Effect.fn("AgentTest.expectDefaultAgentError")(f
 afterEach(async () => {
   await disposeAllInstances()
 })
+
+const generatedAgent = { identifier: "fixture-agent", whenToUse: "Test generation.", systemPrompt: "Be helpful." }
+const generationRequests: unknown[] = []
+const generationProvider = ProviderTest.fake({
+  getLanguage: () => Effect.succeed(createOpenAI({
+    apiKey: "offline",
+    fetch: Object.assign(async (url: RequestInfo | URL, init?: RequestInit) => {
+      generationRequests.push(await new Request(url, init).json())
+      const text = JSON.stringify(generatedAgent)
+      return new Response(
+        [
+          { type: "response.created", response: { id: "resp_fixture", created_at: 0, model: "gpt-5.2" } },
+          { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_fixture" } },
+          { type: "response.output_text.delta", item_id: "msg_fixture", delta: text },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_fixture" } },
+          { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } },
+        ]
+          .map(event => `data: ${JSON.stringify(event)}\n\n`)
+          .join(""),
+        {
+          headers: { "content-type": "text/event-stream" },
+        },
+      )
+    }, { preconnect() {} }),
+  }).responses("gpt-5.2")),
+})
+const generation = testEffect(LayerNode.compile(Agent.node, [
+  [Provider.node, generationProvider.layer],
+  [Auth.node, Layer.mock(Auth.Service)({
+    all: () => Effect.succeed({}),
+    get: () => Effect.succeed({ type: "oauth" as const, access: "offline", refresh: "offline", expires: Date.now() + 60_000 }),
+  })],
+]))
+
+generation.instance("OAuth agent generation preserves system rules and streaming structured output", () =>
+  Effect.gen(function* () {
+    const agents = yield* Agent.Service
+    expect(yield* agents.generate({ description: "Create a fixture agent." })).toEqual(generatedAgent)
+    expect(generationRequests[0]).not.toHaveProperty("instructions")
+    expect(generationRequests[0]).toHaveProperty("input.0.role", "developer")
+    expect(generationRequests[0]).toHaveProperty("input.0.content", expect.stringContaining("agent"))
+    expect(generationRequests[0]).toHaveProperty("stream", true)
+  }),
+)
 
 it.instance("returns default native agents when no config", () =>
   Effect.gen(function* () {

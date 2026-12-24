@@ -212,7 +212,7 @@ describe("OpenAI Responses route", () => {
       expect(prepared.body).toEqual({
         model: "gpt-4.1-mini",
         input: [
-          { role: "system", content: "You are concise." },
+          { role: "developer", content: "You are concise." },
           { role: "user", content: [{ type: "input_text", text: "Say hello." }] },
         ],
         store: false,
@@ -220,6 +220,21 @@ describe("OpenAI Responses route", () => {
         max_output_tokens: 20,
         temperature: 0,
       })
+    }),
+  )
+
+  it.effect("keeps the fixed prefix and request instructions on HTTP and WebSocket", () =>
+    Effect.gen(function* () {
+      for (const route of [model.route, OpenAIResponses.webSocketRoute.with({ auth: Auth.bearer("test") })]) {
+        const input = LLM.updateRequest(request, {
+          model: Model.update(model, { route }),
+          providerOptions: { openai: { instructions: "Current request guidance." } },
+        })
+        const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(input)
+        expect(prepared.body.input[0]).toEqual({ role: "developer", content: "You are concise." })
+        expect(prepared.body.instructions).toBe("Current request guidance.")
+        yield* input.model.route.prepareTransport(prepared.body, input)
+      }
     }),
   )
 
@@ -717,7 +732,7 @@ describe("OpenAI Responses route", () => {
 
       expect(prepared.body).toMatchObject({
         input: [
-          { role: "system", content: "You are concise. Continue from the provided history." },
+          { role: "developer", content: "You are concise. Continue from the provided history." },
           {
             role: "user",
             content: [

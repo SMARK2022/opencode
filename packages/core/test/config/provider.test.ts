@@ -260,17 +260,19 @@ describe("ConfigProviderPlugin.Plugin", () => {
           expect(prepared).toHaveLength(2)
           for (const [index, body] of bodies.entries()) {
             // 同时核对lowering与最终HTTP正文，禁止raw overlay重新抢回策略字段。
-            expect(body.instructions).toBe(scenario.promote ? expected : "VARIANT_RAW_POLICY")
+            expect(body.instructions).toBe("VARIANT_RAW_POLICY")
             expect(prepared[index]?.instructions).toBe(body.instructions)
-            expect(body.input.some(item => item.role === "system" || item.role === "developer")).toBe(!scenario.promote)
-            if (!scenario.promote) expect(body.input.filter(item => item.role === "system" || item.role === "developer").map(item => JSON.stringify(item.content)).join("\n")).toContain("TRUSTED_TENANT_POLICY")
+            const policy = body.input.filter(item => item.role === "system" || item.role === "developer").map(item => JSON.stringify(item.content)).join("\n")
+            expect(policy).toBe(JSON.stringify(expected))
             const evidence = body.input.filter(item => item.role === "user").map(item => JSON.stringify(item.content)).join("\n")
             for (const value of ["TRANSCRIPT_EVIDENCE", "PLANNED_ACTION", "COMMAND_EVIDENCE $HOME > out", "PRECHECK_EVIDENCE"]) {
               expect(evidence).toContain(value)
               expect(body.instructions).not.toContain(value)
+              expect(policy).not.toContain(value)
             }
             expect(evidence.includes(JSON.stringify(PermissionReviewerPrompt.PROTOCOL_RETRY_TEXT).slice(1, -1))).toBe(index === 1) // JSON证据中的换行与引号必须按同一编码比较完整原话。
             expect(body.instructions).not.toContain(PermissionReviewerPrompt.PROTOCOL_RETRY_TEXT)
+            expect(policy).not.toContain(JSON.stringify(PermissionReviewerPrompt.PROTOCOL_RETRY_TEXT).slice(1, -1))
             expect(body.custom_extension).toEqual({ kept: true })
             expect(urls[index]).toBe(!scenario.promote ? "https://api.openai.com/v1/responses" : selected === "review-late" ? "https://custom-codex.fixture.invalid/responses?tenant=fixture" : "https://chatgpt.com/backend-api/codex/responses")
             expect(accounts[index]).toBe(scenario.promote ? `account-${selected}` : null)
@@ -289,9 +291,9 @@ describe("ConfigProviderPlugin.Plugin", () => {
           bodies.length = prepared.length = texts.length = auth.length = urls.length = accounts.length = 0
           yield* runner.run({ sessionID, force: true, ...(maintenance ? { maintenance } : {}) })
           expect(bodies).toHaveLength(1)
-          expect(bodies[0]?.instructions).toContain("NORMAL_SYSTEM_POLICY")
-          expect(bodies[0]?.instructions).not.toContain("TRANSCRIPT_EVIDENCE")
-          expect(bodies[0]?.input.some(item => item.role === "system" || item.role === "developer")).toBe(false)
+          const policy = JSON.stringify(bodies[0]?.input.filter(item => item.role === "system" || item.role === "developer"))
+          expect(policy).toContain("NORMAL_SYSTEM_POLICY")
+          expect(policy).not.toContain("TRANSCRIPT_EVIDENCE")
           expect(urls[0]).toBe("https://chatgpt.com/backend-api/codex/responses")
           expect(accounts[0]).toBe("account-openai")
           expect(texts[0]).toContain(maintenance ? "NORMAL_WIRE_RESPONSE" : "TRANSCRIPT_EVIDENCE")
