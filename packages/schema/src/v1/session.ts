@@ -399,6 +399,10 @@ export const User = Schema.Struct({
 }).annotate({ identifier: "UserMessage" })
 export type User = Types.DeepMutable<Schema.Schema.Type<typeof User>>
 
+export function storedModel(model: User["model"]) {
+  return { id: model.modelID, providerID: model.providerID, variant: model.variant ?? "default" }
+}
+
 export const Part = Schema.Union([
   TextPart,
   SubtaskPart,
