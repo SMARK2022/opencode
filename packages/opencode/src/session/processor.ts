@@ -948,12 +948,6 @@ const layer = Layer.effect(
               ctx.snapshot = completedSnapshot
               ctx.snapshotActive = false
             }
-            yield* summary
-              .summarize({
-                sessionID: ctx.sessionID,
-                messageID: ctx.assistantMessage.parentID,
-              })
-              .pipe(Effect.ignore, Effect.forkIn(scope))
             if (
               !ctx.assistantMessage.summary &&
               shouldCompact(ctx, yield* config.get(), usage.tokens)
@@ -1338,6 +1332,13 @@ const layer = Layer.effect(
             Effect.ensuring(Effect.sync(() => toolAbort.abort())),
           )
 
+          // 助手完成态落库后再推进摘要游标，避免越过仍未闭合的工具历史。
+          if (ctx.assistantMessage.finish && !ctx.assistantMessage.error) {
+            yield* summary.summarize({
+              sessionID: ctx.sessionID,
+              messageID: ctx.assistantMessage.parentID,
+            }).pipe(Effect.ignore, Effect.forkIn(scope))
+          }
           if (ctx.needsCompaction) return "compact"
           if (ctx.blocked || ctx.assistantMessage.error) return "stop"
           return "continue"

@@ -372,8 +372,10 @@ export const reviewerEvidence = Effect.fn("MessageV2.reviewerEvidence")(function
 
       const parts = db.select({ row: PartTable })
         .from(Archive.parts({ sessionID, messageIDs: messages.map(message => message.id) }))
-        .innerJoin(MessageTable, eq(PartTable.message_id, MessageTable.id))
+        // 固定范围内的 Part 驱动连接，避免为无关工具正文构建临时覆盖索引。
+        .crossJoin(MessageTable)
         .where(and(
+          eq(PartTable.message_id, MessageTable.id),
           sql`json_type(${PartTable.data}, '$.hidden') is null`,
           or(
             and(

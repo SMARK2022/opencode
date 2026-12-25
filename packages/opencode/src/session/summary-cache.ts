@@ -163,8 +163,7 @@ function loadToolDiffMessages(db: TxOrDb, sessionID: SessionID, after?: string, 
   }
   // through 是稳定历史闭区间，单轮 summary 不越过调用方目标。
   if (upper) messageConditions.push(upper)
-  // Message 与 Part 分开查询，只搬运必要 Tool rows 而不构造完整 transcript。
-  // #0584：两组查询按 persisted chronology 排序，SQLite 扫描顺序不会改变 aggregate hash。
+  // Message 决定持久顺序，Part 的顺序在恢复后确定，避免对大正文创建临时排序树。
   const messages = db
     .select({ id: MessageTable.id })
     .from(MessageTable)
@@ -191,7 +190,11 @@ function loadToolDiffMessages(db: TxOrDb, sessionID: SessionID, after?: string, 
       session_id: sql`${PartTable.session_id}`.mapWith(PartTable.session_id),
       time_created: sql`${PartTable.time_created}`.mapWith(PartTable.time_created),
       time_updated: sql`${PartTable.time_updated}`.mapWith(PartTable.time_updated),
-      data: sql`${PartTable.data}`.mapWith(PartTable.data),
+      // 冷行保留原骨架供完整性校验；热行不搬运差异归并不会消费的正文。
+      data: sql`case when ${PartTable.cold_ref} is null then
+        json_remove(${PartTable.data}, '$.state.input', '$.state.output', '$.state.metadata.output')
+        else ${PartTable.data} end`
+        .mapWith(PartTable.data),
       cold_ref: sql`${PartTable.cold_ref}`.mapWith(PartTable.cold_ref),
       cold_key: sql`${PartTable.cold_key}`.mapWith(PartTable.cold_key),
       cold_stats: sql`${PartTable.cold_stats}`.mapWith(PartTable.cold_stats),
@@ -200,7 +203,6 @@ function loadToolDiffMessages(db: TxOrDb, sessionID: SessionID, after?: string, 
       messageIDs: sql`(select id from ${MessageTable} where ${and(...messageConditions)})`,
     }))
     .where(and(...partConditions))
-    .orderBy(asc(PartTable.message_id), asc(PartTable.id))
     .all()
   // inspect 只在内存恢复 metadata，不持久 thaw compacted head。
   const restored = ColdStorage.inspectPartRows(db, parts)
@@ -208,7 +210,7 @@ function loadToolDiffMessages(db: TxOrDb, sessionID: SessionID, after?: string, 
   const byMessage = new Map(
     messages.map((row) => [row.id, { info: { id: row.id }, parts: [] as ToolDiffPart[] }]),
   )
-  for (const row of restored) {
+  for (const row of restored.sort((a, b) => Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)))) {
     if (row.data.type !== "tool" || row.data.state.status !== "completed") continue
     const message = byMessage.get(row.message_id)
     // 缺失父 Message 的 Part 不可猜测归属，Map 同时保护损坏数据库边界。

@@ -6,7 +6,7 @@ import { LayerNodePlatform } from "@opencode-ai/core/effect/app-node-platform"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
 import { tool } from "ai"
-import { Cause, Effect, Exit, Fiber, Layer, Schema, Scope, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope, Stream } from "effect"
 import path from "path"
 import z from "zod"
 import type { Agent } from "../../src/agent/agent"
@@ -649,6 +649,64 @@ v1It.live("repairs an unavailable tool call into the invalid tool with object in
       }),
     { git: true, config: (url) => providerCfg(url) },
   ),
+)
+
+testEffect(Layer.empty).live("summarizes V1 tools after persisting the completed assistant and steer", () =>
+  Effect.gen(function* () {
+    const done = yield* Deferred.make<{ completed?: number; tools: string[]; steered: boolean }, unknown>()
+    const observed = Layer.effect(SessionSummary.Service, Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      return SessionSummary.Service.of({
+        summarize: input => Effect.gen(function* () {
+          const messages = yield* sessions.messages({ sessionID: input.sessionID })
+          const current = messages.find(message => message.info.role === "assistant")
+          yield* Deferred.succeed(done, {
+            completed: current?.info.role === "assistant" ? current.info.time.completed : undefined,
+            tools: current?.parts.flatMap(part => part.type === "tool" ? [part.state.status] : []) ?? [],
+            steered: messages.some(message => message.parts.some(part => part.type === "text" && part.text === "steer")),
+          })
+        }).pipe(Effect.catchCause(cause => Deferred.failCause(done, cause))),
+        diff: () => Effect.succeed([]),
+        computeDiff: () => Effect.succeed([]),
+      })
+    }))
+    const layer = LayerNode.compile(
+      LayerNode.group([root, LayerNode.make({ service: TestLLMServer, layer: TestLLMServer.layer, deps: [] })]),
+      [
+        [SessionSummary.node, LayerNode.make({ service: SessionSummary.Service, layer: observed, deps: [Session.node] })],
+        [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: false })],
+      ],
+    )
+    yield* provideTmpdirServer(
+      ({ dir, llm }) => Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "run lookup")
+        const msg = yield* assistant(chat.id, parent.id, dir)
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        yield* llm.tool("lookup", {})
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+        yield* handle.process({
+          user: parent, sessionID: chat.id, model: mdl, agent: agent(), system: [],
+          messages: [{ role: "user", content: "run lookup" }],
+          tools: { lookup: tool({
+            description: "lookup", inputSchema: z.object({}),
+            execute: async () => {
+              await Effect.runPromise(user(chat.id, "steer").pipe(Effect.provideService(Session.Service, session)))
+              return { output: "done" }
+            },
+          }) },
+        })
+        const saved = yield* MessageV2.get({ sessionID: chat.id, messageID: msg.id })
+        expect(saved.info.role === "assistant" && saved.info.error).toBeUndefined()
+        const result = yield* awaitWithTimeout(Deferred.await(done), "summary was not published", "5 seconds")
+        expect(result.completed).toBeNumber()
+        expect(result.tools).toEqual(["completed"])
+        expect(result.steered).toBe(true)
+      }),
+      { config: url => providerCfg(url) },
+    ).pipe(Effect.provide(layer))
+  }),
 )
 
 it.live("session.processor effect tests capture llm input cleanly", () =>

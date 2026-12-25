@@ -1,4 +1,5 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
+import type { SQLQueryBindings } from "bun:sqlite"
 import { Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -106,6 +107,56 @@ const addCompletedSummaryEdit = (
 function useDb<T>(db: ColdStorage.TxOrDb, fn: (db: ColdStorage.TxOrDb) => T): T {
   return fn(db)
 }
+
+it.instance("summarizes hot tools without transferring or sorting their unused bodies", () =>
+  Effect.gen(function* () {
+    const sessions = yield* SessionNs.Service
+    const database = yield* Database.Service
+    const test = yield* TestInstance
+    const session = yield* sessions.create({})
+    const seeded = yield* addCompletedSummaryEdit(sessions, {
+      sessionID: session.id, directory: test.directory, file: "a.ts", patch: "+a\n",
+    })
+    const part = yield* sessions.getPart({
+      sessionID: session.id, messageID: seeded.assistantID, partID: seeded.partID,
+    })
+    if (part?.type !== "tool" || part.state.status !== "completed") throw new Error("expected completed edit")
+    const body = "unused-body-".repeat(48 * 1024)
+    yield* sessions.updatePart({
+      ...part,
+      state: { ...part.state, input: { body }, output: body, metadata: { ...part.state.metadata, output: body } },
+    })
+    const transferred: number[] = []
+    const plans: string[] = []
+    const native = database.sync.$client
+    const prepare = native.prepare.bind(native)
+    using observer = spyOn(native, "prepare").mockImplementation(<Row, Params extends SQLQueryBindings[] | SQLQueryBindings>(
+      query: string, params?: Params,
+    ) => {
+      const statement = prepare<Row, Params>(query, params)
+      if (!query.startsWith("select")) return statement
+      const values = statement.values.bind(statement)
+      statement.values = (...params) => {
+        const rows = values(...params)
+        transferred.push(rows.flat().map(value => typeof value === "string" ? Buffer.byteLength(value) : 0)
+          .reduce((bytes, size) => bytes + size, 0))
+        using explain = native.query<{ detail: string }, string[]>(`EXPLAIN QUERY PLAN ${query}`)
+        plans.push(...explain.all(...params.map(String)).map(row => row.detail))
+        return rows
+      }
+      return statement
+    })
+    expect(yield* sessions.diff(session.id)).toEqual([
+      { file: "a.ts", patch: "+a\n", additions: 1, deletions: 0, status: "added" },
+    ])
+    observer.mockRestore()
+    expect(Math.max(...transferred)).toBeLessThan(64 * 1024)
+    expect(plans.filter(detail => detail.includes("TEMP B-TREE FOR ORDER BY"))).toEqual([])
+    expect(yield* sessions.getPart({
+      sessionID: session.id, messageID: seeded.assistantID, partID: seeded.partID,
+    })).toEqual({ ...part, state: { ...part.state, input: { body }, output: body, metadata: { ...part.state.metadata, output: body } } })
+  }),
+)
 
 // #493：cold owner/payload 计数 helper——与生产 ColdStorage 共用 TxOrDb 形态直查投影表。
 // #568：三个 input 形状用例共用同一装配：真实 session + assistant message + 直接插入的热坏 Part 行。

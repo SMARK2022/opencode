@@ -22,6 +22,7 @@ import { ColdMaintain } from "@opencode-ai/core/storage/cold-maintain"
 import { SessionGoalTable } from "@opencode-ai/core/session/goal.sql"
 import { PartTable } from "@opencode-ai/core/session/sql"
 import { eq } from "drizzle-orm"
+import { drizzle } from "drizzle-orm/bun-sqlite"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { RuntimeFlags } from "../../src/effect/runtime-flags"
 import { InstanceStore } from "../../src/project/instance-store"
@@ -1881,6 +1882,7 @@ describe("permission reviewer evidence", () => {
   evidence.instance("returns full-history user texts beyond the page window with hidden excluded", () =>
     Effect.gen(function* () {
       const sessions = yield* Session.Service
+      const database = yield* Database.Service
       const chat = yield* sessions.create({ title: "evidence-user-texts" })
       // 首条用户消息携带原始授权，且会被 120 条 page 窗口挤出：3 条 user + 130 条
       // assistant 填充共 133 条消息，page(120) 只能看到尾部，定位查询必须全史可达。
@@ -1904,6 +1906,14 @@ describe("permission reviewer evidence", () => {
           providerID: OPENAI_PROVIDER_ID,
           time: { created: 2000 + i },
         })
+        if (i === 129) yield* sessions.updatePart({
+          id: PartID.ascending(), sessionID: chat.id, messageID, type: "tool",
+          tool: "read", callID: "large-read",
+          state: {
+            status: "completed", input: {}, output: "x".repeat(512 * 1024),
+            title: "read", metadata: {}, time: { start: 1, end: 2 },
+          },
+        })
       }
       yield* addUser(sessions, chat.id, 3000, middle)
       yield* addUser(sessions, chat.id, 4000, latest)
@@ -1911,9 +1921,21 @@ describe("permission reviewer evidence", () => {
       const hidden = yield* MessageV2.get({ sessionID: chat.id, messageID: hiddenMessageID })
       yield* sessions.updateMessage({ ...hidden.info, hidden: { time: Date.now(), reason: "undo" } })
 
-      const result = yield* MessageV2.reviewerEvidence(chat.id)
+      const plans: string[] = []
+      const observed = drizzle({ client: database.sync.$client, logger: {
+        logQuery(query, params) {
+          if (!query.startsWith("select")) return
+          using statement = database.sync.$client.prepare<{ detail: string }, string[]>(`EXPLAIN QUERY PLAN ${query}`)
+          plans.push(...statement.all(...params.map(String)).map(row => row.detail))
+        },
+      } })
+      const result = yield* MessageV2.reviewerEvidence(chat.id).pipe(
+        Effect.provideService(Database.Service, { ...database, sync: observed }),
+      )
       expect(result.entries).toEqual([first, middle, latest].map(text => ({ kind: "user", text })))
       expect(result.userOmitted).toBe(false)
+      expect(plans.some(detail => detail.includes("SEARCH part "))).toBe(true)
+      expect(plans.filter(detail => detail.includes("AUTOMATIC"))).toEqual([])
     }),
   )
 
