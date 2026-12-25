@@ -1,6 +1,11 @@
 import {
+  BoxRenderable,
+  CodeRenderable,
+  type MarkdownRenderable,
   TextBuffer,
   TextRenderable,
+  TextTableRenderable,
+  stringToStyledText,
   type WidthMethod,
   type ColorInput,
   type MarkdownOptions,
@@ -53,9 +58,67 @@ import {
  * OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+// 文本一律交给原生 word wrap。相同的内缩合并为一次测量，块间距来自 Yoga。
+export type WrapLayout = {
+  fixed: number
+  runs: [indent: number, content: string | string[][], fit?: { columns: number; height: number }][]
+}
+
+export function markdownLayout(root: MarkdownRenderable): WrapLayout | undefined {
+  const layout = root.getLayoutNode()
+  let fixed = layout.getComputedHeight()
+  const groups = new Map<number, string[]>()
+  const runs: WrapLayout["runs"] = []
+  const stack = root.getChildren()
+  for (let item = stack.pop(); item; item = stack.pop()) {
+    if (item instanceof BoxRenderable) {
+      stack.push(...item.getChildren())
+      continue
+    }
+    if (item instanceof FittedText) {
+      runs.push(item.run)
+      fixed -= item.getLayoutNode().getComputedHeight()
+      continue
+    }
+    if (item instanceof TextTableRenderable) {
+      const table = item.getLayoutNode()
+      const cells = item.content.map((row) => row.map((cell) => cell?.map((chunk) => chunk.text).join("") ?? ""))
+      runs.push([layout.getComputedWidth() - table.getComputedWidth(), cells])
+      fixed -= table.getComputedHeight()
+      continue
+    }
+    // 只有普通文本是同行的列表标记；Mermaid 等子类换宽时要重新排版。
+    if (item.constructor === TextRenderable) continue
+    if (!(item instanceof CodeRenderable) || item.wrapMode !== "word") return undefined
+    const node = item.getLayoutNode()
+    if (!node.getComputedWidth()) return undefined
+    const indent = layout.getComputedWidth() - node.getComputedWidth()
+    const lines = groups.get(indent) ?? []
+    lines.push(item.plainText)
+    groups.set(indent, lines)
+    fixed -= node.getComputedHeight()
+  }
+  groups.forEach((lines, indent) => runs.push([indent, lines.join("\n")]))
+  return { fixed, runs }
+}
+
+// grid 表格沿用 OpenTUI 的列宽分配；换宽时只重建表格，其他块保留高亮后的文字。
+export function tableRows(ctx: RenderContext, cells: string[][], width: number) {
+  const content = cells.map((row) => row.map((text) => stringToStyledText(text).chunks))
+  const table = new TextTableRenderable(ctx, { content, width })
+  try {
+    const layout = table.getLayoutNode()
+    layout.calculateLayout(width)
+    return layout.getComputedHeight()
+  } finally {
+    table.destroyRecursively()
+  }
+}
+
 export function richMarkdown(
   ctx: RenderContext,
   fg: () => ColorInput,
+  columns: () => number = () => ctx.width,
 ) {
   let last = ""
   const syntax: MarkdownSyntax = {
@@ -151,68 +214,78 @@ export function richMarkdown(
   const renderNode: MarkdownOptions["renderNode"] = (token) => {
     if (token.type === "mathBlock") {
       const text = token.pending ? undefined : renderMath(token.text, true)
-      return fitText(ctx, fg(), token.raw, text)
+      return new FittedText(ctx, fg(), token.raw, text, columns)
     }
     if (token.type !== "code") return undefined
     const lang = token.lang
       ?.trim()
       .split(/\s+/, 1)[0]
       ?.toLowerCase()
-    if (lang !== "mermaid") return undefined
-    const source = token.text
-    const draw = source.length > 20_000 ? undefined : (width: number) => renderMermaid(source, width, ctx.widthMethod)
-    return fitText(ctx, fg(), source, draw)
+    if (lang === "mermaid") return new Mermaid(ctx, fg(), token.text)
+    return undefined
   }
   return { syntax, renderNode }
 }
 
-function fitText(
-  ctx: RenderContext,
-  fg: ColorInput,
-  raw: string,
-  text: string | undefined | ((width: number) => ReturnType<typeof renderMermaid>),
-) {
-  const node = new TextRenderable(ctx, {
-    content: raw,
-    fg,
-    width: "100%",
-    wrapMode: "word",
-    flexShrink: 0,
-  })
-  if (text === undefined) return node
-  if (typeof text === "function") {
+class Mermaid extends TextRenderable {
+  constructor(ctx: RenderContext, fg: ColorInput, raw: string) {
+    super(ctx, { content: raw, fg, width: "100%", marginTop: 0, wrapMode: "word", flexShrink: 0 })
+    if (raw.length > 20_000) return
     // 测量时就预留完整图高。侧栏切换时复用两种宽度，缓存随节点释放。
     const frames = new Map<number, { content: string; height: number }>()
     const at = (cols: number) => {
       const prev = frames.get(cols)
       if (prev) return prev
       if (frames.size === 2) frames.delete([...frames.keys()][0])
-      const frame = text(cols) ?? { content: raw, height: withToolRows(cols, ctx.widthMethod, (rows) => rows(raw)) }
+      const frame = renderMermaid(raw, cols, ctx.widthMethod) ?? {
+        content: raw,
+        height: withToolRows(cols, ctx.widthMethod, (rows) => rows(raw)),
+      }
       frames.set(cols, frame)
       return frame
     }
-    node.getLayoutNode().setMeasureFunc((width) => ({ width, height: at(Math.floor(width)).height }))
+    this.getLayoutNode().setMeasureFunc((width) => ({ width, height: at(Math.floor(width)).height }))
     let painted = raw
-    node.on("line-info-change", () => {
-      const content = at(node.width).content
+    this.on("line-info-change", () => {
+      const content = at(this.width).content
       if (content === painted) return
       painted = content
-      node.wrapMode = content === raw ? "word" : "none"
-      node.content = content
+      this.wrapMode = content === raw ? "word" : "none"
+      this.content = content
     })
-    return node
   }
-  const columns = Math.max(...text.split("\n")
-    .map((line) => Bun.stringWidth(line)))
-  let fitted = false
-  node.on("line-info-change", () => {
-    const fits = node.width >= columns
-    if (fits === fitted) return
-    fitted = fits
-    node.wrapMode = fits ? "none" : "word"
-    node.content = fits ? text : raw
-  })
-  return node
+}
+
+class FittedText extends TextRenderable {
+  readonly run: WrapLayout["runs"][number]
+
+  constructor(ctx: RenderContext, fg: ColorInput, raw: string, text: string | undefined, available: () => number) {
+    const lines = text?.split("\n")
+    const columns = lines ? Math.max(...lines.map((line) => Bun.stringWidth(line))) : Infinity
+    let fitted = available() >= columns
+    super(ctx, {
+      content: fitted ? text : raw,
+      fg,
+      width: "100%",
+      marginTop: 0,
+      wrapMode: fitted ? "none" : "word",
+      flexShrink: 0,
+    })
+    // 公式不换行，屏外只保留原文和尺寸。
+    this.run = [0, raw, lines && { columns, height: lines.length }]
+    if (text === undefined) return
+    // 滚动裁剪会让屏外节点的 width 停留在旧值；与初次排版用同一可读列数。
+    const update = this.onLifecyclePass
+    this.onLifecyclePass = () => {
+      const fits = available() >= columns
+      if (fitted !== fits) {
+        fitted = fits
+        this.wrapMode = fits ? "none" : "word"
+        this.content = fits ? text : raw
+      }
+      update()
+    }
+  }
 }
 
 function renderMath(

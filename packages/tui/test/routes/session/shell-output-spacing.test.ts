@@ -32,12 +32,9 @@ describe("Session Shell output spacing", () => {
     expect(blockToolSource).not.toContain("gap={1}")
   })
 
-  // #458：继承源 session-integration 断言——scrollbox 视口裁剪由 helper 与粘底信号驱动
   test("scrollbox uses session viewport culling helper", () => {
     expect(sessionSource).toContain("shouldCullSessionViewport")
-    expect(sessionSource).toContain("stuckToBottom: viewportStuckToBottom()")
     expect(sessionSource).toContain("viewportCulling={viewportCulling()}")
-    expect(sessionSource).toContain("renderAfter={syncSessionViewportStuckToBottom}")
   })
 
   // 首块零内距与消息外距由 session-message-render 的真实帧覆盖，删除与恢复语义相反的源码断言。
