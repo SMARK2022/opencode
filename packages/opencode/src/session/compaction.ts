@@ -683,6 +683,11 @@ const layer = Layer.effect(
 
       if (processor.message.error) return "stop"
       if (result === "continue") {
+        processor.message.time.completed = Date.now()
+        yield* SessionProcessor.publishAssistant(
+          processor.message,
+          events,
+        )
         yield* events.publish(Event.Compacted, { sessionID: input.sessionID })
       }
       return result
@@ -777,6 +782,12 @@ const layer = Layer.effect(
           next.time.completed = now
           // #242：错误回填仅在缺失时——保留上游已记录的失败原因，中断只是兜底解释
           next.error ??= new AbortedError({ message: "Aborted by compact cancellation" }).toObject()
+          yield* SessionProcessor.publishAssistant(
+            next,
+            events,
+            true,
+          )
+          continue
         }
         yield* session.updateMessage(next)
       }

@@ -22,7 +22,7 @@ import { SessionPreview } from "@opencode-ai/core/session/preview"
 import { Database } from "@opencode-ai/core/database/database"
 import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
 import { NamedError } from "@opencode-ai/core/util/error"
-import { Cause, Effect, Option, Schema, Scope } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Option, Schema, Scope } from "effect"
 import * as Stream from "effect/Stream"
 import { InstanceState } from "@/effect/instance-state"
 import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
@@ -428,8 +428,10 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     }) {
       const { auto, ...model } = ctx.payload
       const info = yield* requireSession(ctx.params.sessionID)
+      const request = yield* HttpServerRequest.HttpServerRequest
+      const accepted = request.headers.prefer === "respond-async" ? yield* Deferred.make<void>() : undefined
       // #153：compaction 摘要消息与 revert 清理的落库位置跟随 session 持久化目录
-      yield* inSessionDirectory(
+      const work = inSessionDirectory(
         ctx.params.sessionID,
         Effect.gen(function* () {
           // #242：busy 会话先拒绝——revert 清理或模型选择前拦截，避免手动 compact
@@ -446,10 +448,24 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
               agent: currentAgent,
               model,
               auto: auto ?? false,
+              accepted,
             }),
           )
         }),
       )
+      if (accepted) {
+        const fiber = yield* work.pipe(Effect.forkIn(scope, { startImmediately: true }))
+        yield* Effect.raceFirst(
+          Deferred.await(accepted),
+          Effect.gen(function* () {
+            const exit = yield* Fiber.await(fiber)
+            // work 可能在响应调度前已失败；已受理的失败仍通过业务事件交付。
+            if (Exit.isFailure(exit) && !(yield* Deferred.isDone(accepted))) yield* Effect.failCause(exit.cause)
+          }),
+        )
+        return HttpServerResponse.jsonUnsafe(true, { headers: { "Preference-Applied": "respond-async" } })
+      }
+      yield* work
       return true
     })
 

@@ -1110,7 +1110,14 @@ const layer = Layer.effect(
         // cleanup 终态提交后清空，重试与下一次 process 不继承上次工具的残片。
         ctx.toolInputBuffer = {}
         observers.clear()
-        ctx.assistantMessage.time.completed = Date.now()
+        yield* publishCompletion(aborted)
+      })
+
+      const publishCompletion = Effect.fnUntraced(function* (aborted: boolean) {
+        // 成功摘要还需追加证据；持久完成态由 compaction 的同一提交点闭合。
+        if (!ctx.assistantMessage.summary || ctx.assistantMessage.error || aborted) {
+          ctx.assistantMessage.time.completed = Date.now()
+        }
         // 工具终态及 raw 提交后再发布助手；中断继承 ensuring 保护，error/completed 与账本同事务提交后才通知。
         // 普通完成仍允许取消阻塞 callback；prompt caller 的 ownAssistant 继续负责其已注册的归属。
         yield* (aborted

@@ -1,7 +1,13 @@
-import { expect, test } from "bun:test"
-import { Effect, Layer } from "effect"
+import { expect, jest, test } from "bun:test"
+import { Effect, Layer, Option } from "effect"
 import { HttpServer } from "effect/unstable/http"
-import { createOpencodeClient, type Event, type PermissionRequest, type QuestionRequest } from "@opencode-ai/sdk/v2"
+import {
+  createOpencodeClient,
+  type AssistantMessage,
+  type Event,
+  type PermissionRequest,
+  type QuestionRequest,
+} from "@opencode-ai/sdk/v2"
 import { z } from "zod"
 import { errorResponse, handler } from "@/cli/kettu/server"
 import { message } from "@/cli/kettu/view"
@@ -122,6 +128,35 @@ async function controlled() {
     },
   }
 }
+
+test("Kettu sends only two SSE comments per quiet period and resets on real traffic", async () => {
+  jest.useFakeTimers()
+  try {
+    await using c = await controlled()
+    const reader = (await c.call("event")).body?.getReader()
+    if (!reader) throw new Error("missing event stream")
+    const next = async () => new TextDecoder().decode((await reader.read()).value)
+    try {
+      expect(await next()).toContain("server.connected")
+      jest.advanceTimersByTime(29_999)
+      await c.read()
+      expect(await next()).toContain("server.heartbeat")
+      jest.advanceTimersByTime(30_000)
+      expect(await next()).toBe(": keep-alive\n\n")
+      jest.advanceTimersByTime(30_000)
+      expect(await next()).toBe(": keep-alive\n\n")
+      jest.advanceTimersByTime(45_000)
+      await c.read()
+      expect(await next()).toContain("server.heartbeat")
+      jest.advanceTimersByTime(30_000)
+      expect(await next()).toBe(": keep-alive\n\n")
+    } finally {
+      await reader.cancel()
+    }
+  } finally {
+    jest.useRealTimers()
+  }
+})
 
 test("Kettu has one pending card when a snapshot races the first live request", async () => {
   await using c = await controlled()
@@ -479,6 +514,199 @@ test("Kettu uses one online card path even when a permission query begins before
   expect((await c.read()).filter((e) => e.type === "permission.asked")).toMatchObject([{ data: { id: pending.id } }])
 })
 
+test("Kettu restores the title on resume and stream catch-up even when the session is idle", async () => {
+  await using c = await controlled()
+  const route = `session/${c.sessionID}`
+  c.routes.set("/session/status", () => Response.json({}))
+  const row = { id: c.sessionID, directory: c.directory, title: "Renamed in the TUI" }
+  c.routes.set(`/${route}`, () => Response.json(row))
+  await c.call(route)
+  await c.read()
+  await Promise.all([c.call(`${route}/permission`), c.call(`${route}/form`)])
+  expect(await c.read()).toEqual([{ type: "session.renamed", data: { sessionID: row.id, title: row.title } }])
+
+  row.title = "Changed while disconnected"
+  await c.reconnect()
+  await c.call(`${route}/message?limit=40`)
+  expect(await c.read()).toEqual([{ type: "session.renamed", data: { sessionID: row.id, title: row.title } }])
+})
+
+test("Kettu preserves a rejected compact when an automatic compaction is already running", async () => {
+  await using c = await controlled()
+  const sessionID = c.sessionID
+  const route = `session/${sessionID}`
+  await c.call(`${route}/model`, { model: { providerID: "test", id: "model" } })
+  c.routes.set(`/${route}/summarize`, async () => {
+    c.push({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+    c.push({
+      id: "evt_auto",
+      type: "message.part.updated",
+      properties: {
+        sessionID,
+        time: 1,
+        part: { id: "prt_auto", sessionID, messageID: "msg_auto", type: "compaction", auto: true },
+      },
+    })
+    await c.read()
+    return Response.json({ name: "SessionBusyError" }, { status: 409 })
+  })
+  expect((await c.call(`${route}/compact`, {}).catch(errorResponse)).status).toBe(409)
+})
+
+test("Kettu preserves a failed compact request despite another manual marker", async () => {
+  await using c = await controlled()
+  const sessionID = c.sessionID
+  const route = `session/${sessionID}`
+  await c.call(`${route}/model`, { model: { providerID: "test", id: "model" } })
+  c.routes.set(`/${route}/summarize`, async () => {
+    c.push({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+    c.push({
+      id: "evt_manual",
+      type: "message.part.updated",
+      properties: {
+        sessionID,
+        time: 1,
+        part: { id: "prt_manual", sessionID, messageID: "msg_manual", type: "compaction", auto: false },
+      },
+    })
+    await c.read()
+    return Response.json({ name: "ServerError" }, { status: 500 })
+  })
+  expect((await c.call(`${route}/compact`, {}).catch(errorResponse)).status).toBe(500)
+})
+
+for (const snapshotKind of ["pending", "committed", "previous"] as const) {
+  const committed = snapshotKind === "committed"
+  test(`Kettu merges live summary parts with a ${snapshotKind} snapshot`, async () => {
+    await using c = await controlled()
+    const sessionID = c.sessionID
+    const info: AssistantMessage = {
+      id: "msg_summary",
+      sessionID,
+      parentID: "msg_parent",
+      role: "assistant",
+      summary: true,
+      agent: "build",
+      mode: "compaction",
+      providerID: "test",
+      modelID: "model",
+      path: { cwd: c.directory, root: c.directory },
+      cost: 0,
+      tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 1 },
+    }
+    const body = { id: "prt_body", sessionID, messageID: info.id, type: "text" as const, text: "Full summary" }
+    const evidence = { ...body, id: "prt_evidence", text: "## Evidence Handoff", synthetic: true }
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    c.routes.set(`/session/${sessionID}/message`, async () => {
+      const previous = snapshotKind === "previous"
+      const snapshotID = previous ? "msg_previous" : info.id
+      const snapshot = [
+        {
+          info: {
+            ...info,
+            id: snapshotID,
+            time: { created: 1, completed: snapshotKind === "pending" ? undefined : 2 },
+          },
+          parts: committed
+            ? [body, evidence]
+            : [{ ...body, id: previous ? "prt_previous" : body.id, messageID: snapshotID, text: "Partial" }],
+        },
+      ]
+      entered.resolve()
+      await release.promise
+      return Response.json(snapshot)
+    })
+    await c.reconnect()
+    const restoring = c.call(`session/${sessionID}/form`)
+    await entered.promise
+    c.push({ id: "evt_summary", type: "message.updated", properties: { sessionID, info } })
+    c.push({
+      id: "evt_body",
+      type: "message.part.updated",
+      properties: {
+        sessionID,
+        part: { ...body, text: committed ? "Partial" : body.text },
+        time: 1,
+      },
+    })
+    const events = await c.read()
+    release.resolve()
+    await restoring
+    events.push(...(await c.read()))
+    if (!committed) {
+      c.push({ id: "evt_evidence", type: "message.part.updated", properties: { sessionID, part: evidence, time: 3 } })
+      c.push({ id: "evt_commit", type: "session.compacted", properties: { sessionID } })
+    }
+    c.push({ id: "evt_idle", type: "session.status", properties: { sessionID, status: { type: "idle" } } })
+    events.push(...(await c.read()))
+    expect(events.filter((row) => row.type === "session.compaction.ended")).toMatchObject([
+      { data: { text: "Full summary\n\n## Evidence Handoff" } },
+    ])
+    expect(events.some((row) => row.type === "session.compaction.failed")).toBe(false)
+  })
+}
+
+for (const phase of ["pending", "committed", "idle"] as const) {
+  test(`Kettu restores the complete compaction after reconnect while ${phase}`, async () => {
+    await using c = await controlled()
+    const sessionID = c.sessionID
+    const info: AssistantMessage = {
+      id: "msg_summary",
+      sessionID,
+      parentID: "msg_parent",
+      role: "assistant",
+      summary: true,
+      agent: "build",
+      mode: "compaction",
+      providerID: "test",
+      modelID: "model",
+      path: { cwd: c.directory, root: c.directory },
+      cost: 0,
+      tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 1 },
+    }
+    const body = { id: "prt_body", sessionID, messageID: info.id, type: "text" as const, text: "Summary" }
+    const evidence = { ...body, id: "prt_evidence", text: "## Evidence Handoff", synthetic: true }
+    c.push({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+    c.push({ id: "evt_summary", type: "message.updated", properties: { sessionID, info } })
+    c.push({ id: "evt_body", type: "message.part.updated", properties: { sessionID, part: body, time: 1 } })
+    await c.read()
+    if (phase !== "pending") info.time.completed = 2
+    if (phase === "idle") c.routes.set("/session/status", () => Response.json({}))
+    c.routes.set(`/session/${sessionID}/message`, (request) => {
+      const rows = [
+        { info, parts: phase === "pending" ? [body] : [body, evidence] },
+        { info: { id: "msg_later", sessionID, role: "user", time: { created: 3 } }, parts: [] },
+      ]
+      return Response.json(rows.slice(-Number(new URL(request.url).searchParams.get("limit") ?? 300)))
+    })
+    await c.reconnect()
+    await c.call(`session/${sessionID}/form`)
+    const restored = await c.read()
+    expect(restored.filter((row) => row.type === "session.compaction.started")).toMatchObject([
+      { data: { inputID: info.id } },
+    ])
+    if (phase === "idle") expect(restored.some((row) => row.type === "session.execution.started")).toBe(false)
+    if (phase === "pending") {
+      expect(restored.some((row) => row.type === "session.compaction.ended")).toBe(false)
+      const history = z
+        .object({ data: z.array(z.record(z.string(), z.unknown())) })
+        .parse(await (await c.call(`session/${sessionID}/message`)).json())
+      expect(history.data.find((row) => row.type === "compaction")?.status).toBe("running")
+      c.push({ id: "evt_evidence", type: "message.part.updated", properties: { sessionID, part: evidence, time: 4 } })
+      c.push({ id: "evt_commit", type: "session.compacted", properties: { sessionID } })
+    }
+    c.push({ id: "evt_idle", type: "session.status", properties: { sessionID, status: { type: "idle" } } })
+    const finished = [...restored, ...(await c.read())]
+    expect(finished.filter((row) => row.type === "session.compaction.ended")).toMatchObject([
+      { data: { text: "Summary\n\n## Evidence Handoff" } },
+    ])
+    expect(finished.some((row) => row.type === "session.compaction.failed")).toBe(false)
+  })
+}
+
 test("Kettu explicitly restores the first root start lost before metadata was consumed", async () => {
   await using c = await controlled()
   const metadata = await c.call(`session/${c.sessionID}`)
@@ -775,6 +1003,35 @@ const open = Effect.fn("test.openKettu")(function* () {
 })
 
 it.live(
+  "Kettu receives the real title without first localizing a timestamp placeholder",
+  () =>
+    provideTmpdirServer(
+      ({ dir }) =>
+        Effect.gen(function* () {
+          const c = yield* open()
+          const created = yield* c.call("session", { location: { directory: dir } })
+          const { data } = envelope.parse(created)
+          const target = { sessionID: data.id, directory: dir }
+          const listed = yield* c.call(`session?directory=${encodeURIComponent(dir)}`)
+          yield* Effect.promise(() =>
+            c.sdk.session.update({ ...target, metadata: { test: true } }, { throwOnError: true }),
+          )
+          const title = "Investigate a dropped connection"
+          yield* Effect.promise(() => c.sdk.session.update({ ...target, title }, { throwOnError: true }))
+          yield* c.wait("session.renamed", (row) => row.title === title)
+          expect(c.seen.filter((e) => e.type === "session.renamed")).toEqual([
+            { type: "session.renamed", data: { sessionID: data.id, title } },
+          ])
+          expect(created).not.toHaveProperty("data.title")
+          expect(listed).not.toHaveProperty("data.0.title")
+          expect(yield* c.call(`session/${data.id}`)).toMatchObject({ data: { title } })
+        }),
+      { config: verifierConfig },
+    ),
+  40_000,
+)
+
+it.live(
   "Kettu applies a real approval and stages file rewind and restore",
   () =>
     provideTmpdirServer(
@@ -897,7 +1154,7 @@ it.live(
           expect(yield* joined.call(`${route}/form`)).toEqual({ data: [] })
           expect(yield* joined.wait("session.execution.started")).toMatchObject({ sessionID: data.id })
           expect(yield* joined.wait("form.created")).toMatchObject({ form })
-          yield* c.call(`${route}/prompt`, { text: "Extra", delivery: "steer" })
+          const extra = envelope.parse(yield* c.call(`${route}/prompt`, { text: "Extra", delivery: "steer" }))
           yield* joined.call(`${route}/form/${asked.id}/reply`, { answer: { "0": ["A", "Custom"] } })
           yield* c.wait("form.replied")
           yield* c.wait("session.execution.succeeded")
@@ -911,6 +1168,20 @@ it.live(
           expect(yield* c.call(`session?directory=${encodeURIComponent(dir)}&parentID=null&limit=100`)).toMatchObject({
             data: [{ id: data.id }],
           })
+          const history = `${route}/message?order=asc`
+          const before = yield* c.call(history)
+          expect(before).toMatchObject({
+            data: expect.arrayContaining([expect.objectContaining({ id: extra.data.id, text: "Extra" })]),
+          })
+          const cut = yield* c.call(`${route}/revert/stage`, { messageID: extra.data.id, files: true })
+          expect(cut).toMatchObject({ data: { revert: { messageID: extra.data.id } } })
+          const kept = yield* c.call(history)
+          expect(kept).toMatchObject({ data: expect.arrayContaining([expect.objectContaining({ text: "Ask" })]) })
+          expect(kept).not.toMatchObject({
+            data: expect.arrayContaining([expect.objectContaining({ id: extra.data.id })]),
+          })
+          yield* c.call(`${route}/revert`, undefined, "DELETE")
+          expect(yield* c.call(history)).toEqual(before)
         }),
       { config: verifierConfig },
     ),
@@ -1008,6 +1279,73 @@ it.live(
 )
 
 it.live(
+  "summarize acknowledges only its own exclusive work and preserves synchronous callers",
+  () =>
+    provideTmpdirServer(
+      ({ dir, llm }) =>
+        Effect.gen(function* () {
+          const c = yield* open()
+          const { data } = envelope.parse(yield* c.call("session", { location: { directory: dir } }))
+          const route = `session/${data.id}`
+          yield* llm.text("first answer")
+          yield* c.call(`${route}/prompt`, { text: "keep this" })
+          yield* c.wait("session.execution.succeeded")
+          for (const async of [false, true]) {
+            const release = Promise.withResolvers<void>()
+            yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()))
+            yield* llm.hold("summary", release.promise)
+            const response = c.sdk.session.summarize(
+              { directory: dir, sessionID: data.id, providerID: "test", modelID: "test-model" },
+              { throwOnError: true, headers: async ? { Prefer: "respond-async" } : {} },
+            )
+            yield* llm.wait(async ? 3 : 2)
+            const early = Option.getOrUndefined(
+              yield* Effect.promise(() => response).pipe(Effect.timeoutOption("2 seconds")),
+            )
+            const busy = yield* Effect.promise(() =>
+              c.sdk.session.summarize(
+                { directory: dir, sessionID: data.id, providerID: "test", modelID: "test-model" },
+                { headers: { Prefer: "respond-async" } },
+              ),
+            )
+            expect(busy.response.status).toBe(409)
+            release.resolve()
+            yield* c.wait("session.execution.succeeded")
+            yield* Effect.promise(() => response)
+            expect(early?.response.status).toBe(async ? 200 : undefined)
+            expect(early?.response.headers.get("preference-applied")).toBe(async ? "respond-async" : undefined)
+          }
+        }),
+      { config: verifierConfig },
+    ),
+  40_000,
+)
+
+it.live(
+  "Kettu receives a failure after daemon acceptance before a summary exists",
+  () =>
+    provideTmpdirServer(
+      ({ dir, llm }) =>
+        Effect.gen(function* () {
+          const c = yield* open()
+          const { data } = envelope.parse(yield* c.call("session", { location: { directory: dir } }))
+          const route = `session/${data.id}`
+          yield* llm.text("first answer")
+          yield* c.call(`${route}/prompt`, { text: "keep this" })
+          yield* c.wait("session.execution.succeeded")
+          yield* c.call(`${route}/model`, { model: { providerID: "test", id: "missing-model" } })
+          expect((yield* Effect.promise(() => c.request(`${route}/compact`, {}))).status).toBe(202)
+          expect(yield* c.wait("session.execution.failed")).toMatchObject({
+            sessionID: data.id,
+            error: { message: "Compaction failed" },
+          })
+        }),
+      { config: verifierConfig },
+    ),
+  40_000,
+)
+
+it.live(
   "Kettu folds compaction into one native card and skips internal reviewer sessions",
   () =>
     provideTmpdirServer(
@@ -1028,27 +1366,42 @@ it.live(
             ),
           )
           yield* c.call(`${route}/model`, { model: { providerID: "test", id: "test-model" } })
+          yield* llm.tool("bash", { command: "echo kettu-evidence", description: "Capture evidence" })
           yield* llm.text("first answer")
           yield* c.call(`${route}/prompt`, { text: "keep this" })
           yield* c.wait("session.execution.succeeded", (row) => row.sessionID === data.id)
           const summary = "## Objective\n\nShort summary"
-          yield* llm.text(summary)
-          yield* c.call(`${route}/compact`, {})
+          const release = Promise.withResolvers<void>()
+          yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()))
+          yield* llm.hold(summary, release.promise)
+          const response = c.request(`${route}/compact`, {}).catch(errorResponse)
+          yield* c.wait("session.compaction.started")
+          // Kettu 的请求限时 60 秒；压缩开始后必须先回执，不能等模型完成。
+          const accepted = yield* Effect.promise(() =>
+            Promise.race([response, c.request("session/active").then(() => undefined)]),
+          )
+          release.resolve()
           yield* c.wait("session.execution.succeeded", (row) => row.sessionID === data.id)
+          expect(accepted?.status).toBe(202)
           expect(c.seen.some((e) => e.type === "session.created" && e.data.sessionID === reviewer.id)).toBe(false)
           const cards = c.seen.filter((e) => e.type === "session.compaction.started")
           expect(cards).toHaveLength(1)
-          expect(c.seen.filter((e) => e.type === "session.compaction.ended").map((e) => e.data.text)).toEqual([summary])
+          const ended = c.seen.filter((e) => e.type === "session.compaction.ended")
+          expect(ended).toHaveLength(1)
+          const text = z.string().parse(ended[0].data.text)
+          expect(text).toContain(`${summary}\n\n## Evidence Handoff`)
+          expect(text).toContain("### Executed Commands")
+          expect(text).toMatch(/^\| echo kettu-evidence \| [^|\n]+ \| 0 \|$/m)
           expect(c.seen.some((e) => e.type === "session.text.ended" && e.data.text === summary)).toBe(false)
           const history = z
             .object({ data: z.array(z.record(z.string(), z.unknown())) })
             .parse(yield* c.call(`${route}/message?order=asc`))
           expect(history.data.filter((m) => m.type === "compaction")).toMatchObject([
-            { id: cards[0].data.inputID, status: "completed", summary },
+            { id: cards[0].data.inputID, status: "completed", summary: text },
           ])
           expect(history.data.filter((m) => m.type === "user").map((m) => m.text)).toEqual(["keep this"])
         }),
-      { config: verifierConfig },
+      { config: (url) => ({ ...verifierConfig(url), permission: { bash: "allow" } }) },
     ),
   40_000,
 )

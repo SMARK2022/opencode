@@ -524,6 +524,80 @@ function compactionContext(context: string) {
   })
 }
 
+for (const outcome of ["commit", "cancel", "fail"] as const) {
+  itCompaction.instance(`summary remains running until evidence ${outcome}`, () => Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined))
+    const stub = llm()
+    stub.push(reply("summary"))
+    const sessionLayer = Layer.effect(SessionNs.Service, Effect.gen(function* () {
+      const live = yield* SessionNs.Service
+      return SessionNs.Service.of({
+        ...live,
+        updatePart: (part) => Effect.gen(function* () {
+          if (part.type === "text" && part.synthetic && part.text.startsWith("## Evidence Handoff")) {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            if (outcome === "fail") return yield* Effect.die(new Error("evidence write failed"))
+          }
+          return yield* live.updatePart(part)
+        }),
+      })
+    }))
+    return yield* Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const compaction = yield* SessionCompaction.Service
+      const usage = yield* SessionRequestUsage.Service
+      const todo = yield* Todo.Service
+      const session = yield* ssn.create({})
+      yield* createUserMessage(session.id, "preserve complete evidence")
+      yield* todo.update({
+        sessionID: session.id,
+        todos: [{ content: "handoff", status: "pending", priority: "high" }],
+      })
+      const fiber = yield* compaction.run({
+        sessionID: session.id,
+        agent: "build",
+        model: ref,
+        auto: false,
+        prepare,
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(entered)
+      const before = (yield* ssn.messages({ sessionID: session.id }))
+        .findLast(row => row.info.role === "assistant" && row.info.summary)
+      if (before?.info.role !== "assistant") throw new Error("summary was not persisted")
+      const target = { sessionID: session.id, requestID: before.info.parentID }
+      const billed = yield* usage.get(target)
+      expect(before.info.time.completed).toBeUndefined()
+      expect(billed).toMatchObject({ status: "running", assistantCount: 1 })
+      if (outcome === "cancel") yield* Fiber.interrupt(fiber)
+      yield* Deferred.succeed(release, undefined)
+      const exit = yield* Fiber.await(fiber)
+      expect(Exit.isSuccess(exit)).toBe(outcome === "commit")
+      const persisted = (yield* MessageV2.page({
+        sessionID: session.id,
+        limit: 20,
+        includeHidden: true,
+      })).items.find(row => row.info.id === before.info.id)
+      if (persisted?.info.role !== "assistant") throw new Error("summary was not preserved")
+      expect(persisted.info.time.completed).toBeNumber()
+      expect(persisted?.info.hidden?.reason).toBe(outcome === "commit" ? undefined : "compaction-cancelled")
+      const after = yield* usage.get(target)
+      expect(after).toMatchObject({
+        status: outcome === "commit" ? "completed" : outcome === "cancel" ? "aborted" : "error",
+        assistantCount: 1,
+      })
+      expect(after?.tokens).toEqual(billed?.tokens)
+      expect(after?.cost).toBe(billed?.cost)
+      if (outcome === "commit")
+        expect(
+          persisted?.parts.some(part => part.type === "text" && part.text.includes("## Evidence Handoff")),
+        ).toBe(true)
+    }).pipe(withCompaction({ llm: stub.llmLayer, session: sessionLayer }))
+  }))
+}
+
 itCompaction.instance("uses current disk state for inspected file freshness", () => {
   const stub = llm()
   stub.push(reply("summary"))

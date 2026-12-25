@@ -5,7 +5,7 @@ import { timingSafeEqual } from "node:crypto"
 import { z } from "zod"
 import { MessageID } from "@/session/schema"
 import { Events } from "./events"
-import { history, message } from "./view"
+import { history, message, sessionTitle } from "./view"
 
 // 接口版本用于客户端握手，和已安装 daemon 的版本独立。
 export const adapterVersion = "2.3.2+kettu"
@@ -28,7 +28,8 @@ type Location = { directory: string; sessionID: string }
 type Options = z.infer<typeof selection>
 
 function info(session: Session, options?: Options) {
-  const { id, parentID, title, directory, time, agent, model, tokens, cost, revert } = session
+  const { id, parentID, directory, time, agent, model, tokens, cost, revert } = session
+  const title = sessionTitle(session.title)
   return { id, parentID, title, location: { directory }, time, agent, model, tokens, cost, revert, ...options }
 }
 
@@ -226,6 +227,7 @@ export function handler(sdk: OpencodeClient, authorization: string) {
     const row = (await api.get({ sessionID }, viewer)).data
     const target = { directory: row.directory, sessionID }
     feed.track(target)
+    if (req.method === "GET" && resource) feed.rename(row)
     const chosen = { model: row.model, agent: row.agent, ...choices.get(sessionID) }
     const choose = async () => {
       const next = { ...choices.get(sessionID), ...selection.parse(await req.json()) }
@@ -278,20 +280,18 @@ export function handler(sdk: OpencodeClient, authorization: string) {
         return json(true)
       },
       "POST compact": async () => {
-        if (!chosen.model) return failure(400, "InvalidModel", "Select a model first")
-        return json(
-          (
-            await api.summarize(
-              {
-                ...target,
-                modelID: chosen.model.id,
-                providerID: chosen.model.providerID,
-                variant: chosen.model.variant,
-              },
-              strict,
-            )
-          ).data,
+        const selected = chosen.model
+        if (!selected) return failure(400, "InvalidModel", "Select a model first")
+        await api.summarize(
+          {
+            ...target,
+            modelID: selected.id,
+            providerID: selected.providerID,
+            variant: selected.variant,
+          },
+          { ...strict, headers: { Prefer: "respond-async" } },
         )
+        return new Response(null, { status: 202 })
       },
       "POST fork": async () => {
         const { before } = z.object({ before: id.optional() }).parse(await req.json())

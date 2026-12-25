@@ -7,7 +7,13 @@ import type {
   ToolPart,
 } from "@opencode-ai/sdk/v2"
 import { z } from "zod"
+import { isDefaultTitle } from "@/session/title"
 import { ShellID } from "@/tool/shell/id"
+
+// Kettu 会把占位标题翻译后固定下来，后续真正的改名就不再生效。
+export function sessionTitle(title: string) {
+  return isDefaultTitle(title) ? undefined : title
+}
 
 // 供应商可能在同一轮的不同助手消息中复用调用 ID。
 export function callID(tool: { messageID: string; callID: string }) {
@@ -180,6 +186,10 @@ export function history(rows: SessionMessageResponse[]) {
     .map(message)
 }
 
+export function summaryText(parts: Iterable<Part>) {
+  return [...parts].flatMap((p) => (p.type === "text" && !p.hidden ? [p.text] : [])).join("\n\n")
+}
+
 export function message({ info, parts }: SessionMessageResponse) {
   if (info.role === "user") {
     const text = parts
@@ -200,7 +210,7 @@ export function message({ info, parts }: SessionMessageResponse) {
     return { id: info.id, type: "user", text, files }
   }
   if (info.summary) {
-    const summary = parts.flatMap((p) => (p.type === "text" && !p.hidden ? [p.text] : [])).join("")
+    const summary = summaryText(parts)
     const status = info.error ? "failed" : info.time.completed ? "completed" : "running"
     return { type: "compaction", id: info.id, time: info.time, status, summary }
   }

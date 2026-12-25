@@ -3,20 +3,22 @@ import type {
   Event,
   OpencodeClient,
   Part,
+  Session,
   SessionMessageResponse,
   ToolPart,
 } from "@opencode-ai/sdk/v2"
-import { errorOf, form, model, permission, tool, isText } from "./view"
+import { errorOf, form, model, permission, tool, isText, sessionTitle, summaryText } from "./view"
 import { type Emit, type Kind, Pending } from "./pending"
-import { Effect, Stream } from "effect"
+import { Effect, Latch, Stream } from "effect"
 
 class Turn {
   interrupted = false
   restored = false
+  manualCompact = false
   readonly parts = new Map<string, { type: string; ordinal: number }>()
   readonly messages = new Set<string>()
   readonly children = new Set<string>()
-  compaction?: { id: string; text: string }
+  compaction?: { id: string; parts: Map<string, Part> }
   error?: AssistantMessage["error"]
   constructor(
     readonly sessionID: string,
@@ -46,12 +48,23 @@ class Turn {
     const sessionID = this.sessionID
     if (!this.messages.has(info.id)) {
       this.messages.add(info.id)
-      this.compaction = { id: info.id, text: "" }
+      this.compaction = { id: info.id, parts: new Map() }
       this.emit("session.compaction.started", { sessionID, inputID: info.id })
     }
-    if (!info.time.completed || this.compaction?.id !== info.id) return
-    if (info.error) this.emit("session.compaction.failed", { sessionID, error: errorOf(info.error) })
-    else this.emit("session.compaction.ended", { sessionID, text: this.compaction.text })
+    if (!info.time.completed || !info.error || this.compaction?.id !== info.id) return
+    if (this.manualCompact) this.error = info.error
+    this.emit("session.compaction.failed", { sessionID, error: errorOf(info.error) })
+    this.compaction = undefined
+  }
+
+  compacted() {
+    this.manualCompact = false
+    // 模型完成后 daemon 还会追加证据表，直到 session.compacted 才有完整摘要。
+    if (!this.compaction) return
+    this.emit("session.compaction.ended", {
+      sessionID: this.sessionID,
+      text: summaryText(this.compaction.parts.values()),
+    })
     this.compaction = undefined
   }
 
@@ -107,7 +120,7 @@ class Turn {
   part(p: Part) {
     if (p.hidden) return
     if (this.compaction?.id === p.messageID) {
-      if (p.type === "text") this.compaction.text = p.text
+      if (p.type === "text") this.compaction.parts.set(p.id, p)
       return
     }
     if (p.type === "tool") return this.tool(p)
@@ -130,18 +143,28 @@ class Turn {
   }
 
   resume(current?: SessionMessageResponse) {
-    if (!current || current.info.role !== "assistant" || current.info.time.completed) return
+    if (!current || current.info.role !== "assistant" || current.info.hidden) return
+    if (current.info.summary) return this.resumeSummary(current.info, current.parts)
+    if (current.info.time.completed) return
     this.step(current.info)
     for (const part of current.parts) {
-      if (current.info.summary) {
-        this.part(part)
-        continue
-      }
       if (part.type === "tool" && part.state.status === "running") this.tool(part)
-      if (part.type === "text" || part.type === "reasoning") {
+      if (isText(part)) {
         this.parts.set(part.id, { type: part.type, ordinal: this.parts.size })
       }
     }
+  }
+
+  resumeSummary(info: AssistantMessage, parts: Part[]) {
+    if (this.compaction && this.compaction.id !== info.id) return
+    this.step(info)
+    if (this.compaction?.id !== info.id) return
+    for (const part of parts) {
+      // 进行中的快照只补缺；已提交快照包含完整正文，可闭合尚未收齐的实时帧。
+      if (!info.time.completed && this.compaction.parts.has(part.id)) continue
+      this.part(part)
+    }
+    if (info.time.completed && !info.error) this.compacted()
   }
 
   finish() {
@@ -151,7 +174,7 @@ class Turn {
     const outcome =
       this.interrupted || this.error?.name === "MessageAbortedError"
         ? "interrupted"
-        : this.error
+        : this.error || this.manualCompact
           ? "failed"
           : "succeeded"
     this.emit(`session.execution.${outcome}`, { sessionID, error: errorOf(this.error) })
@@ -173,6 +196,8 @@ function update(turn: Turn, event: Event) {
     case "session.error":
       turn.error = event.properties.error
       return
+    case "session.compacted":
+      return turn.compacted()
     default:
       interaction(turn, event)
   }
@@ -204,7 +229,6 @@ function lifecycle({ emit, sessionID }: Turn, event: Event) {
   switch (event.type) {
     case "session.updated": {
       const s = event.properties.info
-      emit("session.renamed", { sessionID, title: s.title })
       if (s.tokens) emit("session.usage.updated", { sessionID, tokens: s.tokens, cost: s.cost })
       return
     }
@@ -212,7 +236,7 @@ function lifecycle({ emit, sessionID }: Turn, event: Event) {
       const s = event.properties.info
       return emit("session.created", {
         sessionID,
-        title: s.title,
+        title: sessionTitle(s.title),
         parentID: s.parentID,
         location: { directory: s.directory },
       })
@@ -253,6 +277,7 @@ export class Events {
     {
       directory: string
       pending: Pending
+      titles: WeakMap<Emit, string>
       running: boolean
       announced: boolean
       synced: boolean
@@ -266,6 +291,7 @@ export class Events {
     const entry = this.sessions.get(target.sessionID) ?? {
       directory: target.directory,
       pending: new Pending(target.sessionID),
+      titles: new WeakMap<Emit, string>(),
       running: false,
       announced: false,
       synced: false,
@@ -279,8 +305,22 @@ export class Events {
 
   attach(target: { directory: string; sessionID: string }) {
     const entry = this.track(target)
+    entry.titles = new WeakMap()
     entry.synced = false
     entry.epoch++
+  }
+
+  rename(session: Session, live?: Emit) {
+    const entry = this.sessions.get(session.id)
+    const title = sessionTitle(session.title)
+    if (!entry || !title) return
+    for (const emit of live ? [live] : this.streams.keys()) {
+      // 重开或换流后的首次快照只补缺；迟到的读取不能覆盖实时改名。
+      const prior = entry.titles.get(emit)
+      if (prior === title || (!live && prior)) continue
+      entry.titles.set(emit, title)
+      emit("session.renamed", { sessionID: session.id, title })
+    }
   }
 
   forget(sessionID: string) {
@@ -386,31 +426,30 @@ export class Events {
     if (!this.streams.size) return
     const id = target.sessionID
     const entry = this.track(target)
-    if (entry.synced && entry.announced && [...this.streams.values()].every((turns) => turns.get(id)?.restored)) return
+    if (entry.synced && [...this.streams.values()].every((turns) => turns.get(id)?.restored)) return
     await this.status(target.directory)
-    if (!entry.running) {
-      entry.synced = true
-      return
-    }
     const refresh = !entry.synced
     if (refresh) entry.pending.resetLiveTools()
     const views = [...this.streams].map(([emit, turns]) => {
       const turn = refresh ? new Turn(id, emit, entry.pending) : (turns.get(id) ?? new Turn(id, emit, entry.pending))
       turns.set(id, turn)
       // 当前运行状态先同步；历史读取失效不能撤销这次同步。
-      if (!entry.announced || refresh) emit("session.execution.started", { sessionID: id })
+      if (entry.running && (!entry.announced || refresh)) emit("session.execution.started", { sessionID: id })
       return { emit, turns, turn }
     })
-    entry.announced = true
+    entry.announced = entry.running
     entry.synced = true
     entry.epoch++
     const epoch = entry.epoch
-    const { data } = await this.sdk.session.messages({ ...target, limit: 1 }, { throwOnError: true })
+    const { data } = await this.sdk.session.messages({ ...target, limit: 300 }, { throwOnError: true })
     await this.status(target.directory)
-    if (entry.epoch !== epoch || !entry.running || this.sessions.get(id) !== entry) return
+    if (entry.epoch !== epoch || this.sessions.get(id) !== entry) return
+    const summary = data.findLast((row) => row.info.role === "assistant" && row.info.summary && !row.info.hidden)
     const children = views.flatMap(({ emit, turns, turn }) => {
       if (this.streams.get(emit) !== turns || turns.get(id) !== turn) return []
-      turn.resume(data[0])
+      for (const row of data) {
+        if (row === summary || (row.info.role === "assistant" && !row.info.time.completed)) turn.resume(row)
+      }
       turn.restored = true
       return [...turn.children]
     })
@@ -422,17 +461,38 @@ export class Events {
       start: (controller) => {
         const encoder = new TextEncoder()
         const combined = AbortSignal.any([signal, abort.signal])
+        const activity = Latch.makeUnsafe(true)
+        const interval = 30_000
+        let next = Date.now() + interval
+        let remaining = 2
+        // 注释只重置 Kettu 的传输超时，不推进事件回放时间。两次后等待真实数据。
+        const keepAlive = Effect.gen(function* () {
+          yield* activity.await
+          // 流式 delta 只延后截止时间，不为每个 token 重新创建计时器。
+          yield* Effect.sleep(next - Date.now())
+          if (Date.now() < next) return
+          controller.enqueue(encoder.encode(": keep-alive\n\n"))
+          next = Date.now() + interval
+          if (--remaining === 0) yield* activity.close
+        }).pipe(Effect.forever({ disableYield: true }))
+        Effect.runFork(keepAlive, { signal: combined })
         const emit: Emit = (type, data) => {
-          if (!combined.aborted) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type, data })}\n\n`))
+          if (combined.aborted) return
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type, data })}\n\n`))
+          next = Date.now() + interval
+          remaining = 2
+          activity.openUnsafe()
         }
-        void this.listen(combined, emit).then(
-          () => {
-            if (!combined.aborted) controller.close()
-          },
-          (error) => {
-            if (!combined.aborted) controller.error(error)
-          },
-        )
+        void this.listen(combined, emit)
+          .then(
+            () => {
+              if (!combined.aborted) controller.close()
+            },
+            (error) => {
+              if (!combined.aborted) controller.error(error)
+            },
+          )
+          .finally(() => abort.abort())
       },
       cancel() {
         abort.abort()
@@ -458,6 +518,7 @@ export class Events {
     const entry = this.sessions.get(id)
     if (!entry) return
     if (event.type === "session.error") this.fail(id, event.properties.error, emit)
+    this.observe(event, emit, turns.get(id))
     receive(turns, id, event, emit, entry.pending, entry.announced)
     if (event.type === "session.status") {
       entry.epoch++
@@ -466,6 +527,14 @@ export class Events {
       entry.starting.clear()
     }
   }
+
+  observe(event: Event, emit: Emit, turn?: Turn) {
+    if (event.type === "session.updated") this.rename(event.properties.info, emit)
+    if (event.type !== "message.part.updated" || !turn) return
+    const part = event.properties.part
+    if (part.type === "compaction" && !part.auto) turn.manualCompact = true
+  }
+
   async listen(signal: AbortSignal, emit: Emit) {
     const turns = new Map<string, Turn>()
     const source = await this.sdk.global.event({ signal, sseMaxRetryAttempts: 1 })

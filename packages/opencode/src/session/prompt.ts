@@ -340,6 +340,7 @@ export interface Interface {
     model: SessionV1.User["model"]
     auto?: boolean
     overflow?: boolean
+    accepted?: Deferred.Deferred<void>
   }) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
   readonly shell: (input: ShellInput) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
   readonly command: (input: CommandInput) => Effect.Effect<SessionV1.WithParts, Image.Error>
@@ -1631,6 +1632,8 @@ const layer = Layer.effect(
         input.sessionID,
         lastAssistant(input.sessionID),
         Effect.gen(function* () {
+          // 受理属于本次已取得独占权的 work，不能由其他压缩的事件代为确认。
+          if (input.accepted) yield* Deferred.succeed(input.accepted, undefined)
           // cleanup与compaction在同一exclusive边界内，维护结束才交接已排队的普通loop。
           yield* revert.cleanup(yield* sessions.get(input.sessionID).pipe(Effect.orDie))
           yield* compaction.run({
@@ -1699,7 +1702,16 @@ const layer = Layer.effect(
             }),
           })
           return yield* lastAssistant(input.sessionID)
-        }),
+        }).pipe(
+          Effect.tapCause((cause) =>
+            input.accepted && !Cause.hasInterrupts(cause)
+              ? events.publish(Session.Event.Error, {
+                  sessionID: input.sessionID,
+                  error: new NamedError.Unknown({ message: "Compaction failed" }).toObject(),
+                })
+              : Effect.void,
+          ),
+        ),
       )
     })
 
