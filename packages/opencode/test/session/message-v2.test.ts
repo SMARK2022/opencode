@@ -2952,6 +2952,19 @@ describe("session.message-v2.filterCompacted", () => {
   // #204：期望窗口顺序——compaction、summary、retained tail、continue（旧历史被排除）
   const expected = [COMPACTION_USER, SUMMARY_ASSISTANT, TAIL_USER, TAIL_ASSISTANT, CONTINUE_USER]
 
+  test("holds an unpaired summary out of history until its marker commits", () => {
+    const history = [oldUser, oldAssistant, tailUser, tailAssistant, summaryAssistant, continueUser]
+    expect(MessageV2.filterCompacted(history).map(message => message.info.id)).toStrictEqual([
+      oldUser.info.id,
+      oldAssistant.info.id,
+      TAIL_USER,
+      TAIL_ASSISTANT,
+      CONTINUE_USER,
+    ])
+    expect(MessageV2.filterCompacted([...history, compactionUser]).map(message => message.info.id))
+      .toStrictEqual(expected)
+  })
+
   // #204：newest-first 输入（流式顺序）须保持压缩窗口不变
   test("keeps the compacted summary and retained tail without reviving older history", () => {
     // #204：输入按 newest-first（continue 在前），与流式 stream 顺序一致

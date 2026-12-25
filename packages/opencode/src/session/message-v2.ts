@@ -1551,7 +1551,7 @@ function visibleCompactions(items: SessionV1.WithParts[]) {
     if (msg.info.role === "user" && msg.parts.some((part) => part.type === "compaction")) {
       return completed.has(msg.info.id)
     }
-    if (msg.info.role === "assistant" && msg.info.summary && compactions.has(msg.info.parentID)) {
+    if (msg.info.role === "assistant" && msg.info.summary) {
       return completed.has(msg.info.parentID)
     }
     return true

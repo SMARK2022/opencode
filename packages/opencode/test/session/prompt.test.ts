@@ -9,7 +9,7 @@ import { eq, sql } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { GlobalBus } from "@/bus/global"
 import { expect, setSystemTime, spyOn, test } from "bun:test"
-import { Cause, Clock, DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { Cause, Clock, Context, DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { NodeFileSystem } from "@effect/platform-node"
 // #517：progress gate 等价目录探测用 symlink 构造 canonical 等价搜索路径
@@ -452,7 +452,14 @@ function makePrompt(input?: { mcpInstructions?: MCP.ServerInstructions[]; proces
   return LayerNode.compile(promptRoot, replacements)
 }
 
+const admittingCompaction = LayerNode.compile(SessionCompaction.node, [[RuntimeFlags.node, runtimeFlags]]).pipe(Layer.flatMap((context) => {
+  const base = Context.get(context, SessionCompaction.Service)
+  return Layer.succeed(SessionCompaction.Service, { ...base, start: input => user(input.sessionID, "Queued before marker")
+    .pipe(Effect.provide(LayerNode.compile(Session.node)), Effect.andThen(base.start(input))) })
+}))
+
 function makeHttp(input?: {
+  compaction?: "admit-before-marker"
   native?: boolean
   mcpInstructions?: MCP.ServerInstructions[]
   processor?: "blocking"
@@ -507,6 +514,7 @@ function makeHttp(input?: {
   )
   const replacements = [
     [SessionSummary.node, summary],
+    ...(input?.compaction ? [[SessionCompaction.node, admittingCompaction] as const] : []),
     [LSP.node, lsp],
     [MCP.node, makeMcp(input?.mcpInstructions)],
     [RuntimeFlags.node, input?.native ? RuntimeFlags.layer({ experimentalEventSystem: true, experimentalNativeLlm: true }) : runtimeFlags],
@@ -2429,6 +2437,9 @@ it.instance("auto compaction resumes without compacting retained old tail usage 
       }, response)
       const messageID = MessageID.ascending()
       inputs.push(messageID)
+      // 固定覆盖历史缺省 prepared 水位时的同步预检，尾部与前缀断言保持原样。
+      const prior = MessageV2.latest(yield* sessions.messages({ sessionID: chat.id })).assistant
+      if (prior) yield* sessions.updateMessage({ ...prior, inputEstimate: undefined })
       yield* prompt.prompt({
         sessionID: chat.id, messageID, model: ref, agent: "build",
         parts: [{ type: "text", text: "Continue the context example " + index }],
@@ -8200,6 +8211,321 @@ for (const item of [
     shortSessionTimeout,
   )
 }
+
+const backgroundTurn = Effect.fn("test.backgroundTurn")(function* (
+  second: (file: string, wait: Promise<void>) => ReturnType<typeof httpError> = (_file, wait) =>
+    reply().text("Primary turn kept running").wait(wait).stop().item(),
+  summarize: (wait: Promise<void>) => ReturnType<typeof httpError> = (wait) =>
+    reply().text("Frozen history summary").wait(wait).stop().item(),
+  configuration: typeof providerCfg = providerCfg,
+  single = false,
+) {
+  const { llm, dir } = yield* useServerConfig(configuration)
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const chat = yield* sessions.create({
+    title: "Background",
+    permission: [{ permission: "*", pattern: "*", action: "allow" }],
+  })
+  const prior = yield* seed(chat.id, { finish: "stop" })
+  yield* sessions.updateMessage({
+    ...prior.assistant,
+    time: { ...prior.assistant.time, completed: Date.now() },
+    inputEstimate: { input: 87000, bodyChars: 348000, confirmed: true, contextLimit: 100000 },
+  })
+  const summary = Promise.withResolvers<void>()
+  const main = Promise.withResolvers<void>()
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      summary.resolve()
+      main.resolve()
+    }),
+  )
+  const summarizing = (hit: { body: Record<string, unknown> }) =>
+    Array.isArray(hit.body.messages) && JSON.stringify(hit.body.messages.at(-1)).includes("## Objective")
+  yield* llm.pushMatch(summarizing, summarize(summary.promise))
+  const file = path.join(dir, "background-source.txt")
+  yield* writeText(file, "retained source")
+  yield* llm.pushMatch(
+    (hit) => !summarizing(hit),
+    ...(single ? [second(file, main.promise)] : [reply().tool("read", { filePath: file }), second(file, main.promise)])
+  )
+  const messageID = MessageID.ascending()
+  const completed = yield* Deferred.make<void>()
+  const running = yield* prompt
+    .prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: ref,
+      messageID,
+      parts: [{ type: "text", text: "Inspect the source" }],
+    })
+    .pipe(Effect.ensuring(Deferred.succeed(completed, undefined)), Effect.forkChild)
+  yield* awaitWithTimeout(llm.wait(single ? 2 : 3), "background summary did not overlap the continuing main turn", "3 seconds")
+  const inputs = yield* llm.inputs
+  expect(inputs.filter((body) => summarizing({ body }))).toHaveLength(1)
+  expect(inputs.filter((body) => !summarizing({ body }))).toHaveLength(single ? 1 : 2)
+  return {
+    llm,
+    prompt,
+    sessions,
+    chat,
+    summary,
+    main,
+    running,
+    completed,
+    summarizing,
+    messageID
+  }
+})
+
+testEffect(makeHttp({ compaction: "admit-before-marker" })).instance(
+  "background compaction keeps the primary turn running while summary is held",
+  () => Effect.gen(function* () {
+    const turn = yield* backgroundTurn(undefined, undefined, undefined, true)
+    yield* turn.llm.pushMatch(hit => !turn.summarizing(hit), reply().text("Queued handled").stop())
+    turn.summary.resolve()
+    yield* pollWithTimeout(turn.sessions.messages({ sessionID: turn.chat.id }).pipe(Effect.map(ms => ms.some(m => m.parts.some(p => p.type === "compaction")) || undefined)), "summary did not commit")
+    turn.main.resolve()
+    yield* Fiber.join(turn.running)
+    expect(JSON.stringify((yield* turn.llm.inputs).filter(body => !turn.summarizing({ body })).at(-1))
+      .includes("Queued before marker")).toBe(true)
+  }),
+  { git: false },
+)
+
+it.instance(
+  "background compaction is adopted before the next primary request without losing new work",
+  () => Effect.gen(function* () {
+    const turn = yield* backgroundTurn((file, wait) => reply().tool("read", { filePath: file }).wait(wait).item())
+    yield* turn.llm.pushMatch(hit => !turn.summarizing(hit), reply().text("Finished after compaction").stop())
+    yield* turn.prompt.prompt({
+      sessionID: turn.chat.id, noReply: true, agent: "build", model: ref,
+      parts: [{ type: "text", text: "Keep this newly admitted instruction" }],
+    })
+    turn.summary.resolve()
+    yield* pollWithTimeout(turn.sessions.messages({ sessionID: turn.chat.id }).pipe(Effect.map(messages =>
+      messages.some(message => message.parts.some(part => part.type === "compaction")) || undefined)),
+      "summary did not commit while the primary request was still running")
+    turn.main.resolve()
+    yield* Fiber.join(turn.running)
+    const inputs = yield* turn.llm.inputs
+    const primary = inputs.filter(body => !turn.summarizing({ body }))
+    expect(primary).toHaveLength(3)
+    expect(JSON.stringify(primary.at(-1))).toContain("Frozen history summary")
+    expect(JSON.stringify(primary.at(-1))).toContain("Keep this newly admitted instruction")
+    expect(inputs.filter(body => turn.summarizing({ body }))).toHaveLength(1)
+    expect((yield* turn.sessions.messages({ sessionID: turn.chat.id })).some(message =>
+      message.parts.some(part => part.type === "compaction"))).toBe(true)
+  }),
+  { git: false },
+)
+
+it.instance(
+  "background compaction is awaited at overflow without starting a second summary",
+  () => Effect.gen(function* () {
+    const turn = yield* backgroundTurn((_file, wait) => httpError(400, {
+      error: { message: "maximum context length exceeded", type: "invalid_request_error", code: "context_length_exceeded" },
+    }, wait))
+    yield* turn.llm.pushMatch(hit => !turn.summarizing(hit), reply().text("Continued after overflow").stop())
+    const pending = MessageV2.latest(yield* turn.sessions.messages({ sessionID: turn.chat.id })).assistant
+    expect(pending).toBeDefined()
+    turn.main.resolve()
+    yield* pollWithTimeout(turn.sessions.messages({ sessionID: turn.chat.id }).pipe(Effect.map(messages =>
+      messages.some(message => message.info.id === pending?.id && message.info.role === "assistant" &&
+        message.info.time.completed) || undefined)), "overflow request did not finish")
+    expect(yield* Deferred.isDone(turn.completed)).toBe(false)
+    turn.summary.resolve()
+    const result = yield* Fiber.join(turn.running)
+    expect(result.parts.some(part => part.type === "text" && part.text === "Continued after overflow")).toBe(true)
+    expect((yield* turn.llm.inputs).filter(body => turn.summarizing({ body }))).toHaveLength(1)
+  }),
+  { git: false },
+)
+
+it.instance(
+  "background compaction is cancelled before undo and a fresh request",
+  () => Effect.gen(function* () {
+    const turn = yield* backgroundTurn()
+    const draft = (yield* turn.sessions.messages({ sessionID: turn.chat.id }))
+      .find(message => message.info.role === "assistant" && message.info.summary)
+    if (!draft || draft.info.role !== "assistant") throw new Error("missing active background summary")
+    yield* turn.prompt.cancel(turn.chat.id)
+    yield* Fiber.await(turn.running)
+    turn.summary.resolve()
+    turn.main.resolve()
+    const revert = yield* SessionRevert.Service
+    yield* revert.revert({ sessionID: turn.chat.id, messageID: turn.messageID })
+    yield* turn.llm.pushMatch(turn.summarizing, reply().text("new request summary").stop())
+    yield* turn.llm.pushMatch(hit => !turn.summarizing(hit), reply().text("Resumed after undo").stop())
+    const result = yield* turn.prompt.prompt({
+      sessionID: turn.chat.id, agent: "build", model: ref,
+      parts: [{ type: "text", text: "Continue after undo" }],
+    })
+    expect(result.parts.some(part => part.type === "text" && part.text === "Resumed after undo")).toBe(true)
+    const stored = yield* MessageV2.get({
+      sessionID: turn.chat.id, messageID: draft.info.id, includeHidden: true,
+    })
+    expect(stored.info.hidden?.reason).toBe("compaction-cancelled")
+    const messages = yield* MessageV2.filterCompactedEffect(turn.chat.id)
+    expect(messages.map(message => message.info.id).includes(draft.info.parentID)).toBe(false)
+    expect(JSON.stringify((yield* turn.llm.inputs).at(-1))).not.toContain("Frozen history summary")
+    const status = yield* SessionStatus.Service
+    expect(yield* status.get(turn.chat.id)).toEqual({ type: "idle" })
+  }),
+  { git: false },
+)
+
+it.instance(
+  "background compaction commits before a paused primary turn finishes",
+  () => Effect.gen(function* () {
+    const turn = yield* backgroundTurn()
+    const goals = yield* SessionGoal.Service
+    yield* goals.set(turn.chat.id, { objective: "Paused objective", status: "paused" })
+    turn.summary.resolve()
+    const draft = yield* pollWithTimeout(turn.sessions.messages({ sessionID: turn.chat.id }).pipe(
+      Effect.map(messages => messages.some(message => message.parts.some(part => part.type === "compaction"))
+        ? messages.find(message => message.info.role === "assistant" &&
+          message.info.summary && message.info.time.completed)
+        : undefined),
+    ), "summary did not finish before pause")
+    turn.main.resolve()
+    yield* Fiber.join(turn.running)
+    const stored = yield* MessageV2.get({
+      sessionID: turn.chat.id, messageID: draft.info.id, includeHidden: true,
+    })
+    expect(stored.info.hidden).toBeUndefined()
+    expect(stored.info.role === "assistant" && stored.info.tokens)
+      .toEqual(draft.info.role === "assistant" && draft.info.tokens)
+    expect((yield* turn.sessions.messages({ sessionID: turn.chat.id })).some(message =>
+      message.parts.some(part => part.type === "compaction"))).toBe(true)
+    const goal = yield* goals.get(turn.chat.id)
+    expect(goal._tag === "Some" && goal.value.status).toBe("paused")
+    expect(yield* turn.llm.calls).toBe(3)
+  }),
+  { git: false },
+)
+
+it.instance(
+  "background compaction failure leaves the primary request busy and able to finish",
+  () => Effect.gen(function* () {
+    const turn = yield* backgroundTurn(undefined, wait => httpError(400, {
+      error: { message: "summary request rejected", type: "invalid_request_error", code: "invalid_request" },
+    }, wait))
+    turn.summary.resolve()
+    yield* pollWithTimeout(turn.sessions.messages({ sessionID: turn.chat.id }).pipe(Effect.map(messages =>
+      messages.some(message => message.info.role === "assistant" && message.info.summary &&
+        message.info.error) || undefined)), "background failure was not recorded")
+    const status = yield* SessionStatus.Service
+    expect(yield* status.get(turn.chat.id)).toEqual({ type: "busy" })
+    turn.main.resolve()
+    const result = yield* Fiber.join(turn.running)
+    expect(result.parts.some(part => part.type === "text" && part.text === "Primary turn kept running")).toBe(true)
+    expect((yield* turn.llm.inputs).filter(body => turn.summarizing({ body }))).toHaveLength(1)
+    expect((yield* turn.sessions.messages({ sessionID: turn.chat.id })).some(message =>
+      message.parts.some(part => part.type === "compaction"))).toBe(false)
+  }),
+  { git: false },
+)
+
+it.instance(
+  "background compaction does not reuse a watermark after a synchronous replacement",
+  () => Effect.gen(function* () {
+    const turn = yield* backgroundTurn(
+      (file, wait) => reply().tool("read", { filePath: file }).wait(wait).item(),
+      undefined,
+      url => ({
+        ...providerCfg(url),
+        compaction: { reserved: 10000, tail_turns: 1, preserve_recent_tokens: 2000 },
+      }),
+    )
+    yield* turn.llm.pushMatch(turn.summarizing,
+      reply().text("Synchronous replacement").stop(),
+      reply().text("Unnecessary replacement").stop())
+    yield* turn.llm.pushMatch(hit => !turn.summarizing(hit),
+      reply().tool("todowrite", { todos: [] }).usage({ input: 89000, output: 2000 }),
+      reply().tool("bash", { command: "echo retained", description: "Continue the primary workflow" }),
+      reply().tool("bash", { command: "echo retained", description: "Continue the primary workflow" }),
+      reply().text("Continued after both replacements").stop())
+    for (const text of ["context ".repeat(34500), "Keep this latest instruction"]) {
+      yield* turn.prompt.prompt({
+        sessionID: turn.chat.id, noReply: true, agent: "build", model: ref,
+        parts: [{ type: "text", text }],
+      })
+    }
+    turn.summary.resolve()
+    yield* pollWithTimeout(turn.sessions.messages({ sessionID: turn.chat.id }).pipe(Effect.map(messages =>
+      messages.some(message => message.info.role === "assistant" && message.info.summary &&
+        message.info.time.completed) || undefined)), "first background summary did not finish")
+    turn.main.resolve()
+    const result = yield* Fiber.join(turn.running)
+    expect(result.parts.some(part => part.type === "text" && part.text === "Continued after both replacements")).toBe(true)
+    const raw = yield* MessageV2.stream(turn.chat.id, { includeHidden: true })
+    expect(raw.filter(message => message.info.role === "assistant" && message.info.summary).length).toBe(2)
+    expect((yield* turn.llm.inputs).filter(body => turn.summarizing({ body })).length).toBe(2)
+  }),
+  { git: false },
+)
+
+it.instance("background compaction preparation preserves observed context updates", () => Effect.gen(function* () {
+  const { llm, dir } = yield* useServerConfig(providerCfg)
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const plugins = yield* Plugin.Service
+  const hooks = yield* plugins.list()
+  const captured = Promise.withResolvers<void>()
+  const prepare = Promise.withResolvers<void>()
+  const second = Promise.withResolvers<void>()
+  const third = Promise.withResolvers<void>()
+  const summary = Promise.withResolvers<void>()
+  const hook = {
+    "experimental.session.compacting": async () => {
+      captured.resolve()
+      await prepare.promise
+    },
+  }
+  hooks.push(hook)
+  yield* Effect.addFinalizer(() => Effect.sync(() => {
+    prepare.resolve()
+    second.resolve()
+    third.resolve()
+    summary.resolve()
+    hooks.splice(hooks.indexOf(hook), 1)
+  }))
+  const chat = yield* sessions.create({ title: "Epoch overlap", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+  const prior = yield* seed(chat.id, { finish: "stop" })
+  yield* sessions.updateMessage({
+    ...prior.assistant, time: { ...prior.assistant.time, completed: Date.now() },
+    inputEstimate: { input: 87000, bodyChars: 348000, confirmed: true, contextLimit: 100000 },
+  })
+  const file = path.join(dir, "epoch-source.txt")
+  yield* writeText(file, "epoch source")
+  const summarizing = (hit: { body: Record<string, unknown> }) =>
+    JSON.stringify(hit.body).includes("Create a new anchored summary")
+  yield* llm.pushMatch(summarizing, reply().text("Epoch summary").wait(summary.promise).stop())
+  yield* llm.pushMatch(hit => !summarizing(hit),
+    reply().tool("read", { filePath: file }),
+    reply().tool("read", { filePath: file }).wait(second.promise),
+    reply().tool("read", { filePath: file }).wait(third.promise),
+    reply().text("Epoch primary finished").stop())
+  const running = yield* prompt.prompt({
+    sessionID: chat.id, agent: "build", model: ref,
+    parts: [{ type: "text", text: "Continue the epoch example" }],
+  }).pipe(Effect.forkChild)
+  yield* awaitWithTimeout(Effect.promise(() => captured.promise), "background snapshot not captured")
+  yield* awaitWithTimeout(llm.wait(2), "primary requests did not overlap held preparation")
+  yield* rewindContextDate(chat.id)
+  second.resolve()
+  yield* awaitWithTimeout(llm.wait(3), "primary did not advance the live date")
+  const before = (yield* llm.inputs).filter(body => !summarizing({ body }))
+  expect(JSON.stringify(before.at(-1)).includes("Today's date is now:")).toBe(true)
+  prepare.resolve()
+  yield* awaitWithTimeout(llm.wait(4), "background preparation did not reach transport")
+  third.resolve()
+  yield* Fiber.join(running)
+  const after = (yield* llm.inputs).filter(body => !summarizing({ body }))
+  expect(JSON.stringify(after.at(-1)).includes("Today's date is now:")).toBe(true)
+}), { git: false })
 
 it.instance(
   "automatic title failure does not block the main reply",

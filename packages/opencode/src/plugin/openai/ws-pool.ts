@@ -4,6 +4,8 @@ import { isRecord } from "@/util/record"
 import { OpenAIWebSocket } from "./ws"
 
 export const TITLE_HEADER = "x-opencode-title"
+export const PURPOSE_HEADER = "x-opencode-request-purpose"
+const INTERNAL_HEADERS = Object.freeze([TITLE_HEADER, PURPOSE_HEADER])
 
 export interface CreateWebSocketFetchOptions {
   httpFetch?: typeof globalThis.fetch
@@ -42,7 +44,10 @@ export function createWebSocketFetch(options: CreateWebSocketFetchOptions = {}) 
 
   async function websocketFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const url = input instanceof URL ? input.toString() : typeof input === "string" ? input : input.url
-    const internalHeaders = OpenAIWebSocket.normalizeHeaders(init?.headers)
+    const internalHeaders: Record<string, string> = {
+      [PURPOSE_HEADER]: "conversation",
+      ...OpenAIWebSocket.normalizeHeaders(init?.headers),
+    }
     const httpInit = withoutInternalHeaders(init)
     const signal = init?.signal ?? undefined
 
@@ -68,7 +73,7 @@ export function createWebSocketFetch(options: CreateWebSocketFetchOptions = {}) 
     if (!sessionID) {
       return httpFetch(input, httpInit)
     }
-    const key = `${sessionID}:conversation`
+    const key = `${sessionID}\0${internalHeaders[PURPOSE_HEADER]}`
 
     const entry = pool.get(key) ?? { lastUsedAt: Date.now(), busy: false, fallback: false, streamFailures: 0 }
     pool.set(key, entry)
@@ -187,11 +192,11 @@ export function createWebSocketFetch(options: CreateWebSocketFetchOptions = {}) 
   }
 
   function remove(sessionID: string) {
-    const key = `${sessionID}:conversation`
-    const entry = pool.get(key)
-    if (!entry) return
-    invalidate(entry)
-    pool.delete(key)
+    for (const [key, entry] of pool) {
+      if (!key.startsWith(`${sessionID}\0`)) continue
+      invalidate(entry)
+      pool.delete(key)
+    }
   }
 
   return Object.assign(websocketFetch, { close, remove })
@@ -257,16 +262,17 @@ export function withoutInternalHeaders<T extends { headers?: HeadersInit }>(init
   if (init.headers instanceof Headers) {
     const headers = new Headers(init.headers)
     headers.delete(TITLE_HEADER)
+    headers.delete(PURPOSE_HEADER)
     return { ...init, headers }
   }
 
   if (Array.isArray(init.headers)) {
-    return { ...init, headers: init.headers.filter((item) => item[0].toLowerCase() !== TITLE_HEADER) }
+    return { ...init, headers: init.headers.filter((item) => !INTERNAL_HEADERS.includes(item[0].toLowerCase())) }
   }
 
   return {
     ...init,
-    headers: Object.fromEntries(Object.entries(init.headers).filter(([key]) => key.toLowerCase() !== TITLE_HEADER)),
+    headers: Object.fromEntries(Object.entries(init.headers).filter(([key]) => !INTERNAL_HEADERS.includes(key.toLowerCase()))),
   }
 }
 

@@ -1864,6 +1864,12 @@ const layer = Layer.effect(
         // 提示是 ephemeral 的（仅存在于 messages 数组，不持久化到 DB），
         // 不会泄漏给 compaction 模型污染下一轮干净上下文。
         let nearOverflowNotified = false
+        let background: Effect.Success<ReturnType<SessionCompaction.Interface["start"]>> | undefined
+        let backgroundSample: MessageID | undefined
+        // 后台沿用主请求已观察的上下文，避免用冻结历史回退实时 Epoch。
+        let backgroundFrame: Deferred.Deferred<SessionCompaction.Prepare> | undefined
+        const finishCompaction = (input: Parameters<SessionCompaction.Interface["run"]>[0]) =>
+          background ? background.finish : compaction.run(input)
         // [local-smark] 当前 eligible Goal turn 的受信上下文。
         // 同一 eligible user 下的 assistant/provider steps 共享同一个 context 和 read snapshot。
         // 新 eligible user turn 时重建，确保 blocked streak 不被同一 user 的多个 step 伪造。
@@ -1985,13 +1991,13 @@ const layer = Layer.effect(
             lastAssistant?.finish !== undefined &&
             !["tool-calls", "unknown"].includes(lastAssistant.finish) &&
             !hasToolCalls &&
-            lastAssistant.parentID === lastUser.id
+            (yield* Effect.suspend(() => currentUserMessage.parts.some((p) => p.type === "compaction") ? sessions.findMessage(sessionID, (m) => m.role === "user" && MessageV2.compareChronology(m, lastUser) < 0).pipe(Effect.map((s) => [lastUser.id, Option.getOrUndefined(s)?.info.id === requestID ? requestID : undefined].includes(lastAssistant.parentID)), Effect.orDie) : Effect.succeed(lastAssistant.parentID === lastUser.id)))
           // 相同精确allowlist复核marker指向的助手，其他终止路径仍保持退出。
           const errorCompletion =
             terminalError !== undefined &&
             lastAssistant?.error !== undefined &&
             lastAssistant.id === terminalError.assistantID &&
-            lastAssistant.parentID === lastUser.id &&
+            (yield* Effect.suspend(() => currentUserMessage.parts.some((p) => p.type === "compaction") ? sessions.findMessage(sessionID, (m) => m.role === "user" && MessageV2.compareChronology(m, lastUser) < 0).pipe(Effect.map((s) => [lastUser.id, Option.getOrUndefined(s)?.info.id === requestID ? requestID : undefined].includes(lastAssistant.parentID)), Effect.orDie) : Effect.succeed(lastAssistant.parentID === lastUser.id))) &&
             (SessionV1.APIError.isInstance(lastAssistant.error) ||
               NamedError.Unknown.isInstance(lastAssistant.error))
 
@@ -2189,6 +2195,19 @@ const layer = Layer.effect(
             }
           }
 
+          if (yield* Effect.gen(function* () {
+            if (!background) return false
+            if (!(yield* background.ready)) return false
+            yield* background.finish
+            yield* background.close
+            background = undefined
+            backgroundSample = msgs.findLast(message =>
+              message.info.role === "assistant" && !message.info.summary && message.info.finish &&
+              !message.info.error && message.info.inputEstimate)?.info.id
+            nearOverflowNotified = false
+            return true
+          })) continue
+
           // 本轮选中的 user 在模型/agent/上下文准备前冻结，失败时不重读后来保存的 steer。
           requestID = lastUser.id
           existingAssistantID = lastAssistant?.parentID === lastUser.id ? lastAssistant.id : undefined
@@ -2211,14 +2230,38 @@ const layer = Layer.effect(
 
           // #140：overflow 改到 assembled prompt 的 estimatedInput 之后，避免 tail 旧用量连环压缩
 
-          const agent = yield* agents.get(lastUser.agent)
-          if (!agent) {
-            const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
-            const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
-            const error = new NamedError.Unknown({ message: `Agent not found: "${lastUser.agent}".${hint}` })
-            yield* events.publish(Session.Event.Error, { sessionID, error: error.toObject() })
-            throw error
-          }
+          const agent = yield* Effect.gen(function* () {
+            const agent = yield* agents.get(lastUser.agent)
+            if (!agent) {
+              const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
+              const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
+              const error = new NamedError.Unknown({ message: `Agent not found: "${lastUser.agent}".${hint}` })
+              yield* events.publish(Session.Event.Error, { sessionID, error: error.toObject() })
+              throw error
+            }
+            if (background) return agent
+            const summary = MessageV2.latest(msgs.filter(message =>
+              message.info.role === "assistant" && message.info.summary)).assistant
+            const prior = msgs.findLast(message =>
+              message.info.role === "assistant" && !message.info.summary && message.info.finish &&
+              !message.info.error && message.info.inputEstimate &&
+              (!summary || MessageV2.compareChronology(message.info, summary) > 0))?.info
+            const cfg = yield* config.get()
+            const limit = usable({ cfg, model })
+            const shouldStart = (message: typeof prior): message is SessionV1.Assistant =>
+              cfg.compaction?.auto !== false && limit > 0 && message?.role === "assistant" &&
+              message.id !== backgroundSample && (message.inputEstimate?.input ?? 0) >= limit * 0.95
+            if (shouldStart(prior)) {
+              backgroundSample = prior.id
+              const frame = yield* Deferred.make<SessionCompaction.Prepare>()
+              backgroundFrame = frame
+              background = yield* compaction.start({
+                sessionID, agent: lastUser.agent, model: lastUser.model, auto: true,
+                prepare: (request) => Deferred.await(frame).pipe(Effect.flatMap((prepare) => prepare(request))),
+              })
+            }
+            return agent
+          })
           const maxSteps = agent.steps ?? Infinity
           const isLastStep = step >= maxSteps
           // #557：current-user 起的 mutable tail；plugin transform 存在时全量 clone 且 dirty=0。
@@ -2429,6 +2472,18 @@ const layer = Layer.effect(
                 ? { goalID: preDispatchGoal.value.id, generation: preDispatchGoal.value.generation }
                 : undefined
             if (isLastStep) modelMsgs.push({ role: "assistant", content: MAX_STEPS_PROMPT })
+            const prepare: SessionCompaction.Prepare = (request) => Effect.gen(function* () {
+              return {
+                user: { ...lastUser, model: request.user.model }, agent, system, tools, permission: session.permission,
+                messages: yield* compactionMessages(request.messages, request.model,
+                  agent, session, system, env.updates, request.tail, modelMsgs.slice(projected)),
+              }
+            })
+            yield* Effect.gen(function* () {
+              if (!backgroundFrame) return
+              yield* Deferred.succeed(backgroundFrame, prepare)
+              backgroundFrame = undefined
+            })
             const result = yield* handle.process({
               history: canonical,
               requiredHandoff: handoff !== undefined,
@@ -2520,20 +2575,13 @@ const layer = Layer.effect(
               nearOverflowNotified = false
               // #242：provider overflow 发生在真实 assistant 尝试后——直接对当前会话快照
               // 执行 compaction，不留可重放标记给下一轮 loop
-              const compacted = yield* compaction.run({
+              const compacted = yield* finishCompaction({
                 sessionID,
                 agent: lastUser.agent,
                 model: lastUser.model,
                 auto: true,
                 overflow: !handle.message.finish,
-                prepare: (request) => Effect.gen(function* () {
-                  return {
-                    user: { ...lastUser, model: request.user.model }, agent, system, tools, permission: session.permission,
-                    messages: yield* compactionMessages(request.messages, request.model,
-                      agent, session, system, env.updates, request.tail,
-                      modelMsgs.slice(projected)),
-                  }
-                }),
+                prepare,
               })
               if (compacted === "stop") return "break" as const
             }
@@ -2550,6 +2598,7 @@ const layer = Layer.effect(
           continue
         }
 
+        if (background) yield* background.close
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
         return yield* lastAssistant(sessionID)
       },

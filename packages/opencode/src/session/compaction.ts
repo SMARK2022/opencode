@@ -17,7 +17,7 @@ import { Plugin } from "@/plugin"
 import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 
-import { Effect, Exit, Option, Layer, Context } from "effect"
+import { Deferred, Effect, Exit, Fiber, Option, Layer, Context, Scope } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -92,6 +92,29 @@ function completedCompactions(messages: SessionV1.WithParts[]) {
     if (userIndex === undefined) return []
     return [{ userIndex, assistantIndex, summary: summaryText(msg) }]
   })
+}
+
+function replayWindow(input: { messages: SessionV1.WithParts[]; parentID: MessageID; overflow?: boolean }) {
+  let messages = input.messages
+  let replay: { info: SessionV1.User; parts: SessionV1.Part[] } | undefined
+  if (input.overflow) {
+    const idx = input.messages.findIndex((m) => m.info.id === input.parentID)
+    for (let i = idx - 1; i >= 0; i--) {
+      const msg = input.messages[i]
+      if (msg.info.role === "user" && !msg.parts.some((p) => p.type === "compaction")) {
+        replay = { info: msg.info, parts: msg.parts }
+        messages = input.messages.slice(0, i)
+        break
+      }
+    }
+    const hasContent =
+      replay && messages.some((m) => m.info.role === "user" && !m.parts.some((p) => p.type === "compaction"))
+    if (!hasContent) {
+      replay = undefined
+      messages = input.messages
+    }
+  }
+  return { messages, replay }
 }
 
 function preserveRecentBudget(input: { cfg: ConfigV1.Info; model: Provider.Model }) {
@@ -181,7 +204,7 @@ function splitTurn(input: {
   })
 }
 
-type Prepare = (input: {
+export type Prepare = (input: {
   user: SessionV1.User
   messages: SessionV1.WithParts[]
   tail: MessageID[]
@@ -192,6 +215,11 @@ type Prepare = (input: {
 >
 
 export interface Interface {
+  readonly start: (input: Parameters<Interface["run"]>[0]) => Effect.Effect<{
+    ready: Effect.Effect<boolean>
+    finish: Effect.Effect<"continue" | "stop">
+    close: Effect.Effect<void>
+  }, never, Scope.Scope>
   readonly isOverflow: (input: {
     tokens: SessionV1.Assistant["tokens"]
     model: Provider.Model
@@ -377,6 +405,10 @@ const layer = Layer.effect(
       auto: boolean
       overflow?: boolean
       prepare: Prepare
+      background?: {
+        message: Pick<SessionV1.Assistant, "id" | "time">
+        ready: Deferred.Deferred<void>
+      }
     }) {
       const parent = input.messages.findLast((m) => m.info.id === input.parentID)
       if (!parent || parent.info.role !== "user") {
@@ -384,35 +416,15 @@ const layer = Layer.effect(
       }
       const userMessage = parent.info
       const compactionPart = parent.parts.find((part): part is SessionV1.CompactionPart => part.type === "compaction")
-      const withoutMarker = (messages: SessionV1.WithParts[]) =>
-        compactionPart && messages.at(-1)?.info.id === input.parentID
-          ? messages.slice(0, -1)
+      // marker 后的新输入直接续接，不能成为本轮 retained tail。
+      const beforeMarker = (messages: SessionV1.WithParts[]) =>
+        compactionPart
+          ? messages.filter((message) => MessageV2.compareChronology(message.info, userMessage) < 0)
           : messages
 
-      let messages = input.messages
-      let replay:
-        | {
-            info: SessionV1.User
-            parts: SessionV1.Part[]
-          }
-        | undefined
-      if (input.overflow) {
-        const idx = input.messages.findIndex((m) => m.info.id === input.parentID)
-        for (let i = idx - 1; i >= 0; i--) {
-          const msg = input.messages[i]
-          if (msg.info.role === "user" && !msg.parts.some((p) => p.type === "compaction")) {
-            replay = { info: msg.info, parts: msg.parts }
-            messages = input.messages.slice(0, i)
-            break
-          }
-        }
-        const hasContent =
-          replay && messages.some((m) => m.info.role === "user" && !m.parts.some((p) => p.type === "compaction"))
-        if (!hasContent) {
-          replay = undefined
-          messages = input.messages
-        }
-      }
+      const window = replayWindow(input)
+      const messages = window.messages
+      const replay = window.replay
 
       const agent = yield* agents.get("compaction")
       const model = agent.model
@@ -436,7 +448,8 @@ const layer = Layer.effect(
           variant,
         })
       const own = yield* SessionProcessor.ownAssistant({ sessionID: input.sessionID, requestID: input.parentID }, { events, db })
-      const rawHistory = withoutMarker(messages)
+      const source = beforeMarker(input.messages)
+      const rawHistory = beforeMarker(messages)
       const history = MessageV2.filterCompacted(rawHistory)
       const prior = completedCompactions(history)
       const hidden = new Set(prior.flatMap((item) => [item.userIndex, item.assistantIndex]))
@@ -492,6 +505,7 @@ const layer = Layer.effect(
         time: {
           created: Date.now(),
         },
+        ...input.background?.message,
       }
       own(msg)
       // 入口仅拥有来源标记，tokens/cost 仍由共用 processor 的结算快照拥有。
@@ -500,16 +514,17 @@ const layer = Layer.effect(
         assistantMessage: msg,
         sessionID: input.sessionID,
         model,
+        background: input.background !== undefined,
       })
       const tail = [
         ...visibleHistory.slice(selected.head.length),
-        ...withoutMarker(input.messages).slice(messages.length),
+        ...source.slice(messages.length),
       ].map(message => message.info.id)
       const attempt = (cut: MessageID[]) => input.prepare({
         user: { ...userMessage, model: { ...userMessage.model, variant } },
         model,
         processor,
-        messages: MessageV2.filterCompacted(withoutMarker(input.messages)),
+        messages: MessageV2.filterCompacted(source),
         tail: cut,
       }).pipe(Effect.flatMap(prepared => processor.process({
         history: input.messages,
@@ -542,6 +557,12 @@ const layer = Layer.effect(
         return "stop"
       }
 
+      if (input.background) {
+        if (result !== "continue" || processor.message.error) return "stop"
+        yield* Deferred.succeed(input.background.ready, undefined)
+        yield* session.updateMessage(userMessage)
+      }
+
       if (result === "continue" && !processor.message.error) {
         // 复用唯一附录追加点；Todo 由现有服务读取，不新建 evidence 状态或写入旁路。
         const todos = yield* todo.get(input.sessionID)
@@ -560,7 +581,7 @@ const layer = Layer.effect(
       const nextRecentUserMessages = recentUserMessages.length > 0 ? recentUserMessages : undefined
       if (
         compactionPart &&
-        (compactionPart.tail_start_id !== selected.tail_start_id ||
+        (input.background || compactionPart.tail_start_id !== selected.tail_start_id ||
           JSON.stringify(compactionPart.recent_user_messages ?? []) !== JSON.stringify(nextRecentUserMessages ?? []))
       ) {
         yield* session.updatePart({
@@ -676,6 +697,8 @@ const layer = Layer.effect(
       model: SessionV1.User["model"]
       auto: boolean
       overflow?: boolean
+      deferred?: boolean
+      created?: number
     }) {
       // 在写入 marker 之前读取最新 user，避免 newest-first 查询命中 marker 自身；
       // technical source 已有 lineage 时继续向原 canonical turn 透传，不能形成 lineage 链。
@@ -684,28 +707,30 @@ const layer = Layer.effect(
       // 最终匹配仍 hydrate 完整 user，goalTurnID/model 等 lineage 输入不会来自不完整 projection。
       yield* session.findMessage(input.sessionID, (info) => info.role === "user").pipe(Effect.orDie),
       )
-      const msg = yield* session.updateMessage({
+      const msg: SessionV1.User = {
         id: input.id,
         role: "user",
         model: input.model,
         sessionID: input.sessionID,
         agent: input.agent,
-        time: { created: Date.now() },
+        time: { created: input.created ?? Date.now() },
         // [local-smark] Compaction marker 是 technical Message，只继承最近 canonical turn；
         // 它自身不能成为新的 Goal turn。空 Session 没有 source 时保持字段缺省。
         ...(source?.info.role === "user" ? { goalTurnID: source.info.goalTurnID ?? source.info.id } : {}),
-      })
-      yield* session.updatePart({
+      }
+      const part: SessionV1.CompactionPart = {
         id: PartID.ascending(),
         messageID: msg.id,
         sessionID: msg.sessionID,
         type: "compaction",
         auto: input.auto,
         overflow: input.overflow,
-      })
-      // user 标记先于摘要 assistant 落库，流式与旧测试可观察同一持久化边界形态；
-      // processCompaction 写入成功摘要前它仍是 scratch 状态，prompt 消费端刻意忽略未完成标记
-      return msg
+      }
+      if (!input.deferred) {
+        yield* session.updateMessage(msg)
+        yield* session.updatePart(part)
+      }
+      return { info: msg, parts: [part] }
     })
 
     // #538：外部调用保持自分配 ID 形态，语义与旧 create 完全一致。
@@ -716,7 +741,7 @@ const layer = Layer.effect(
       auto: boolean
       overflow?: boolean
     }) {
-      return yield* createMarker({ ...input, id: MessageID.ascending() })
+      return (yield* createMarker({ ...input, id: MessageID.ascending() })).info
     })
 
     // #242：中断清理的唯一入口——只处理可见的未完成 compaction 对，不动已完成边界
@@ -730,16 +755,14 @@ const layer = Layer.effect(
           .findMessage(input.sessionID, predicate)
           // Session 尚不存在时与 NotFound 同义：无可隐藏对象，返回 none 让调用方自然跳过。
           .pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed(Option.none<SessionV1.WithParts>())))
-      // #538：summary 查询仍先执行：finished/no-error boundary 已经成功，后续可选动作失败
-      // 不能反向隐藏该边界或撤销它承载的 retained context。
       const summary = Option.getOrUndefined(
         yield* find(
           (info) => info.role === "assistant" && info.parentID === input.parentID && info.summary === true,
         ),
       )
-      if (summary?.info.role === "assistant" && summary.info.finish && !summary.info.error) return
       // marker 按 ID 定位：预分配 parentID 保证即使 create 中途回写未完成也能找到本次 scratch。
       const marker = Option.getOrUndefined(yield* find((info) => info.id === input.parentID))
+      if (completedCompactions([marker, summary].filter(msg => msg !== undefined)).length) return
       const now = Date.now()
       // #538：只隐藏 marker+summary 这一对（同时间戳）；展开原 info 只附加可见性终态，
       // 已记录的 tokens/cost/lineage 原值保留；未 completed 的 summary 才补 AbortedError。
@@ -759,7 +782,6 @@ const layer = Layer.effect(
       }
     })
 
-    // #242：run 是 compaction 的唯一执行主路径——摘要经 LLM 流式落库，取消经 onExit 归 hideIncomplete
     const run = Effect.fn("SessionCompaction.run")(function* (input: {
       sessionID: SessionID
       agent: string
@@ -774,7 +796,7 @@ const layer = Layer.effect(
       return yield* Effect.gen(function* () {
         const msg = yield* createMarker({ ...input, id: parentID })
         return yield* processCompaction({
-          parentID: msg.id,
+          parentID: msg.info.id,
           messages: yield* session.messages({ sessionID: input.sessionID }).pipe(Effect.orDie),
           sessionID: input.sessionID,
           auto: input.auto,
@@ -793,7 +815,30 @@ const layer = Layer.effect(
       )
     })
 
+    const start: Interface["start"] = Effect.fn("SessionCompaction.start")(function* (input) {
+      // 两条技术消息先占位，后续主请求才能按真实时间排在摘要之后。
+      const parentID = MessageID.ascending()
+      const messageID = MessageID.ascending()
+      const created = Date.now()
+      const marker = yield* createMarker({ ...input, id: parentID, deferred: true, created })
+      const messages = yield* session.messages({ sessionID: input.sessionID }).pipe(Effect.orDie)
+      const scope = yield* Effect.scope
+      const child = yield* Scope.fork(scope)
+      yield* Scope.addFinalizer(child, hideIncomplete({ sessionID: input.sessionID, parentID }))
+      const ready = yield* Deferred.make<void>()
+      const fiber = yield* processCompaction({
+        ...input, parentID, messages: [...messages, marker], auto: false,
+        background: { message: { id: messageID, time: { created } }, ready },
+      }).pipe(Effect.forkIn(child))
+      return {
+        ready: Deferred.isDone(ready),
+        finish: Fiber.join(fiber),
+        close: Scope.close(child, Exit.void),
+      }
+    })
+
     return Service.of({
+      start,
       isOverflow,
       prune,
       run,

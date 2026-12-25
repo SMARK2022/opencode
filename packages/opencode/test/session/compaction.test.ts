@@ -30,7 +30,7 @@ import path from "path"
 import { Provider } from "@/provider/provider"
 import * as SessionProcessorModule from "../../src/session/processor"
 import { ProviderTest } from "../fake/provider"
-import { testEffect } from "../lib/effect"
+import { pollWithTimeout, testEffect } from "../lib/effect"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { TestConfig } from "../fixture/config"
 // #493：compact eligibility 直测 ColdStorage——四象限经由真实 compaction 结构验证双门禁；
@@ -411,6 +411,79 @@ function plugin(ready: Deferred.Deferred<void>) {
     list: () => Effect.succeed([]),
     init: () => Effect.void,
   })
+}
+
+for (const tailTurns of [0, 1]) {
+  itCompaction.instance(
+    `background compaction preserves admitted work and raw memento with tail ${tailTurns}`,
+    () => {
+      const stub = llm()
+      stub.push(reply("first background summary"))
+      stub.push(reply("second background summary"))
+      const sessionLayer = Layer.effect(SessionNs.Service, Effect.gen(function* () {
+        const live = yield* SessionNs.Service
+        let admitted = false
+        return SessionNs.Service.of({
+          ...live,
+          messages: (input) => Effect.gen(function* () {
+            if (!admitted) {
+              admitted = true
+              yield* createUserMessage(input.sessionID, "steer admitted before snapshot")
+                .pipe(Effect.provideService(SessionNs.Service, live))
+            }
+            return yield* live.messages(input)
+          }),
+        })
+      }))
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const compaction = yield* SessionCompaction.Service
+        const session = yield* ssn.create({})
+        yield* createUserMessage(session.id, "original instruction before either compaction")
+        yield* createUserMessage(session.id, "retained tail before snapshot")
+        for (const index of [1, 2]) {
+          const task = yield* compaction.start({
+            sessionID: session.id,
+            agent: "build",
+            model: ref,
+            auto: true,
+            prepare: (request) => Effect.gen(function* () {
+              yield* createUserMessage(session.id, `work appended during summary ${index}`).pipe(Effect.provideService(SessionNs.Service, ssn))
+              return yield* prepare(request)
+            }),
+          })
+          yield* pollWithTimeout(
+            task.ready.pipe(Effect.map(ready => ready ? true : undefined)),
+            "background summary never became ready",
+            "10 seconds"
+          )
+          const before = yield* pollWithTimeout(MessageV2.filterCompactedEffect(session.id).pipe(Effect.map(messages =>
+            messages.some(message => message.parts.some(part => part.type === "text" &&
+              part.text === `${index === 1 ? "first" : "second"} background summary`)) ? messages : undefined)), "uncommitted")
+          const late = before.find(message => message.parts.some(part =>
+            part.type === "text" && part.text === `work appended during summary ${index}`))
+          expect(yield* task.finish).toBe("continue")
+          yield* task.close
+          const after = yield* MessageV2.filterCompactedEffect(session.id)
+          expect(MessageV2.latest(after).user?.id).toBe(late?.info.id)
+          expect(after.some(message => message.info.id === late?.info.id)).toBe(true)
+          const parts = after.flatMap(message => message.parts)
+          expect(parts.some(part =>
+            part.type === "text" && part.text === `${index === 1 ? "first" : "second"} background summary`)).toBe(true)
+          const marker = parts.findLast((part): part is SessionV1.CompactionPart => part.type === "compaction")
+          expect(MessageV2.formatRecentUserMemento(marker?.recent_user_messages ?? []))
+            .toContain("original instruction before either compaction")
+          expect(
+            JSON.stringify(yield* MessageV2.toModelMessagesEffect(after, createModel({ context: 100_000, output: 32_000 }))),
+          ).toContain("steer admitted before snapshot")
+        }
+      }).pipe(withCompaction({
+        llm: stub.llmLayer, session: sessionLayer,
+        config: cfg({ tail_turns: tailTurns, preserve_recent_tokens: 2000 }),
+      }))
+    },
+    { git: false },
+  )
 }
 
 function autocontinue(enabled: boolean, hideHistory = false) {

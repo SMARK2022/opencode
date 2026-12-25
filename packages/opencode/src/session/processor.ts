@@ -177,6 +177,7 @@ type Input = {
   assistantMessage: SessionV1.Assistant
   sessionID: SessionID
   model: Provider.Model
+  background?: boolean
 }
 
 export interface Interface {
@@ -245,6 +246,7 @@ const layer = Layer.effect(
     const database = yield* Database.Service
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
+      const setStatus: typeof status.set = input.background ? () => Effect.void : status.set
       // 纯文本和只读请求不捕获工作区；副作用声明可提前准备基线。
       const ctx: ProcessorContext = {
         assistantMessage: input.assistantMessage,
@@ -1137,7 +1139,7 @@ const layer = Layer.effect(
           }
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
             yield* finishOverflow(error)
-            yield* status.set(ctx.sessionID, { type: "idle" })
+            yield* setStatus(ctx.sessionID, { type: "idle" })
             return
           }
           ctx.needsCompaction = true
@@ -1149,7 +1151,7 @@ const layer = Layer.effect(
           sessionID: ctx.assistantMessage.sessionID,
           error: ctx.assistantMessage.error,
         })
-        yield* status.set(ctx.sessionID, { type: "idle" })
+        yield* setStatus(ctx.sessionID, { type: "idle" })
       })
 
       const process: Handle["process"] = Effect.fn(
@@ -1230,8 +1232,8 @@ const layer = Layer.effect(
             ctx.hasText = false
             ctx.hasReasoning = false
             ctx.hasToolCall = false
-            yield* status.set(ctx.sessionID, { type: "busy" })
-            const stream = llm.stream({ ...streamInput, tools, onRequestPrepared: (body) => Effect.gen(function* () {
+            yield* setStatus(ctx.sessionID, { type: "busy" })
+            const stream = llm.stream({ ...streamInput, background: input.background, tools, onRequestPrepared: (body) => Effect.gen(function* () {
               const metadata = yield* MessageV2.inputEstimateHistory({ sessionID: ctx.sessionID, messageID: ctx.assistantMessage.id, model: ctx.model }).pipe(
                 Effect.provideService(Database.Service, database),
               )
@@ -1307,7 +1309,7 @@ const layer = Layer.effect(
               provider: input.model.providerID,
               parse: toRetryCarrier,
               set: (info) => {
-                return status.set(ctx.sessionID, {
+                return setStatus(ctx.sessionID, {
                   type: "retry",
                   attempt: info.attempt,
                   message: info.message,

@@ -33,6 +33,7 @@ import { LLMNativeRuntime } from "./llm/native-runtime"
 import { LLMRequestPrep } from "./llm/request"
 import { FreeformTools } from "./llm/freeform"
 import type { Token } from "@opencode-ai/core/util/token"
+import { PURPOSE_HEADER } from "@/plugin/openai/ws-pool"
 
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
 
@@ -47,6 +48,7 @@ export type StreamInput = {
   messages: ModelMessage[]
   astra?: LLMRequestPrep.Astra
   small?: boolean
+  background?: boolean
   tools: Record<string, Tool>
   retries?: number
   toolChoice?: "auto" | "required" | "none"
@@ -120,7 +122,13 @@ const live: Layer.Layer<
         flags,
         native: nativeAstra(input, flags, item, info),
         isWorkflow,
-      })
+      }).pipe(
+        Effect.tap(prepared =>
+          Effect.sync(() => {
+            if (input.background) Object.assign(prepared.headers, { [PURPOSE_HEADER]: "compaction" })
+          })
+        )
+      )
 
       // Wire up toolExecutor for DWS workflow models so that tool calls
       // from the workflow service are executed via opencode's tool system

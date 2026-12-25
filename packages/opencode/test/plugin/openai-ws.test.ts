@@ -717,6 +717,47 @@ describe("plugin.openai.ws-pool", () => {
     fetch.close()
   })
 
+  test("separates background compaction from the active conversation websocket", async () => {
+    const purpose = "x-opencode-request-purpose"
+    const headers: IncomingMessage["headers"][] = []
+    await using server = await createWebSocketServer((socket, request) => {
+      headers.push(request.headers)
+      socket.on("message", () => {
+        socket.send(JSON.stringify({ type: "response.output_text.delta", delta: "working" }))
+      })
+    })
+    const send = OpenAIWebSocketPool.createWebSocketFetch({ url: server.url })
+    const bodies: Promise<unknown>[] = []
+    try {
+      const main = await send(
+        server.url,
+        streamRequest({ "x-session-affinity": "session-1" })
+      )
+      bodies.push(main.text().catch((error: unknown) => error))
+      const background = await send(
+        server.url,
+        streamRequest({
+          "x-session-affinity": "session-1",
+          [purpose]: "compaction",
+        })
+      )
+      bodies.push(background.text().catch((error: unknown) => error))
+      expect(headers).toHaveLength(2)
+      expect(server.httpRequests).toHaveLength(0)
+      expect(headers.map(header => header["session-id"])).toEqual(["session-1", "session-1"])
+      expect(headers.map(header => header["x-session-affinity"])).toEqual(["session-1", "session-1"])
+      expect(headers.map(header => header[purpose])).toEqual([undefined, undefined])
+      const busy = await send(server.url, streamRequest({ [purpose]: "compaction" }))
+      expect(await busy.text()).toBe("http")
+      expect(server.httpRequests[0]?.headers[purpose]).toBeUndefined()
+      send.remove("session-1")
+      expect((await Promise.all(bodies)).every(value => value instanceof Error)).toBe(true)
+    } finally {
+      send.close()
+      await Promise.all(bodies)
+    }
+  })
+
   test("falls back to HTTP while a websocket lane is busy", async () => {
     let connections = 0
     await using server = await createWebSocketServer((socket) => {
