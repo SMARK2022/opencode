@@ -757,7 +757,7 @@ function ratchets(
         source,
         m.index,
         m[0].length,
-        r.id === "history-comment" || /@ts-|(?:oxlint|eslint)-disable/.test(m[0]),
+        /@ts-|(ox|es)lint-disable/.test(m[0]),
       )
       hit(r.id, file, entry.line, 1, entry.identity)
     }

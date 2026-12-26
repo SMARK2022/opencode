@@ -560,7 +560,7 @@ test("测试会加载的包里有未提交改动时，测试交给 preflight", a
     "packages/core/test/value.test.ts":
       'import { expect, test } from "bun:test"\nimport { value } from "../src/value"\ntest("value", () => expect(value).toBe(1))\n',
   })
-  await repo.commit({ "packages/core/src/value.ts": "export const value = 1 // pushed\n" })
+  await repo.commit({ "packages/core/src/value.ts": "export const value = 1 as const\n" })
   await Bun.write(path.join(repo.dir, "packages/core/src/value.ts"), "export const value = 2\n")
   const result = repo.push({ GUARD_PREFLIGHT: "off" }, "--since", "HEAD~1")
   expect(result.output).toContain("1 处未提交改动会被测试加载")

@@ -373,6 +373,11 @@ export function syntax(
     if (diagnostic) throw new Error(`${file}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}`)
     const hits = new Map<string, Hit[]>()
     if (enabled?.size === 0) return hits
+    const comments: Hit[] = []
+    const add = (pos: number) => {
+      const line = source.getLineAndCharacterOfPosition(pos).line + 1
+      comments.push({ line, identity: "comment" })
+    }
     const names = new Map<string, number>()
     const positions = new Map<string, number>()
     let owner = ""
@@ -442,6 +447,11 @@ export function syntax(
         hit("test-sleep", node)
     }
     const visit = (node: Node) => {
+      if (ts.isJSDoc(node) || ts.isJsxText(node)) return
+      if (ts.isToken(node) && (!enabled || enabled.has("comment"))) {
+        if (node.pos) ts.forEachTrailingCommentRange(source.text, node.pos, add)
+        ts.forEachLeadingCommentRange(source.text, node.pos, add)
+      }
       const parent = owner
       if (node === source || isFunction(node)) owner = functionIdentity(node, owner, names)
       if (
@@ -534,10 +544,11 @@ export function syntax(
           }
         }
       }
-      ts.forEachChild(node, visit)
+      node.getChildren(source).forEach(visit)
       owner = parent
     }
     visit(source)
+    if (comments.length) hits.set("comment", comments)
     for (const [node, rule] of operations) hit(rule, node)
     return hits
   }

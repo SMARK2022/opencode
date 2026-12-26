@@ -292,11 +292,10 @@ export const RATCHETS: Ratchet[] = [
     fix: "测试只允许在类型负例中使用 @ts-expect-error。",
   },
   {
-    id: "history-comment",
+    id: "comment",
     level: "error",
     scope: "all",
-    pattern: /^\s*(\/\/|\*).*(#\d{2,5}\b|20\d\d-\d\d-\d\d|事故|先例|\bR\d+\b|INV-\d)/gm,
-    fix: "issue 号、revision、日期、事故史写进提交信息和 plan，不进代码注释。",
+    fix: "受检文件的注释总数不得增加。精简重复说明，保留必要的约束。",
   },
   // 测试写法
   {

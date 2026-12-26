@@ -257,15 +257,21 @@ describe("能力与写法棘轮", () => {
     ]))
   test("测试里 new Function 执行源码 → 失败", () =>
     expectRules({ "packages/tui/test/a.test.ts": `const f = new Function("return 1")\nf()` }, ["test-source-exec"]))
-  test("历史型注释 → 失败；说明约束的中文注释 → 通过", async () => {
-    await expectRules({ "packages/core/src/a.ts": `// #263：这里先这样处理\nexport const a = 1` }, ["history-comment"])
-    const result = await expectRules(
-      {
-        "packages/core/src/a.ts": `// 名称缺省时显示为匿名，与 TUI 占位文案保持一致\nexport const label = (n: string | undefined) => n ?? "anonymous"`,
-      },
-      [],
-    )
-    expect(result.rules).not.toContain("history-comment")
+  test("注释允许跨文件等量改写，暂存总数增加才失败", async () => {
+    const a = "packages/core/src/a.ts"
+    const b = "packages/core/test/b.test.tsx"
+    await using fx = await fixture({ [a]: "// #517\nexport const a = 1" })
+    await fx.run("--write-baseline")
+    await fx.write(a, "export const a = 1")
+    const text = 'export const url = "https://example.com" // 普通说明'
+    await fx.write(b, text)
+    expect((await fx.run("--files", `${a},${b}`, "--syntax-only")).code).toBe(0)
+    await fx.write(b, `/** doc */\n${text}\nexport const el = <span>// text{/* JSX */}</span>`)
+    fx.git("add", a, b)
+    await fx.write(b, text)
+    const result = await fx.run("--staged")
+    expect(result.rules).toEqual(["comment"])
+    expect(result.json.totals.comment).toEqual({ current: 3, baseline: 1 })
   })
   test("新增合法的可选值检查通过", async () => {
     const r = await expectRules({ "packages/core/src/a.ts": `export const f = (a?: { b?: number }) => a?.b ?? 0` }, [])
@@ -353,7 +359,7 @@ describe("基线：按边登记，只减不增", () => {
 
   test("违规表达式格式与行偏移不变身份，新增副本仍失败", async () => {
     const file = "packages/core/src/a.ts"
-    await using fx = await fixture({ [file]: "export const start = () => setTimeout(work, 1)" })
+    await using fx = await fixture({ [file]: "/* schedule */ export const start = () => setTimeout(work, 1)" })
     await fx.run("--write-baseline")
     await fx.write(file, "\nexport const start = () => setTimeout(\n/* schedule */ work, 1\n)")
     expect((await fx.run()).code).toBe(0)
@@ -383,7 +389,7 @@ describe("基线：按边登记，只减不增", () => {
     ).toEqual([to, to])
   })
 
-  test("历史注释和类型禁用注释不能等量替换", async () => {
+  test("等量改写注释仍单独检查类型禁用指令", async () => {
     const file = "packages/core/src/a.ts"
     await using fx = await fixture({
       [file]: "export const before = 1\n// #517 old\n// @ts-ignore old\nexport const value = 1",
@@ -393,8 +399,7 @@ describe("基线：按边登记，只减不增", () => {
     expect((await fx.run("--files", file, "--syntax-only")).code).toBe(0)
     await fx.write(file, "export const before = 1\n// #518 new\n// @ts-ignore new\nexport const value = 1")
     const result = await fx.run()
-    expect(result.rules).toContain("history-comment")
-    expect(result.rules).toContain("type-escape")
+    expect(result.rules).toEqual(["type-escape"])
   })
 
   test("工作流正则违规也不能等量替换", async () => {
