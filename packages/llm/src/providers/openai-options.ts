@@ -50,18 +50,20 @@ export const gpt5DefaultOptions = (
   options: { readonly textVerbosity?: boolean } = {},
 ): ProviderOptions | undefined => {
   const id = modelID.toLowerCase()
-  if (!id.includes("gpt-5") || id.includes("gpt-5-chat") || id.includes("gpt-5-pro")) return undefined
+  if (!/gpt-([5-9]|\d{2,})(?![0-9a-z])/.test(id) || /gpt-5-(?:chat|pro)/.test(id)) return undefined
   return openAIProviderOptions({
     reasoningEffort: "medium",
     reasoningSummary: "auto",
-    // GPT-5 reasoning models are configured stateless (`store: false`) by
+    // GPT-5+ reasoning models are configured stateless (`store: false`) by
     // `openAIDefaultOptions` below, so the only way a follow-up turn can
     // carry reasoning state is via the encrypted reasoning include. Without
     // this, callers using the default model facade get reasoning summaries
     // they cannot replay statelessly.
     include: ["reasoning.encrypted_content"],
     textVerbosity:
-      options.textVerbosity === true && id.includes("gpt-5.") && !id.includes("codex") && !id.includes("-chat")
+      options.textVerbosity === true &&
+      /gpt-(?:5\.\d+|([6-9]|\d{2,})(?![0-9a-z]))/.test(id) &&
+      !/codex|-chat/.test(id)
         ? "low"
         : undefined,
   })

@@ -1391,8 +1391,7 @@ export function options(input: {
 
   // Any gpt version above 5.4 in combination with azure does not support reasoningEffort
   // so we should return early here.
-  const [, gptMajorVersion, gptMinorVersion] = input.model.api.id.match(/gpt-(\d+)\.(\d+)/) ?? []
-  const isGpt55OrNewer = Number(gptMajorVersion) > 5 || (Number(gptMajorVersion) === 5 && Number(gptMinorVersion) >= 5)
+  const isGpt55OrNewer = /gpt-(?:5\.(?:[5-9]|\d{2,})|([6-9]|\d{2,})(?![0-9a-z]))/.test(modelId)
   if (input.model.api.npm === "@ai-sdk/azure" && input.providerOptions?.useCompletionUrls) {
     if (!isGpt55OrNewer) {
       result["reasoningEffort"] = "medium"
@@ -1400,8 +1399,8 @@ export function options(input: {
     return result
   }
 
-  if (input.model.api.id.includes("gpt-5") && !input.model.api.id.includes("gpt-5-chat")) {
-    if (!input.model.api.id.includes("gpt-5-pro")) {
+  if (/gpt-([5-9]|\d{2,})(?![0-9a-z])/.test(modelId) && !modelId.includes("gpt-5-chat")) {
+    if (!modelId.includes("gpt-5-pro")) {
       result["reasoningEffort"] = "medium"
       if (
         input.model.api.npm === "@ai-sdk/openai" ||
@@ -1419,9 +1418,8 @@ export function options(input: {
     // Generic OpenAI-compatible APIs do not necessarily support OpenAI's verbosity parameter.
     // Only enable the default for integrations known to implement it.
     if (
-      input.model.api.id.includes("gpt-5.") &&
-      !input.model.api.id.includes("codex") &&
-      !input.model.api.id.includes("-chat") &&
+      /gpt-(?:5\.\d+|([6-9]|\d{2,})(?![0-9a-z]))/.test(modelId) &&
+      !/codex|-chat/.test(modelId) &&
       (input.model.api.npm === "@ai-sdk/openai" || input.model.api.npm === "@ai-sdk/amazon-bedrock/mantle")
     ) {
       result["textVerbosity"] = "low"

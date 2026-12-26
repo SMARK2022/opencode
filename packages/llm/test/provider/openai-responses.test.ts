@@ -875,6 +875,24 @@ describe("OpenAI Responses route", () => {
     }),
   )
 
+  it.effect("reuses GPT-5 defaults including low verbosity for GPT-6 models", () =>
+    Effect.gen(function* () {
+      // GPT-6 Responses 复用 GPT-5 默认选项，同时保持 gpt-4 非推理模型不注入。
+      for (const id of ["gpt-6.3-astra", "gpt-6-astra"]) {
+        const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(
+          LLM.request({
+            model: OpenAI.configure({ baseURL: "https://api.openai.test/v1/", apiKey: "test" }).responses(id),
+            prompt: "hi",
+          }),
+        )
+        expect(prepared.body.store).toBe(false)
+        expect(prepared.body.include).toEqual(["reasoning.encrypted_content"])
+        expect(prepared.body.reasoning).toEqual({ effort: "medium", summary: "auto" })
+        expect(prepared.body.text).toEqual({ verbosity: "low" })
+      }
+    }),
+  )
+
   it.effect("lets callers opt out of the GPT-5 default include", () =>
     Effect.gen(function* () {
       const prepared = yield* LLMClient.prepare<OpenAIResponses.OpenAIResponsesBody>(

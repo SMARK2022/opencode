@@ -696,6 +696,33 @@ describe("ProviderTransform.options - gpt-5 textVerbosity", () => {
     const result = ProviderTransform.options({ model, sessionID, providerOptions: {} })
     expect(result.textVerbosity).toBeUndefined()
   })
+
+  test("gpt-6 family reuses gpt-5 defaults including textVerbosity low", () => {
+    for (const id of ["gpt-6.3-astra", "gpt-6-astra"]) {
+      const result = ProviderTransform.options({
+        model: createGpt5Model(id),
+        sessionID,
+        providerOptions: {},
+      })
+      expect(result.reasoningEffort).toBe("medium")
+      expect(result.reasoningSummary).toBe("auto")
+      expect(result.include).toEqual(["reasoning.encrypted_content"])
+      expect(result.textVerbosity).toBe("low")
+    }
+    const codex = ProviderTransform.options({
+      model: createGpt5Model("gpt-6-codex"),
+      sessionID,
+      providerOptions: {},
+    })
+    expect(codex.textVerbosity).toBeUndefined()
+    const gpt4 = ProviderTransform.options({
+      model: createGpt5Model("gpt-4.1"),
+      sessionID,
+      providerOptions: {},
+    })
+    expect(gpt4.reasoningEffort).toBeUndefined()
+    expect(gpt4.textVerbosity).toBeUndefined()
+  })
 })
 
 describe("ProviderTransform.options - gpt-5 reasoningEffort", () => {

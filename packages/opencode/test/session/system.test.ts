@@ -238,7 +238,11 @@ describe("session.system", () => {
     expect(SystemContextBuiltIns.ACTION_GUIDANCE.includes("If a required check cannot run, identify the missing prerequisite, report it promptly when user input is needed, and continue independent work within the authorized scope.")).toBe(true)
     // 阻塞交付保留未完成状态，防止最终回答把局部验证包装成完整通过。
     expect(SystemContextBuiltIns.ACTION_GUIDANCE.includes("Before ending the turn because of a blocker, state what remains incomplete, what you tried, and what input or external change is needed.")).toBe(true)
-    expect(SystemContextBuiltIns.ACTION_GUIDANCE.includes("Keep unresolved verification explicit in the final response.")).toBe(true)
+    expect(
+      SystemContextBuiltIns.ACTION_GUIDANCE.includes(
+        "Mention unrun verification in the final response only when a required check for the change could not run.",
+      ),
+    ).toBe(true)
   })
 
   test("output contract allows interim blockers requiring user input", () => {

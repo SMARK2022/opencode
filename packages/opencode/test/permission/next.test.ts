@@ -809,9 +809,20 @@ test("AutoDeniedError message drops the authorization path for terminal forbidde
   expect(terminal.message.match(/materially safer approach/g)).toHaveLength(1)
 
   const normal = new PermissionV1.AutoDeniedError({ reason: "some reviewer denial" })
-  expect(normal.message).toContain("You may: switch to a materially safer approach")
+  expect(normal.message).toContain(
+    "Auto review rejected this specific tool call: some reviewer denial.",
+  )
+  expect(normal.message).toContain(
+    "Do not bypass this rejection by disguising the same unapproved action",
+  )
+  expect(normal.message).toContain(
+    "You may: switch to a materially safer approach or dedicated tool",
+  )
   expect(normal.message).toContain("gather read-only evidence that changes this assessment and retry")
   expect(normal.message).toContain("complete unaffected work without asking for confirmation")
+  expect(normal.message).toContain(
+    "This applies only to this call; if the task stays blocked",
+  )
   expect(normal.message).toContain("ask the user for approval once")
   expect(normal.message).not.toContain("terminally forbidden")
 })
