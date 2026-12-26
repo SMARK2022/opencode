@@ -57,6 +57,23 @@ export const Info = Schema.Struct({
 }).annotate({ identifier: "Agent" })
 export type Info = DeepMutable<Schema.Schema.Type<typeof Info>>
 
+export const modelVariant = Effect.fn("Agent.modelVariant")(function* (
+  agent: Info,
+  model: NonNullable<Info["model"]>,
+  provider: Provider.Interface,
+) {
+  if (!agent.variant || agent.model?.providerID !== model.providerID || agent.model.modelID !== model.modelID)
+    return undefined
+  const full = Option.getOrUndefined(yield* Effect.option(provider.getModel(model.providerID, model.modelID)))
+  return full?.variants?.[agent.variant] ? agent.variant : undefined
+})
+
+function applyConfiguredModel(item: Info, model?: string, variant?: string) {
+  const ref = model ? ModelV2.Ref.parse(model) : undefined
+  if (ref) item.model = { providerID: ref.providerID, modelID: ref.id }
+  item.variant = variant ?? ref?.variant ?? item.variant
+}
+
 const GeneratedAgent = Schema.Struct({
   identifier: Schema.String,
   whenToUse: Schema.String,
@@ -380,8 +397,7 @@ const layer = Layer.effect(
               options: {},
               native: false,
             }
-          if (value.model) item.model = Provider.parseModel(value.model)
-          item.variant = value.variant ?? item.variant
+          applyConfiguredModel(item, value.model, value.variant)
           item.prompt = value.prompt ?? item.prompt
           item.description = value.description ?? item.description
           item.temperature = value.temperature ?? item.temperature
