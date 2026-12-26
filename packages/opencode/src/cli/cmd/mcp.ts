@@ -2,13 +2,9 @@ import { cmd } from "./cmd"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { effectCmd } from "../effect-cmd"
 import { Cause } from "effect"
-import { Client } from "@modelcontextprotocol/sdk/client/index.js"
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js"
-import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js"
 import * as prompts from "@clack/prompts"
 import { UI } from "../ui"
-import { MCP } from "../../mcp"
+import type { MCP } from "../../mcp"
 import { McpAuth } from "../../mcp/auth"
 import { McpOAuthProvider } from "../../mcp/oauth-provider"
 import { Config } from "@/config/config"
@@ -65,9 +61,12 @@ function oauthServers(config: ConfigV1.Info) {
   )
 }
 
+const loadMcp = Effect.promise(() => import("../../mcp"))
+
 function listState() {
   return Effect.gen(function* () {
     const cfg = yield* Config.Service
+    const { MCP } = yield* loadMcp
     const mcp = yield* MCP.Service
     const config = yield* cfg.get()
     const statuses = yield* mcp.status()
@@ -82,6 +81,7 @@ function listState() {
 function authState() {
   return Effect.gen(function* () {
     const cfg = yield* Config.Service
+    const { MCP } = yield* loadMcp
     const mcp = yield* MCP.Service
     const config = yield* cfg.get()
     const auth = yield* Effect.all(
@@ -238,6 +238,7 @@ export const McpAuthCommand = effectCmd({
     }
 
     // Check if already authenticated
+    const { MCP } = yield* loadMcp
     const authStatus = auth[serverName] ?? (yield* MCP.Service.use((mcp) => mcp.getAuthStatus(serverName)))
     if (authStatus === "authenticated") {
       const confirm = yield* Effect.promise(() =>
@@ -385,6 +386,7 @@ export const McpLogoutCommand = effectCmd({
       return
     }
 
+    const { MCP } = yield* loadMcp
     yield* MCP.Service.use((mcp) => mcp.removeAuth(serverName))
     prompts.log.success(`Removed OAuth credentials for ${serverName}`)
     prompts.outro("Done")
@@ -668,6 +670,7 @@ export const McpDebugCommand = effectCmd({
     }),
   handler: Effect.fn("Cli.mcp.debug")(function* (args) {
     const config = yield* Config.Service.use((cfg) => cfg.get())
+    const { MCP } = yield* loadMcp
     const mcp = yield* MCP.Service
     const auth = yield* McpAuth.Service
     const serverConfig = config.mcp?.[args.name]
@@ -729,6 +732,10 @@ export const McpDebugCommand = effectCmd({
         }
       }
 
+      const { Client } = await import("@modelcontextprotocol/sdk/client/index.js")
+      const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js")
+      const { UnauthorizedError } = await import("@modelcontextprotocol/sdk/client/auth.js")
+      const { LATEST_PROTOCOL_VERSION } = await import("@modelcontextprotocol/sdk/types.js")
       const spinner = prompts.spinner()
       spinner.start("Testing connection...")
 

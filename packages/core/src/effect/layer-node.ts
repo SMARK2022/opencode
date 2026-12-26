@@ -1,4 +1,5 @@
 import { Brand, Context, Layer } from "effect"
+import { isArrayNonEmpty } from "effect/Array"
 
 type AnyNode = Node<unknown, unknown, any>
 type RuntimeLayer = Layer.Layer<never, unknown, unknown>
@@ -250,6 +251,7 @@ export function hoist<A, E, T extends Tag, const Items extends Replacements = re
 export function compile<A, E, const Items extends Replacements = readonly []>(
   root: Node<A, E, any>,
   replacements?: ValidReplacements<Items>,
+  wiring: "local" | "shared" = "local",
 ): Layer.Layer<A, E> {
   const replacementMap = replacementMapFrom(replacements)
   const cache = new Map<AnyNode, RuntimeLayer>()
@@ -260,9 +262,10 @@ export function compile<A, E, const Items extends Replacements = readonly []>(
         if (node.kind === "unbound") throw new Error(`Unbound layer node: ${node.name}`)
         const dependencies = node.dependencies.flatMap(flatten).map(context.visit)
         const implementation = node.implementation! as RuntimeLayer
-        return dependencies.length === 0
-          ? implementation
-          : implementation.pipe(Layer.provide(dependencies as [RuntimeLayer, ...RuntimeLayer[]]))
+        if (!isArrayNonEmpty(dependencies)) return implementation
+        // provide 不记忆接线，共享组合的生命周期由本次构建的 MemoMap 管理。
+        const layer = implementation.pipe(Layer.provide(dependencies))
+        return wiring === "shared" ? Layer.suspend(() => layer) : layer
       },
       { cache, resolve: (node) => replacementMap.get(node.name) ?? node },
     )

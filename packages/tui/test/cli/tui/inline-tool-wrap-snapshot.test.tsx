@@ -337,6 +337,8 @@ describe("TUI inline tool wrapping", () => {
     // 沿用 #212 的生产源码执行边界，编译真实组件，不另写点击或布局算法。
     const names = [
       "UserMessage",
+      "needsPreview",
+      "messageHeight",
       "isMouseButton",
       "useInteraction",
       "autoReviewColor",
@@ -419,8 +421,7 @@ describe("TUI inline tool wrapping", () => {
       useRoute: () => ({ navigate }),
       use: () => ({
         sessionID: "ses_render", showTimestamps: () => false, width: 72,
-        messageView: () => undefined,
-        pinnedMessages: () => new Set<string>(),
+        messageView: () => "auto",
         markMessageDirty: () => {},
         interaction: {
           get: (key: string) => interaction[key] ?? false,

@@ -6,6 +6,7 @@ import {
   createSignal,
   For,
   Match,
+  mapArray,
   on,
   onCleanup,
   onMount,
@@ -17,7 +18,7 @@ import {
 import { createStore, produce } from "solid-js/store"
 import { sessionMessageContentWidth } from "./layout"
 import { goalContinuation } from "./goal-continuation"
-import { createRequestUsage } from "./request-usage"
+import { createRequestUsage, requestTotals } from "./request-usage"
 
 // #185：可见 part 判定（空 text / 隐藏 completed tool 不占首距）
 export const isVisibleAssistantPart = (
@@ -55,6 +56,11 @@ import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useThe
 import {
   BoxRenderable,
   CodeRenderable,
+  MarkdownRenderable,
+  Selection,
+  TextBufferRenderable,
+  TextTableRenderable,
+  TextRenderable,
   ScrollBoxRenderable,
   addDefaultParsers,
   TextAttributes,
@@ -63,8 +69,7 @@ import {
   type MouseEvent,
   type OptimizedBuffer,
   type Renderable,
-  TextBuffer,
-  TextBufferView,
+  type RenderContext,
   type WidthMethod,
 } from "@opentui/core"
 import { Prompt, type PromptRef } from "../../component/prompt"
@@ -100,11 +105,14 @@ import type {
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
 import {
+  markdownLayout,
   richMarkdown,
+  tableRows,
+  type WrapLayout,
 } from "../../util/rich-markdown"
 import { withinMarkdownBudget } from "../../util/text-budget"
 import { toolDisplayMetadata, webSearchProviderLabel } from "../../util/tool-display"
-import { Dynamic, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
+import { Dynamic, setProp, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useSDK } from "../../context/sdk"
 import { useEditorContext } from "../../context/editor"
 import { openEditor } from "../../editor"
@@ -219,6 +227,12 @@ const sessionGlobalBindingCommands = [
 
 const sessionGlobalUnfocusedBindingCommands = ["session.first", "session.last"] as const
 
+type MessageView = number | "auto" | "selection" | undefined
+
+function messageHeight(view: MessageView) {
+  return typeof view === "number" ? view : "auto"
+}
+
 export const context = createContext<{
   width: number
   sessionID: string
@@ -231,9 +245,7 @@ export const context = createContext<{
   providers: () => ReadonlyMap<string, Provider>
   sync: ReturnType<typeof useSync>
   tui: ReturnType<typeof useTuiConfig>
-  // [0624] 渲染资源窗口的只读视图与回写入口：messageView 无记录时按默认挂载/auto 处理。
-  messageView: (id: string) => { mounted: boolean; height: number | "auto" } | undefined
-  pinnedMessages: () => ReadonlySet<string>
+  messageView: (id: string) => MessageView
   requestUsage: ReturnType<typeof createRequestUsage>
   markMessageDirty: (id: string) => void
   interaction: { get: (key: string) => boolean; set: (key: string, value: boolean) => void }
@@ -245,12 +257,11 @@ function use() {
   return ctx
 }
 
-// [0624] 驻留预算常数（R3，plan §10.3，经重型负载实测选择）：64MiB 估算正文容量覆盖
-// 300×100KiB 的活跃会话，滚动与 resize 在预算内保持零重挂载；30s 时间窗让最近浏览的
-// 内容在来回滚动中保持挂载。两者是驻留预算参数而不是功能开关，超出预算的超长/超大
-// 历史仍被有界释放。
+// 预算内复用最近 30 秒浏览的正文，容量超限时按上次浏览时间释放。
 const RESIDENCY_MAX_AGE_MS = 30_000
 const RESIDENCY_MAX_BYTES = 64 * 1024 * 1024
+// 混排 Markdown 实测每个文本缓冲及关联节点约 23–26 KiB，用于容量记账。
+const TEXT_BUFFER_BYTES = 24 * 1024
 
 // 轻量交互状态留在 Session，正文 owner 可销毁；正文与错误的折叠统一归 BlockTool 容器。
 function useInteraction(key: () => string) {
@@ -295,15 +306,8 @@ export function Session() {
       .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   })
   const messages = createMemo(() => sync.data.message[route.sessionID] ?? [])
-  // 保留粘底信号供既有跟随逻辑使用，离底浏览不再关闭视口裁剪。
-  const [viewportStuckToBottom, setViewportStuckToBottom] = createSignal(true)
-  // [0624] 测量阶段必须关闭 viewport culling：Diff/Markdown 的宽度相关更新在渲染裁剪下
-  // 不会可靠提交（混合 fixture 实测滚动高度失真）；正常浏览恢复现有恒定裁剪。
-  const [remeasuring, setRemeasuring] = createSignal(false)
-  // 恒定裁剪限制屏外遍历；用户滚动和显式导航仍由 scrollbox 处理。
-  const viewportCulling = createMemo(() =>
-    remeasuring() ? false : shouldCullSessionViewport(messages(), { stuckToBottom: viewportStuckToBottom() }),
-  )
+  const messagesByID = createMemo(() => new Map(messages().map((message) => [message.id, message])))
+  const viewportCulling = createMemo(() => shouldCullSessionViewport(messages()))
   // 退出只保留共享 owner 的数字。销毁后读取最后值，不重建已释放正文的统计。
   const epilogueUsage = createMemo(() => sync.session.accounting(route.sessionID).session)
   onMount(() =>
@@ -525,12 +529,12 @@ export function Session() {
 
   let lastSwitch: string | undefined = undefined
   // #132：重连强制刷新当前会话
-  event.on("server.connected", () => {
+  onCleanup(event.on("server.connected", () => {
     // 重连分别刷新 question 与正文；任一慢请求都不应阻塞另一类状态恢复。
     refreshQuestions(route.sessionID)
     void sync.session.sync(route.sessionID, { force: true })
-  })
-  event.on("message.part.updated", (evt) => {
+  }))
+  onCleanup(event.on("message.part.updated", (evt) => {
     const part = evt.properties.part
     if (part.type !== "tool") return
     // #553：plan transition 是 visible Tool 语义，hidden completion 不得切换当前 Agent。
@@ -546,7 +550,7 @@ export function Session() {
       local.agent.set("plan")
       lastSwitch = part.id
     }
-  })
+  }))
 
   let seeded = false
   let scroll: ScrollBoxRenderable
@@ -569,78 +573,51 @@ export function Session() {
   const dialog = useDialog()
   const renderer = useRenderer()
 
-  // #212：布局后读取滚动范围，避免文本更新早于原生尺寸刷新。
-  function syncSessionViewportStuckToBottom() {
-    if (!scroll || scroll.isDestroyed) return
-    // 位置保持与贴底由容器在布局期处理；这里只调度驻留并发布已绘制状态。
-    syncMessageResidency()
-    const maxScrollTop = Math.max(0, scroll.scrollHeight - scroll.viewport.height)
-    const stuckToBottom = scroll.scrollTop >= maxScrollTop - 1
-    if (stuckToBottom === untrack(viewportStuckToBottom)) return
-    queueMicrotask(() => setViewportStuckToBottom(stuckToBottom))
-  }
+  // 画面提交后再释放正文，不能在原生渲染列表仍在遍历时改树。
+  onMount(() => {
+    renderer.on("selection", rememberSelection)
+    onCleanup(() => renderer.off("selection", rememberSelection))
+    renderer.on("frame", syncMessageResidency)
+    onCleanup(() => renderer.off("frame", syncMessageResidency))
+  })
 
-  // ── [0624] 渲染资源窗口（INV-03/INV-04，R3 容量+时间有界驻留）────────────
-  // Message 根 renderable 常驻并携带实测高度，scrollbar、导航与 selection 继续读到
-  // 真实几何。驻留集合 = 视口上下各一屏 ∪ 最近 RESIDENCY_MAX_AGE_MS 内渲染过的内容
-  // ∪ selection/导航 pin，且受 RESIDENCY_MAX_BYTES 估算正文容量约束（超限按最久未
-  // 渲染先驱逐）。预算内不驱逐、不重挂载——普通滚动与基线同构、零重挂载（R1 固定
-  // 窗口被实测证伪：scroll p95 劣化 12–14×，证据见 plan §20 R1 实测记录）。
-  const [messageView, setMessageView] = createStore<Record<string, { mounted: boolean; height: number | "auto" }>>({})
-  const [renderPins, setRenderPins] = createSignal<ReadonlySet<string>>(new Set<string>())
+  // 数字保存实测行高。未测消息走真实布局，选区中段还需原生可复制文字。
+  const [messageView, setMessageView] = createStore<Record<string, MessageView>>({})
+  type Resident = { bytes?: number; time: number; height?: number; changed?: boolean }
+  const residents = new Map<string, Resident>()
+  const layouts = new Map<string, { wrap?: MessageLayout; previous?: { width: number; height: number } }>()
+  // 回到旧会话时先有消息元数据。空壳会把几十条回复挤进视口，等正文到达再决定驻留。
+  const bodyReady = (id: string) => Boolean(sync.data.pageReady[route.sessionID] || sync.data.part[id]?.length)
   const requestUsage = createRequestUsage({
     messages,
-    mounted: id => messageView[id]?.mounted !== false || renderPins().has(id),
+    mounted: (id) => typeof messageView[id] !== "number" && bodyReady(id),
+    list: async (sessionID, limit) =>
+      (await sdk.client.session.requestUsage.list({ sessionID, limit: String(limit) })).data,
     get: async (sessionID, requestID) => (await sdk.client.session.requestUsage.get({ sessionID, requestID })).data,
   })
-  // 轻量交互状态（工具展开、Shell 上下文输出、reasoning 展开）决定重建后的实测高度，
-  // 必须活在可销毁的内容 owner 之外，否则屏外重建会把用户展开状态重置回折叠。
+  // 轻量交互状态与消息一起存活，重建正文时沿用用户的展开选择。
   const [interaction, setInteraction] = createStore<Record<string, boolean>>({})
-  // 冻结只允许在“高度连续两帧不变”后发生：异步高亮/conceal 会在首帧后继续改变
-  // 真实行数，过早冻结会把错误高度钉在已销毁的正文上，scrollbar 随之失真。
-  const lastSeenHeights = new Map<string, number>()
-  // LRU 与年龄驱逐的唯一时间来源：进入视口（真实渲染）才刷新。无后台计时器，
-  // 年龄只在渲染驱动的 pass 中求值（plan §10.3 的授权约束）。
-  const lastRenderedAt = new Map<string, number>()
-  // 分帧重测队列：每帧最多一批（累计冻结高度≈一屏），把壳化消息的重挂摊到多帧，
-  // 避免 R1 一次性全量重挂产生的 250–320MiB 瞬态 commit（证据见 plan §20）。
-  let remeasureQueue: string[] = []
-  let remeasureBatch: string[] = []
-  let batchStablePasses = 0
-  const batchHeights = new Map<string, number>()
 
   const interactionState = {
     get: (key: string) => interaction[key] ?? false,
     set: (key: string, value: boolean) => setInteraction(key, value),
   }
 
-  function pinRenderedMessage(id: string) {
-    setRenderPins((previous) => new Set(previous).add(id))
-  }
-
   function markMessageDirty(id: string) {
-    // [0625] 驻留中的 Message 本来就是 auto 高度，无需重测；但正文增长必须同步进容量估算，
-    // 否则挂载中的流式输出逃出预算（估算差额更新，不重复计入）。
-    if (messageView[id]?.mounted !== false) {
-      const cached = estimateBytes.get(id)
-      if (cached !== undefined) {
-        const next = estimateMessageBytes(id)
-        residentBytesTotal += next - cached
-        estimateBytes.set(id, next)
-      }
+    if (messageView[id] === "selection") mountMessage(id)
+    const record = residents.get(id)
+    if (!record) {
+      releaseMessage(id)
       return
     }
-    // 壳化消息的流式/durable 更新只重测变化的那一条，排在分帧队列首优先于 resize 积压。
-    estimateBytes.delete(id)
-    remeasureQueue = [id, ...remeasureQueue.filter((queued) => queued !== id)]
-    setRemeasuring(true)
+    record.changed = true
+    record.bytes = undefined
+    record.height = undefined
   }
 
-  // 估算正文字节：只加 text/reasoning 正文与 tool 的 output/metadata 大字段，是驻留
-  // 成本的代理记账（渲染树规模随正文增长），不是精确内存字节数。
-  function estimateMessageBytes(id: string) {
+  function estimateMessageBytes(root: Renderable) {
     let total = 0
-    for (const part of sync.data.part[id] ?? []) {
+    for (const part of sync.data.part[root.id] ?? []) {
       if (part.type === "text" || part.type === "reasoning") {
         total += part.text.length
         continue
@@ -652,237 +629,276 @@ export function Session() {
         if (typeof metadata?.diff === "string") total += metadata.diff.length
       }
     }
-    return total
+    // 表格的每个单元格各自分配一组原生文本缓冲区，没有独立的子渲染节点。
+    return textBuffers(root).reduce((bytes, node) => {
+      const count = node instanceof TextTableRenderable ? node.content.reduce((n, row) => n + row.length, 0) : 1
+      return bytes + count * TEXT_BUFFER_BYTES
+    }, total)
   }
 
-  function subtreeHasPendingHighlight(root: Renderable): boolean {
-    // Markdown/Diff 的异步高亮落地后 conceal 才会定稿行数；冻结高度前必须排空。
+  function* textBuffers(root: Renderable) {
     const stack = [root]
-    while (stack.length) {
-      const node = stack.pop()!
-      if (node instanceof CodeRenderable && node.isHighlighting) return true
-      stack.push(...node.getChildren())
+    for (let node = stack.pop(); node; node = stack.pop()) {
+      if (node instanceof TextBufferRenderable || node instanceof TextTableRenderable) yield node
+      else stack.push(...node.getChildren())
     }
-    return false
   }
 
-  // 估算字节缓存与增量总量：store 代理读取慢（300 次/帧实测约 2ms），估算只在挂载
-  // 转换、内容标脏与会话重置时刷新；普通滚动帧不做任何 store 读取。
-  const estimateBytes = new Map<string, number>()
-  let residentBytesTotal = 0
-
-  // [0625] 驻留记账口径：false→true 计入、true→false 减出。驻留重建、重测批进出、
-  // stale 清理与内容标脏的差额刷新都经由这两个入口；首次见到已挂载消息的补账
-  // 由下方带 estimateBytes.has 守卫的循环直接加总（每 ID 只计一次，不会双计）。
-  function accountMounted(id: string) {
-    const estimate = estimateBytes.get(id) ?? estimateMessageBytes(id)
-    estimateBytes.set(id, estimate)
-    residentBytesTotal += estimate
+  function highlighting(root: Renderable) {
+    return textBuffers(root).some((node) => node instanceof CodeRenderable && node.isHighlighting)
   }
-  function accountShelled(id: string) {
-    residentBytesTotal -= estimateBytes.get(id) ?? 0
+
+  function mountMessage(id: string) {
+    const current = residents.get(id)
+    if (current) return current
+    const record: Resident = { time: Date.now() }
+    layouts.delete(id)
+    residents.set(id, record)
+    setMessageView(id, "auto")
+    return record
+  }
+
+  function releaseMessage(id: string, state?: "selection") {
+    layouts.delete(id)
+    residents.delete(id)
+    setMessageView(id, state)
+  }
+
+  function prepareViewport() {
+    const children = scroll.getChildren()
+    const viewport = scroll.viewport
+    const index = children.findIndex((child) => child.visible && child.screenY + child.height > viewport.screenY)
+    const anchor = children[index]
+    const offset = anchor ? anchor.screenY - viewport.screenY : 0
+    const previous = Math.max(0, scroll.scrollHeight - viewport.height)
+    const cursor = scroll.scrollTop
+
+    prepareSelection(children)
+
+    // 根据 ScrollBox 的阅读锚点预先挂载即将显示的正文，不改写滚动位置。
+    for (;;) {
+      measureContent()
+      const height = viewport.getLayoutNode().getComputedHeight()
+      const maximum = Math.max(0, scroll.content.getLayoutNode().getComputedHeight() - height)
+      const follow = cursor >= previous || (maximum > previous && cursor >= previous - scroll.stickyScrollTolerance)
+      const target = follow || !anchor ? maximum : Math.max(0, anchor.getLayoutNode().getComputedTop() - offset)
+      const missing = visibleShells(children, index, Math.min(target, maximum), height, target >= maximum)
+      if (!missing.length) return
+      batch(() => missing.forEach(mountMessage))
+    }
+  }
+
+  function prepareSelection(children: Renderable[]) {
+    const selection = renderer.getSelection()
+    const range = selectedRange(selection)
+    const active = range.top < range.bottom
+    const cull = !active && viewportCulling() && !children.some((child) => child.id && messageView[child.id] === undefined)
+    if (scroll.viewportCulling !== cull) scroll.viewportCulling = cull
+    if (!active || !selection) return
+    const roots = selection.isDragging ? children : middle.get(selection)?.keys().map((host) => host.parent) ?? []
+    batch(() => {
+      for (const child of roots) {
+        if (!child || !offscreenMiddle(child, range, selection.isDragging)) continue
+        const message = messagesByID().get(child.id)
+        if (message?.role === "assistant" && !message.time.completed) {
+          mountMessage(child.id)
+          continue
+        }
+        releaseMessage(child.id, "selection")
+      }
+    })
+  }
+
+  function measureContent() {
+    // 原位换字可能只标脏文本节点。先提交本会话的脏文本，避免用上帧的长输出计算折叠后的窗口。
+    for (const node of renderer.getLifecyclePasses()) {
+      if (!(node instanceof TextRenderable) || !node.textNode.isDirty) continue
+      let owner = node.parent
+      while (owner && owner !== scroll.content) owner = owner.parent
+      if (owner) node.onLifecyclePass()
+    }
+    if (renderer.root.getLayoutNode().isDirty()) renderer.root.calculateLayout()
+  }
+
+  function visibleShells(children: Renderable[], index: number, top: number, height: number, fromEnd: boolean) {
+    const ids: string[] = []
+    for (let i = fromEnd ? children.length - 1 : index; i >= 0 && i < children.length; i += fromEnd ? -1 : 1) {
+      const child = children[i]
+      const node = child.getLayoutNode()
+      const y = node.getComputedTop()
+      if (fromEnd ? y + node.getComputedHeight() <= top : y >= top + height) break
+      if (child.id && !residents.has(child.id)) ids.push(child.id)
+    }
+    return ids
+  }
+
+  function selectedRange(selection = renderer.getSelection()) {
+    const range = { top: Infinity, bottom: -Infinity }
+    if (!selection?.isActive) return range
+    if (selection.isDragging) {
+      const viewport = scroll.viewport
+      range.top = Math.min(selection.anchor.y, viewport.screenY)
+      range.bottom = Math.max(selection.anchor.y + 1, viewport.screenY + viewport.height)
+    }
+    for (const selected of selection.selectedRenderables) {
+      if (selected.isDestroyed) continue
+      let node: Renderable | null = selected
+      while (node && node.parent !== scroll.content) node = node.parent
+      if (!node) continue
+      range.top = Math.min(range.top, node.screenY)
+      range.bottom = Math.max(range.bottom, node.screenY + node.height)
+    }
+    return range
+  }
+
+  function offscreenMiddle(child: Renderable, range: { top: number; bottom: number }, dragging: boolean) {
+    if (!child.id || messageView[child.id] === "selection") return false
+    if (!dragging && residents.get(child.id)?.changed) return false
+    const viewport = scroll.viewport
+    return child.screenY > range.top && child.screenY + child.height < range.bottom &&
+      !intersects(child, viewport.screenY, viewport.screenY + viewport.height)
+  }
+
+  function intersects(child: Renderable, top: number, bottom: number) {
+    return child.screenY < bottom && child.screenY + child.height > top
+  }
+
+  // 松开时只记录跨屏的轻量正文。两端和仍在流式更新的正文沿用原生选区。
+  type Middle = { body: Renderable; source: string }
+  const middle = new WeakMap<Selection, Map<Renderable, Middle>>()
+  function rememberSelection(selection: Selection) {
+    const hosts = new Map<Renderable, Middle>()
+    selection.selectedRenderables.forEach((body: MeasuredPart) => {
+      const source = body[selectionSource]
+      if (body.parent && source) hosts.set(body.parent, { body, source })
+    })
+    middle.set(selection, hosts)
+  }
+
+  function attached(node: Renderable) {
+    while (node.parent) node = node.parent
+    return node === renderer.root
+  }
+
+  function bindMiddle(selection: Selection) {
+    const hosts = middle.get(selection)
+    if (!hosts?.size) return
+    const changed = [...hosts].filter(([host, part]) => part.body.parent !== host && attached(host))
+    if (!changed.length) return
+    const selected = selection.selectedRenderables.filter(attached)
+    const touched = selection.touchedRenderables.filter(attached)
+    for (const [host, part] of changed) {
+      part.body = host.getChildren()[0]
+      const full = transferSelection(part.body, part.source)
+      if (!full) continue
+      selected.push(...full.selectedRenderables)
+      touched.push(...full.touchedRenderables)
+    }
+    selection.updateSelectedRenderables(selected)
+    selection.updateTouchedRenderables(touched)
+  }
+
+  function transferSelection(body: Renderable, source: string) {
+    if (selectionSource in body) return selectContent(body)
+    if (!(body instanceof MarkdownRenderable)) return undefined
+    // 交接原版的字符范围后再应用同一 Part 的更新，避免选中松开之后新增的段落。
+    const current = body.content
+    try {
+      body.content = source
+      if (renderer.root.getLayoutNode().isDirty()) renderer.root.calculateLayout()
+      return selectContent(body)
+    } finally {
+      body.content = current
+    }
+  }
+
+  let previousTop = 0
+  function syncSelection() {
+    const moved = previousTop !== scroll.scrollTop
+    previousTop = scroll.scrollTop
+    const selection = renderer.getSelection()
+    if (!selection) return
+    if (selection.isDragging) {
+      if (moved) renderer.requestSelectionUpdate()
+      return
+    }
+    if (moved || scroll.content.getLayoutNode().isDirty()) bindMiddle(selection)
   }
 
   function syncMessageResidency() {
     if (!scroll || scroll.isDestroyed) return
-    queueMicrotask(() => {
-      if (!scroll || scroll.isDestroyed) return
-      // 几何读取与 store 写入推迟到渲染完成后的 microtask：渲染进行中改树会破坏
-      // 当帧 render list；本 pass 读取的是刚完成的布局。
-      const viewport = scroll.viewport
-      const top = viewport.screenY - viewport.height
-      const bottom = viewport.screenY + viewport.height * 2
-      const byId = new Map<string, Renderable>()
-      for (const child of scroll.getChildren()) if (child.id) byId.set(child.id, child)
-
-      // selection pin 用几何区间而不是 renderable 引用：区间内的冻结壳同样占高，
-      // 跨屏复制要求整条穿越区间的正文保持存活；anchor 起点节点由区间覆盖。
-      const selection = renderer.getSelection()
-      let selectionTop = Number.POSITIVE_INFINITY
-      let selectionBottom = Number.NEGATIVE_INFINITY
-      if (selection?.isActive) {
-        for (const selected of selection.selectedRenderables) {
-          if (selected.isDestroyed) continue
-          let node: Renderable | null = selected
-          while (node && node.parent !== scroll.content) node = node.parent
-          if (node?.id && byId.has(node.id)) {
-            selectionTop = Math.min(selectionTop, node.screenY)
-            selectionBottom = Math.max(selectionBottom, node.screenY + node.height)
-          }
+    const viewport = scroll.viewport
+    syncSelection()
+    const top = viewport.screenY - viewport.height
+    const bottom = viewport.screenY + viewport.height * 2
+    const selection = selectedRange()
+    const present = new Set<string>()
+    const candidates: [Renderable, Resident, number][] = []
+    const now = Date.now()
+    batch(() => {
+      let bytes = 0
+      scroll.getChildren().forEach((child) => {
+        const id = child.id
+        if (!id) return
+        present.add(id)
+        const current = residents.get(id)
+        // 新挂载的树在 batch 提交后才完整，下一帧记账。正文变化时仅重算该消息。
+        const size = current ? (current.bytes ??= estimateMessageBytes(child)) : 0
+        bytes += size
+        const selected = intersects(child, selection.top, selection.bottom)
+        if (selected && !current) return
+        if (selected || intersects(child, top, bottom)) {
+          const record = current ?? mountMessage(id)
+          record.time = now
+          record.height = undefined
+          return
         }
-      }
-
-      const pins = untrack(renderPins)
-      const desired = new Set<string>()
-      for (const [id, child] of byId) {
-        const visible = child.screenY + child.height > top && child.screenY < bottom
-        const covered = child.screenY + child.height > selectionTop && child.screenY < selectionBottom
-        if (visible || covered || pins.has(id)) desired.add(id)
-      }
-      // pin 只护航到进入驻留窗口；已在窗口内的 pin 及时解除，避免集合随导航增长。
-      const nextPins = new Set<string>()
-      for (const id of pins) {
-        const child = byId.get(id)
-        if (!child) continue
-        const inWindow = child.screenY + child.height > top && child.screenY < bottom
-        if (!inWindow) nextPins.add(id)
-      }
-      if (nextPins.size !== pins.size) setRenderPins(nextPins)
-
-      if (remeasuring()) {
-        let finalized = false
-        batch(() => {
-          // 驻留窗口内的壳立即重建，不等批轮次：用户滚动优先于后台重测。
-          // [0625] false→true 的唯一记账口径同样适用于重测路径，否则重测期间的重建只进不出。
-          for (const id of desired) {
-            const record = messageView[id]
-            if (record && !record.mounted) {
-              accountMounted(id)
-              setMessageView(id, { mounted: true, height: "auto" })
-              remeasureQueue = remeasureQueue.filter((queued) => queued !== id)
-              remeasureBatch = remeasureBatch.filter((queued) => queued !== id)
-              batchHeights.delete(id)
-            }
-          }
-          if (remeasureBatch.length === 0) {
-            // 取下一批：累计冻结高度达到一屏为止；队列保持当前几何位置顺序。
-            let rows = 0
-            while (remeasureQueue.length > 0 && rows < viewport.height) {
-              const id = remeasureQueue.shift()!
-              const record = messageView[id]
-              if (!record || record.mounted || desired.has(id)) continue
-              rows += typeof record.height === "number" ? record.height : 0
-              remeasureBatch.push(id)
-              batchHeights.delete(id)
-              // [0625] 重测批进队即按挂载计入，批次提交门决定是否再壳化减出。
-              accountMounted(id)
-              setMessageView(id, { mounted: true, height: "auto" })
-            }
-            if (remeasureBatch.length === 0 && remeasureQueue.length === 0) finalized = true
-          } else {
-            // 批次提交门：批内根高连续两帧不变且无在途高亮——与冻结同一规则，
-            // 只是按批求值；异步高亮落地前绝不写回冻结高度。
-            let stable = true
-            for (const id of remeasureBatch) {
-              const child = byId.get(id)
-              if (!child) continue
-              if (batchHeights.get(id) !== child.height || subtreeHasPendingHighlight(child)) stable = false
-              batchHeights.set(id, child.height)
-            }
-            batchStablePasses = stable ? batchStablePasses + 1 : 0
-            if (batchStablePasses >= 2) {
-              for (const id of remeasureBatch) {
-                const child = byId.get(id)
-                batchHeights.delete(id)
-                if (!child) continue
-                lastSeenHeights.set(id, child.height)
-                // [0625] 批处理期间滚入驻留窗口的不再壳化（批次进队时已记账），auto 高度继续跟随内容。
-                if (desired.has(id)) setMessageView(id, { mounted: true, height: "auto" })
-                else {
-                  accountShelled(id)
-                  setMessageView(id, { mounted: false, height: child.height })
-                }
-              }
-              remeasureBatch = []
-              batchStablePasses = 0
-            }
-          }
-          if (finalized) {
-            // [0628] 重测完成不再滞后一帧恢复位置：容器补偿在每帧布局前生效，
-            // 尾批冻结后的 scrollHeight 对齐由同帧 recalculateBarProps 完成。
-            setRemeasuring(false)
-          }
-        })
-        // 分帧重测期间主动预约下一帧：渲染空闲时 renderAfter 不会自发触发。
-        if (!finalized) scroll.requestRender()
-        return
-      }
-
-      let followUp = false
-      const now = Date.now()
-      batch(() => {
-        // 驻留集合：进入视口/pin/选区即挂载并刷新渲染 recency；预算内绝不驱逐，
-        // 普通滚动因此零重挂载。
-        for (const id of byId.keys()) {
-          if (!desired.has(id)) continue
-          lastRenderedAt.set(id, now)
-          const record = messageView[id]
-          if (record && !record.mounted) {
-            // [0625] 重建挂载计入驻留容量；估算缓存在标脏时已删除，这里取到新内容的真实量级。
-            accountMounted(id)
-            setMessageView(id, { mounted: true, height: "auto" })
-          }
-        }
-        // 挂载消息记账：首次见到的挂载消息补记估算（store 代理读取只发生在此，
-        // 之后命中缓存）。初始加载即挂载与重建挂载都经由这里或上方驻留块进入。
-        for (const id of byId.keys()) {
-          const record = messageView[id]
-          if (record && !record.mounted) continue
-          if (estimateBytes.has(id)) continue
-          const estimate = estimateMessageBytes(id)
-          estimateBytes.set(id, estimate)
-          residentBytesTotal += estimate
-        }
-        // 驱逐候选：已挂载但不在驻留集合。预算内（未超龄且未超容量）直接保留。
-        const candidates: { id: string; child: Renderable }[] = []
-        for (const [id, child] of byId) {
-          if (desired.has(id)) continue
-          const record = messageView[id]
-          if (record && !record.mounted) continue
-          candidates.push({ id, child })
-        }
-        if (candidates.length > 0) {
-          // 从未进入视口的消息没有渲染时间戳：以首次成为驱逐候选的时刻起算并写入，
-          // 否则从未访问的屏外内容永远不可能超龄（只受容量驱逐）。
-          for (const { id } of candidates) {
-            if (!lastRenderedAt.has(id)) lastRenderedAt.set(id, now)
-          }
-          // 便宜的前置闸：没有超龄候选且总量未超预算时完全不评估，不排序不读取。
-          const anyAged = candidates.some(({ id }) => now - lastRenderedAt.get(id)! > RESIDENCY_MAX_AGE_MS)
-          if (anyAged || residentBytesTotal > RESIDENCY_MAX_BYTES) {
-            // 超容量时按最久未渲染先驱逐（LRU）；pin/选区在驻留集合内不会被选中。
-            candidates.sort((a, b) => (lastRenderedAt.get(a.id) ?? 0) - (lastRenderedAt.get(b.id) ?? 0))
-            for (const { id, child } of candidates) {
-              const agedOut = now - lastRenderedAt.get(id)! > RESIDENCY_MAX_AGE_MS
-              const overBudget = residentBytesTotal > RESIDENCY_MAX_BYTES
-              if (!agedOut && !overBudget) continue
-              const previousHeight = lastSeenHeights.get(id)
-              lastSeenHeights.set(id, child.height)
-              if (previousHeight !== child.height || subtreeHasPendingHighlight(child)) {
-                followUp = true
-                continue
-              }
-              // [0625] 冻结值直接读当前布局（内容本帧仍挂载），不需要额外测量通道。
-              accountShelled(id)
-              setMessageView(id, { mounted: false, height: child.height })
-            }
-          }
-        }
-        // 300 窗口淘汰、会话切换或 revert 隐藏后清理无主记录，不随会话时长累积。
-        const stale = Object.keys(messageView).filter((id) => !byId.has(id))
-        if (stale.length) {
-          for (const id of stale) {
-            // [0625] 先减账再删记录：删除后 mounted 状态不可读，顺序颠倒会让容量只进不出。
-            if (messageView[id]?.mounted) accountShelled(id)
-            lastSeenHeights.delete(id)
-            lastRenderedAt.delete(id)
-            estimateBytes.delete(id)
-          }
-          setMessageView(
-            produce((state) => {
-              for (const id of stale) delete state[id]
-            }),
-          )
-        }
+        if (current) candidates.push([child, current, size])
+        else freezeMeasured(child)
       })
-      // 有候选高度还在收敛时主动预约下一帧，否则两条稳定观察规则永远等不到第二帧。
-      if (followUp) scroll.requestRender()
+      for (const id of [...layouts.keys(), ...residents.keys()]) {
+        if (!present.has(id)) releaseMessage(id)
+      }
+      releaseOffscreen(candidates, now, bytes)
     })
   }
 
-  // 全局布局失效（终端宽度、conceal、thinking/timestamps/details 等影响行高的开关）：
-  // 只有壳化（已驱逐）消息需要解除冻结重建测量，自然挂载内容随布局自然 reflow 不参与；
-  // 壳化消息按一屏一批分帧重测。这是正常测量路径，不是失败后的备用渲染。
+  function freezeMessage(child: Renderable, height: number) {
+    const message = messagesByID().get(child.id)
+    const wrap = message && messageLayout(child, message, sync.data.part[child.id] ?? [])
+    residents.delete(child.id)
+    layouts.set(child.id, { wrap, previous: layouts.get(child.id)?.previous })
+    setMessageView(child.id, height)
+  }
+
+  function freezeMeasured(child: Renderable) {
+    if (typeof messageView[child.id] === "number") return
+    // 费用和高亮异步到达都可能改变窄屏行数。
+    const message = messagesByID().get(child.id)
+    if (message?.role === "assistant" && requestUsage().get(message.parentID)?.loading) return
+    if (highlighting(child)) return
+    // 裁剪区外 renderable 的 height 可能仍是旧值，Yoga 已完成本帧排版。
+    freezeMessage(child, child.getLayoutNode().getComputedHeight())
+  }
+
+  function releaseOffscreen(candidates: [Renderable, Resident, number][], now: number, bytes: number) {
+    if (bytes > RESIDENCY_MAX_BYTES) candidates.sort((a, b) => a[1].time - b[1].time)
+    for (const [child, record, size] of candidates) {
+      if (now - record.time <= RESIDENCY_MAX_AGE_MS && bytes <= RESIDENCY_MAX_BYTES) continue
+      const height = child.getLayoutNode().getComputedHeight()
+      // 等待异步高亮结束且连续两帧高度一致，再释放已浏览的正文。
+      if (record.height !== height) {
+        record.height = height
+        scroll.requestRender()
+        continue
+      }
+      if (highlighting(child)) continue
+      freezeMessage(child, height)
+      bytes -= size
+    }
+  }
+
+  // 宽度和显示选项改变时，屏外消息也用新布局。驻留正文由 Yoga 自然重排。
   createEffect(
     on(
       () =>
@@ -895,27 +911,29 @@ export function Session() {
           showGenericToolOutput(),
           diffWrapMode(),
         ] as const,
-      () => {
-        if (!scroll || scroll.isDestroyed) return
-        // [0628] 重测启动不再捕获旧位置锚点：宽度/显示切换期间的位置由容器在
-        // 每帧布局前保持；这里只重建分帧队列与冻结判定输入。
-        remeasureBatch = []
-        batchStablePasses = 0
-        batchHeights.clear()
-        remeasureQueue = []
-        for (const child of scroll.getChildren()) {
-          if (!child.id) continue
-          if (messageView[child.id]?.mounted === false) remeasureQueue.push(child.id)
+      (next, previous) => {
+        if (!previous) return
+        if (next.some((value, i) => i !== 0 && value !== previous[i])) {
+          for (const id of layouts.keys()) releaseMessage(id)
+          return
         }
-        // 无壳化消息时纯自然 reflow，不进入测量阶段：预算内 resize 零重挂载。
-        if (remeasureQueue.length > 0) setRemeasuring(true)
+        // 侧栏开关等宽度往返仅交换实测行高。首次遇到的宽度按原生文字重排。
+        const width = next[0]
+        withToolRows(width, renderer.widthMethod, (rows) => {
+          for (const [id, layout] of layouts) {
+            const height = messageView[id]
+            if (typeof height !== "number") continue
+            const cached = layout.previous
+            layout.previous = { width: previous[0], height }
+            setMessageView(id, cached?.width === width
+              ? cached.height
+              : layout.wrap && reflow(layout.wrap, width, rows, renderer))
+          }
+        })
       },
-      { defer: true },
     ),
   )
 
-  // 切换 Session 时窗口状态全部作废：旧 Session 的测量记录、pin、脏标记与交互状态
-  // 不带入新 transcript（既有行为也是卸载整棵树后从零开始）。
   createEffect(
     on(
       () => route.sessionID,
@@ -931,23 +949,15 @@ export function Session() {
               for (const key of Object.keys(state)) delete state[key]
             }),
           )
-          setRenderPins(new Set<string>())
-          setRemeasuring(false)
         })
-        lastSeenHeights.clear()
-        lastRenderedAt.clear()
-        estimateBytes.clear()
-        residentBytesTotal = 0
-        remeasureQueue = []
-        remeasureBatch = []
-        batchStablePasses = 0
-        batchHeights.clear()
+        residents.clear()
+        layouts.clear()
       },
       { defer: true },
     ),
   )
 
-  event.on("session.status", (evt) => {
+  onCleanup(event.on("session.status", (evt) => {
     if (evt.properties.sessionID !== route.sessionID) return
     if (evt.properties.status.type !== "retry") return
     if (!evt.properties.status.action) return
@@ -965,23 +975,18 @@ export function Session() {
       if (dontShowAgain) kv.set(keys.dontShow, true)
       kv.set(keys.lastSeenAt, Date.now())
     })
-  })
+  }))
 
   // Helper: Find next visible message boundary in direction
   const findNextVisibleMessage = (direction: "next" | "prev"): string | null => {
     const children = scroll.getChildren()
-    const messagesList = messages()
     const scrollTop = scroll.y
 
     // Get visible messages sorted by position, filtering for valid non-synthetic, non-ignored content
     const visibleMessages = children
       .filter((c) => {
-        if (!c.id) return false
-        const message = messagesList.find((m) => m.id === c.id)
-        if (!message) return false
-
-        // Check if message has valid non-synthetic, non-ignored text parts
-        const parts = sync.data.part[message.id]
+        if (!messagesByID().has(c.id)) return false
+        const parts = sync.data.part[c.id]
         if (!parts || !Array.isArray(parts)) return false
 
         return parts.some((part) => part && part.type === "text" && !part.synthetic && !part.ignored)
@@ -995,7 +1000,7 @@ export function Session() {
       return visibleMessages.find((c) => c.y > scrollTop + 10)?.id ?? null
     }
     // Find last message above current position
-    return [...visibleMessages].reverse().find((c) => c.y < scrollTop - 10)?.id ?? null
+    return visibleMessages.findLast((c) => c.y < scrollTop - 10)?.id ?? null
   }
 
   // Helper: Scroll to message in direction or fallback to page scroll
@@ -1010,8 +1015,7 @@ export function Session() {
 
     const child = scroll.getChildren().find((c) => c.id === targetID)
     if (child) {
-      // [0624] 目标可能在驻留窗口外：先 pin 让内容随滚动同帧挂载，再按冻结几何滚动。
-      pinRenderedMessage(targetID)
+      mountMessage(targetID)
       scroll.scrollBy(child.y - scroll.y - 1)
     }
     dialog.clear()
@@ -1028,8 +1032,9 @@ export function Session() {
   // 无锚点才贴底；defer 50ms 与 toBottom 同拍，防止旧 toBottom 定时器覆盖锚点。
   function applySessionOpenScroll(respectUserScroll = false) {
     if (!scroll || scroll.isDestroyed) return
-    // 594：贴底前按调用者意图检查——补滚不得覆盖用户已滚离位置（INV-05）；
-    // reviewID 锚点 scrollBy 不经此守卫，导航锚点定位语义保持不变。
+    // 两帧之间收到的滚动已经改变了容器位置。
+    const viewportStuckToBottom = () =>
+      scroll.scrollTop >= scroll.scrollHeight - scroll.viewport.height - scroll.stickyScrollTolerance
     const pinAllowed = () => !respectUserScroll || untrack(viewportStuckToBottom)
     const reviewID = route.reviewID
     if (!reviewID) {
@@ -1048,8 +1053,7 @@ export function Session() {
     }
     const child = scroll.getChildren().find((c) => c.id === target)
     if (child) {
-      // [0624] 导航目标先 pin：目标可能在驻留窗口外，先 pin 让内容随滚动同帧挂载。
-      pinRenderedMessage(target)
+      mountMessage(target)
       scroll.scrollBy(child.y - scroll.y - 1)
     } else if (pinAllowed()) scroll.scrollTo(scroll.scrollHeight)
   }
@@ -1131,8 +1135,7 @@ export function Session() {
                 return child.id === messageID
               })
               if (child) {
-                // [0624] 时间线导航目标先 pin，避免跳转帧出现已释放的空壳。
-                pinRenderedMessage(messageID)
+                mountMessage(messageID)
                 scroll.scrollBy(child.y - scroll.y - 1)
               }
             }}
@@ -1159,8 +1162,7 @@ export function Session() {
                 return child.id === messageID
               })
               if (child) {
-                // [0624] fork 时间线导航目标先 pin，与主时间线同一驻留合同。
-                pinRenderedMessage(messageID)
+                mountMessage(messageID)
                 scroll.scrollBy(child.y - scroll.y - 1)
               }
             }}
@@ -1437,9 +1439,8 @@ export function Session() {
       category: "Session",
       hidden: true,
       run: () => {
-        // [0624] 顶部跳转同样先 pin 首条 Message，避免跳转帧出现已释放的空壳。
         const first = scroll.getChildren().find((child) => child.id)
-        if (first) pinRenderedMessage(first.id!)
+        if (first) mountMessage(first.id)
         scroll.scrollTo(0)
         dialog.clear()
       },
@@ -1450,9 +1451,8 @@ export function Session() {
       category: "Session",
       hidden: true,
       run: () => {
-        // [0624] 底部跳转同样先 pin 最后一条 Message，避免跳转帧出现已释放的空壳。
         const last = scroll.getChildren().findLast((child) => child.id)
-        if (last) pinRenderedMessage(last.id!)
+        if (last) mountMessage(last.id)
         scroll.scrollTo(scroll.scrollHeight)
         dialog.clear()
       },
@@ -1483,8 +1483,7 @@ export function Session() {
               return child.id === message.id
             })
             if (child) {
-              // [0624] 跳转目标先 pin，与其它导航入口同一驻留合同。
-              pinRenderedMessage(message.id)
+              mountMessage(message.id)
               scroll.scrollBy(child.y - scroll.y - 1)
             }
             break
@@ -1818,9 +1817,7 @@ export function Session() {
           providers,
           sync,
           tui: tuiConfig,
-          // [0624] 渲染资源窗口向 Message 渲染层暴露只读视图与标脏/交互回写入口。
-          messageView: (id: string) => messageView[id],
-          pinnedMessages: renderPins,
+          messageView: (id) => messageView[id],
           requestUsage,
           markMessageDirty,
           interaction: interactionState,
@@ -1830,13 +1827,13 @@ export function Session() {
           <box flexGrow={1} minHeight={0} paddingBottom={1} paddingLeft={2} paddingRight={1} gap={1}>
             <Show when={session()}>
               <scrollbox
-                ref={(r) => (scroll = r)}
+                ref={(r) => {
+                  scroll = r
+                  r.onLifecyclePass = prepareViewport
+                }}
                 onMouseDown={(evt: MouseEvent) => {
                   copyingSelection = isMouseButton(evt, MouseButton.RIGHT) && Boolean(renderer.getSelection()?.getSelectedText())
                 }}
-                // #212：由原生 renderAfter 在布局后跟随增长，无需 part 长度信号。
-                renderAfter={syncSessionViewportStuckToBottom}
-                // 裁剪与粘底跟随独立，布局后仍同步原有跟随信号。
                 viewportCulling={viewportCulling()}
                 viewportOptions={{
                   // 视口大小由外层分配，避免流式输出时为推算视口宽度重复测量历史正文。
@@ -1864,8 +1861,6 @@ export function Session() {
                 }}
                 stickyScroll={true}
                 stickyStart="bottom"
-                // [0628] 布局前保持可见内容：前方几何变化（挂载/壳化/换行重排）
-                // 不再事后补偿，分帧重测的中间帧也不推走正在阅读的消息。
                 preserveVisibleContent={true}
                 // [0628] 一行贴底容差：终端舍入/滚动条半格绘制下最新行看似脱节时
                 // 仍跟随增长；普通一行上滚保持阅读位置不被吞。
@@ -1961,7 +1956,7 @@ export function Session() {
                             />
                           )}
                         </Match>
-                        <Match when={message.role === "assistant" && message}>
+                        <Match when={message.role === "assistant" && (message.error || bodyReady(message.id)) && message}>
                           {(assistant) => (
                             <AssistantMessage
                               index={index()}
@@ -2060,6 +2055,74 @@ export function Session() {
   )
 }
 
+// 屏外只保留已排版文字和固定间距。节点释放后随之回收，不保留原生缓冲区。
+const measured = Symbol("markdown-layout")
+const selectionSource = Symbol("selection-text")
+type MeasuredPart = Renderable & { [measured]?: WrapLayout; [selectionSource]?: string }
+type MessageLayout = WrapLayout | { fixed: number; prompt: string }
+type MeasureRows = (text: string, width: number) => number
+
+function messageLayout(root: Renderable, message: UserMessage | AssistantMessage, parts: Part[]): MessageLayout | undefined {
+  const height = root.getLayoutNode().getComputedHeight()
+  if (message.role === "user") {
+    const part = parts[0]
+    return parts.length === 1 && part?.type === "text" ? promptLayout(root.getChildren(), height, part.text) : undefined
+  }
+  if (!message.time.completed || message.error) return undefined
+  if (parts.some((part) => part.type === "text"
+    ? !withinMarkdownBudget(part.text)
+    : part.type === "tool" || part.type === "reasoning")) return undefined
+  return assistantLayout(root.getChildren().flatMap((box) => box.getChildren()), height)
+}
+
+function promptLayout(items: Renderable[], height: number, source: string) {
+  const visible = items.filter((item) => item.getLayoutNode().getComputedHeight() > 0)
+  const clip = visible[0]
+  const body = clip?.getChildren()[0]
+  if (!(body instanceof TextRenderable) || source !== body.plainText) return undefined
+  // 硬换行已超过折叠阈值时，裁剪框高度固定，只有提示会换行。
+  const folded = needsPreview(body.lineCount) && clip.getLayoutNode().getComputedHeight() < body.lineCount
+  const text = folded ? visible[1] : body
+  if (visible.length !== (folded ? 2 : 1) || !(text instanceof TextRenderable)) return undefined
+  return { fixed: height - text.getLayoutNode().getComputedHeight(), prompt: text.plainText }
+}
+
+function assistantLayout(items: MeasuredPart[], height: number): WrapLayout | undefined {
+  const runs: WrapLayout["runs"] = []
+  let fixed = height
+  for (const item of items) {
+    fixed -= item.getLayoutNode().getComputedHeight()
+    if (item instanceof TextRenderable) {
+      if (item.wrapMode !== "word") return undefined
+      runs.push([0, item.plainText])
+      continue
+    }
+    const part = item instanceof MarkdownRenderable ? markdownLayout(item) : item[measured]
+    if (!part) return undefined
+    fixed += part.fixed
+    runs.push(...part.runs)
+  }
+  return { fixed, runs }
+}
+
+function reflow(layout: MessageLayout, width: number, rows: MeasureRows, renderer: RenderContext) {
+  if ("prompt" in layout) {
+    const lines = rows(layout.prompt, width + 1)
+    return needsPreview(lines) ? undefined : layout.fixed + lines
+  }
+  if (layout.runs.some(([indent]) => indent >= width)) return undefined
+  return layout.runs.reduce((height, [indent, content, fit]) => {
+    const columns = width - indent
+    if (typeof content !== "string") return height + tableRows(renderer, content, columns)
+    return height + (fit && columns >= fit.columns ? fit.height : rows(content, columns))
+  }, layout.fixed)
+}
+
+// 用户卡片少一列左内距。跨过折叠阈值后让卡片计算提示行和展开状态。
+function needsPreview(lines: number) {
+  return lines > 17
+}
+
 function UserMessage(props: {
   message: UserMessage
   parts: Part[]
@@ -2096,20 +2159,17 @@ function UserMessage(props: {
 
   const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
 
-  // [0624] 渲染窗口视图：无记录时默认挂载/auto（初始加载等价旧行为）；pin 覆盖释放决定，
-  // 保证导航目标与选区穿越区间在滚动同帧完成挂载，而不是下一帧才补齐。
-  const view = createMemo(() => ctx.messageView(props.message.id))
-  const mounted = createMemo(() => (view()?.mounted ?? true) || ctx.pinnedMessages().has(props.message.id))
-  // 驻留时保持 auto 跟随流式/异步高度；只有已释放的根才使用冻结的实测高度。
-  const fixedHeight = createMemo(() => (mounted() ? ("auto" as const) : (view()?.height ?? "auto")))
+  const fixedHeight = () => messageHeight(ctx.messageView(props.message.id))
+  const mounted = () => fixedHeight() === "auto"
   // 内容 owner 已销毁时正文仍可能被 durable Part 更新：标脏交给 Session 统一重测
   // 这一条的真实高度，其余根的冻结几何不动。Sync store 用 reconcile 原位合并，Part
-  // 对象与数组引用都不变，因此监听影响行高的属性级内容签名（文本正文 + 附件行数）。
-  const contentVersion = createMemo(() => [content(), files().length] as const)
+  // 对象与数组引用都不变，折叠内容、附件及排队提示都可能影响行高。
+  const contentVersion = createMemo(() => [content(), files().length, queued()] as const)
   const renderer = useRenderer()
   const [expanded, setExpanded] = useInteraction(() => `user:${props.message.id}`)
-  // 用户正文比共用消息宽度少一列左内距，按实际换行计数。
-  const foldable = createMemo(() => mounted() && withToolRows(ctx.width + 1, renderer.widthMethod, (rows) => rows(content())) > 17)
+  const foldable = createMemo(() => mounted() && withToolRows(ctx.width + 1, renderer.widthMethod,
+    (rows) => needsPreview(rows(content())),
+  ))
   const previewHeight = () => foldable() && !expanded() ? 15 : undefined
   const hint = () => expanded() ? "Click to collapse" : "Click to expand"
   createEffect(
@@ -2132,6 +2192,17 @@ function UserMessage(props: {
           borderColor={color()}
           customBorderChars={SplitBorder.customBorderChars}
           marginTop={props.index === 0 ? 0 : 1}
+          onMouseOver={() => {
+            setHover(true)
+          }}
+          onMouseOut={() => {
+            setHover(false)
+          }}
+          paddingTop={1}
+          paddingBottom={1}
+          paddingLeft={2}
+          backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
+          flexShrink={0}
           height={fixedHeight()}
           onMouseUp={(evt: MouseEvent) => {
             if (renderer.getSelection()?.getSelectedText()) return
@@ -2139,30 +2210,15 @@ function UserMessage(props: {
             if (isMouseButton(evt, MouseButton.LEFT) && foldable()) setExpanded((value) => !value)
           }}
         >
-          <box
-            onMouseOver={() => {
-              setHover(true)
-            }}
-            onMouseOut={() => {
-              setHover(false)
-            }}
-            paddingTop={1}
-            paddingBottom={1}
-            paddingLeft={2}
-            backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
-            flexShrink={0}
-          >
-            <Show when={mounted()}>
-              <box maxHeight={previewHeight()} overflow="hidden">
-                <text flexShrink={0} fg={theme.text}>{content()}</text>
-              </box>
-              <Show when={foldable()}>
-                <text marginTop={1} fg={theme.textMuted}>{hint()}</text>
-              </Show>
+          <Show when={mounted()}>
+            <box maxHeight={previewHeight()} overflow="hidden">
+              <text flexShrink={0} fg={theme.text}>{content()}</text>
+            </box>
+            <Show when={foldable()}>
+              <text marginTop={1} fg={theme.textMuted}>{hint()}</text>
             </Show>
-            <Show when={mounted() && goal()}>
+            <Show when={goal()}>
               {(item) => (
-                // #520：gap={1} 是两个独立 badge 之间的可见列，不依赖文本尾部空格碰巧分隔。
                 <box flexDirection="row" paddingTop={1} gap={1}>
                   {/* GOAL badge 与左边框共享 Agent 身份色；mode badge 保持中性，不能伪造新角色。 */}
                   <text fg={theme.text}>
@@ -2176,7 +2232,7 @@ function UserMessage(props: {
                 </box>
               )}
             </Show>
-            <Show when={mounted() && files().length}>
+            <Show when={files().length}>
               <box flexDirection="row" paddingBottom={metadataVisible() ? 1 : 0} paddingTop={1} gap={1} flexWrap="wrap">
                 <For each={files()}>
                   {(file) => {
@@ -2194,9 +2250,9 @@ function UserMessage(props: {
               </box>
             </Show>
             <Show
-              when={mounted() && queued()}
+              when={queued()}
               fallback={
-                <Show when={mounted() && ctx.showTimestamps()}>
+                <Show when={ctx.showTimestamps()}>
                   <text fg={theme.textMuted}>
                     <span style={{ fg: theme.textMuted }}>
                       {Locale.todayTimeOrDateTime(props.message.time.created)}
@@ -2209,7 +2265,7 @@ function UserMessage(props: {
                 <span style={{ bg: color(), fg: queuedFg(), bold: true }}> QUEUED </span>
               </text>
             </Show>
-          </box>
+          </Show>
         </box>
       </Show>
       <Show when={compaction()}>
@@ -2266,6 +2322,67 @@ const ToolPartTopMargin = createContext<() => boolean | undefined>(() => undefin
 
 function AssistantMessage(props: { index: number; message: AssistantMessage; parts: Part[]; last: boolean; onRightClick: () => void }) {
   const ctx = use()
+  const { theme } = useTheme()
+  const fixedHeight = () => messageHeight(ctx.messageView(props.message.id))
+  const mounted = () => fixedHeight() === "auto"
+  // 任务由消息持有，只把展示文字的变化传给高度签名。
+  const tasks = createMemo(mapArray(
+    () => props.parts.filter((part): part is ToolPart =>
+      part.type === "tool" && part.tool === "task" && toolVisible(part, ctx.showDetails()),
+    ),
+    (part) => createTaskView(part, ctx.sync),
+  ))
+  const contentVersion = createMemo(
+    () =>
+      [
+        ...tasks().map((task) => task.content()),
+        props.message.time.completed,
+        props.message.finish,
+        props.message.error?.name,
+        ...props.parts.map((part) => {
+          if (part.type === "text" || part.type === "reasoning") return part.text
+          if (part.type === "tool")
+            return [
+              part.state.status,
+              "output" in part.state ? part.state.output : undefined,
+              "title" in part.state ? part.state.title : undefined,
+              "error" in part.state ? part.state.error : undefined,
+              // Shell 进度只改变 metadata.output，状态不变时也会影响行高。
+              "metadata" in part.state ? part.state.metadata?.output : undefined,
+            ]
+          return part.type
+        }),
+      ] as const,
+  )
+  createEffect(
+    on(
+      contentVersion,
+      () => {
+        ctx.markMessageDirty(props.message.id)
+      },
+      { defer: true },
+    ),
+  )
+
+  // 外部间距留在消息线之外；内部 part 空行仍在同一个根内，不能逐 part 分别画消息边框。
+  // 保留直接子节点 ID 与冻结高度，正文释放和导航继续沿用现有 owner。
+  return (
+    <box id={props.message.id} flexShrink={0} border={["left"]} customBorderChars={SplitBorder.customBorderChars}
+      onMouseUp={(evt: MouseEvent) => {
+        if (isMouseButton(evt, MouseButton.RIGHT)) props.onRightClick()
+      }}
+      borderColor={theme.backgroundElement} marginTop={props.index === 0 ? 0 : 1} height={fixedHeight()}>
+      <Show when={mounted()}>
+        <TaskViews.Provider value={tasks}>
+          <AssistantContent message={props.message} parts={props.parts} />
+        </TaskViews.Provider>
+      </Show>
+    </box>
+  )
+}
+
+function AssistantContent(props: { message: AssistantMessage; parts: Part[] }) {
+  const ctx = use()
   const local = useLocal()
   const { theme } = useTheme()
   const sync = useSync()
@@ -2315,24 +2432,19 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
     // final() 已保证 completed 存在；此处仅做口径统一，不重算起点
     return assistantTurnDuration(messages(), props.message)
   })
+  const request = createMemo(() => ctx.requestUsage().get(props.message.parentID))
   const turnUsage = createMemo(() => {
     if (!footerVisible()) return ""
     // 多个助手共享同一请求的权威累计，历史分页和其他请求的更新不改变其统计口径。
-    const turnRequest = ctx.requestUsage().get(props.message.parentID)
+    const turnRequest = request()
     if (!turnRequest) return ""
     // 失败不退回不完整窗口；状态文本保留可见性，避免把缺证据伪装成零费用。
     if (turnRequest.error) return "usage unavailable"
     const usage = turnRequest()
     if (!usage) return turnRequest.loading ? "usage pending" : "usage unavailable"
-    // SDK允许特殊数值的wire字符串，不能把它们当成已确认的数字相加。
-    if (typeof usage.tokens.input !== "number" || typeof usage.tokens.output !== "number" || typeof usage.tokens.reasoning !== "number" || typeof usage.cost !== "number" || typeof usage.tokens.cache.read !== "number" || typeof usage.tokens.cache.write !== "number") return "usage unavailable"
-    // 先取本次用户请求已确认的累计，再补尚未报告用量的估算；费用只取原来记录的真实费用。
-    const value = sync.session.accounting(props.message.sessionID, undefined, props.message.parentID, {
-      input: usage.tokens.input + usage.tokens.cache.read + usage.tokens.cache.write,
-      inputPure: usage.tokens.input,
-      output: usage.tokens.output + usage.tokens.reasoning,
-      cost: usage.cost,
-    }).request
+    const totals = requestTotals(usage)
+    if (!totals) return "usage unavailable"
+    const value = sync.session.accounting(props.message.sessionID, undefined, props.message.parentID, totals).request
     // 上传统一显示非命中输入；压缩额外在括号内展示本次总输入。
     return formatUsageStats({ input: value.totalInputPure, output: value.totalOutput, cost: value.cost },
       props.message.summary ? value.totalInput : undefined)
@@ -2341,59 +2453,8 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
   const childShortcut = useCommandShortcut("session.child.first")
   const backgroundShortcut = useCommandShortcut("session.background")
 
-  // [0624] 与 UserMessage 同一份渲染窗口视图：根保留 id/边框/实测高度，正文 owner 按
-  // 驻留窗口与 pin 决定存亡；pin 覆盖释放，保证导航目标在滚动同帧挂载。
-  const view = createMemo(() => ctx.messageView(props.message.id))
-  const mounted = createMemo(() => (view()?.mounted ?? true) || ctx.pinnedMessages().has(props.message.id))
-  // 驻留时 auto 跟随流式高度；只有已释放的根使用冻结的实测高度。
-  const fixedHeight = createMemo(() => (mounted() ? ("auto" as const) : (view()?.height ?? "auto")))
-  // 已释放后收到 durable Part 更新 → 标脏，由 Session 统一重测这一条的真实高度。
-  // Sync store 用 reconcile 原位合并，Part/Message 对象身份不变，因此监听影响行高的
-  // 属性级内容签名：text/reasoning 正文、tool 的 status/output/title/error，以及
-  // Message 级 footer/error 的可见性来源。文件徽标等只影响同行内容的字段不改变行数，
-  // 不在签名内；遗漏字段的代价是重建时读到新数据但冻结高度保持旧值，属已知边界。
-  const contentVersion = createMemo(
-    () =>
-      [
-        props.message.time.completed,
-        props.message.finish,
-        props.message.error?.name,
-        ...props.parts.map((part) => {
-          if (part.type === "text" || part.type === "reasoning") return part.text
-          if (part.type === "tool")
-            return [
-              part.state.status,
-              "output" in part.state ? part.state.output : undefined,
-              "title" in part.state ? part.state.title : undefined,
-              "error" in part.state ? part.state.error : undefined,
-              // [0625] Shell 等工具的流式 progress 经 metadata.output 落地，状态字段不变；
-              // 壳化后缺这个签名会让冻结高度与 scrollbar 落后于持续增长的真实正文。
-              // pending 的 schema 没有 metadata 字段，in 守卫是类型与行为的双重边界。
-              "metadata" in part.state ? part.state.metadata?.output : undefined,
-            ]
-          return part.type
-        }),
-      ] as const,
-  )
-  createEffect(
-    on(
-      contentVersion,
-      () => {
-        ctx.markMessageDirty(props.message.id)
-      },
-      { defer: true },
-    ),
-  )
-
-  // 外部间距留在消息线之外；内部 part 空行仍在同一个根内，不能逐 part 分别画消息边框。
-  // 保留直接子节点 ID 与冻结高度，正文释放和导航继续沿用现有 owner。
   return (
-    <box id={props.message.id} flexShrink={0} border={["left"]} customBorderChars={SplitBorder.customBorderChars}
-      onMouseUp={(evt: MouseEvent) => {
-        if (isMouseButton(evt, MouseButton.RIGHT)) props.onRightClick()
-      }}
-      borderColor={theme.backgroundElement} marginTop={props.index === 0 ? 0 : 1} height={fixedHeight()}>
-      <Show when={mounted()}>
+    <>
       <For each={renderItemKeys()}>
         {(key, index) => {
           // For保留primitive key对应的root，普通正文delta不重挂run。
@@ -2417,8 +2478,7 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
           )
         }}
       </For>
-      </Show>
-      <Show when={mounted() && props.parts.some((x) => x.type === "tool" && x.tool === "task")}>
+      <Show when={props.parts.some((x) => x.type === "tool" && x.tool === "task")}>
         <box paddingTop={1} paddingLeft={3}>
           <text fg={theme.text}>
             {childShortcut()}
@@ -2442,7 +2502,7 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
           </text>
         </box>
       </Show>
-      <Show when={mounted() && props.message.error && props.message.error.name !== "MessageAbortedError"}>
+      <Show when={props.message.error && props.message.error.name !== "MessageAbortedError"}>
         <box
           ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
           border={["left"]}
@@ -2458,7 +2518,7 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
         </box>
       </Show>
       <Switch>
-        <Match when={mounted() && footerVisible()}>
+        <Match when={footerVisible()}>
           <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
             <text marginTop={1}>
               <span
@@ -2485,7 +2545,7 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
           </box>
         </Match>
       </Switch>
-    </box>
+    </>
   )
 }
 
@@ -2504,21 +2564,7 @@ function normalizeReasoning(text: string) {
 }
 
 function reasoningRowsTotal(content: string[], width: number, widthMethod: WidthMethod) {
-  const buffer = TextBuffer.create(widthMethod)
-  const view = TextBufferView.create(buffer)
-  try {
-    view.setWrapWidth(Math.max(width, 1))
-    view.setWrapMode("word")
-    // 按真实终端宽度与宽字算法测量，每个Part的高亮chunk先拼回完整可见文本。
-    return content.reduce((total, text) => {
-      buffer.setText(text)
-      return total + view.getVirtualLineCount()
-    }, 0)
-  } finally {
-    // view借用buffer，先释放view，流式重算不得积累native句柄。
-    view.destroy()
-    buffer.destroy()
-  }
+  return withToolRows(width, widthMethod, (rows) => content.reduce((total, text) => total + rows(text), 0))
 }
 
 export function ReasoningRun(props: { parts: ReasoningPart[]; topMargin?: boolean }) {
@@ -2638,44 +2684,83 @@ function ReasoningHeader(props: {
   )
 }
 
+// 让 OpenTUI 合并同一行的列表标记、表格和富文本，复制结果与终端显示一致。
+function selectContent(body: Renderable) {
+  body.updateFromLayout()
+  const full = new Selection(body, { x: body.x, y: body.y - 1 }, { x: body.x + body.width, y: body.y + body.height })
+  const stack = [body]
+  for (let node = stack.pop(); node; node = stack.pop()) {
+    node.updateFromLayout()
+    if (node.selectable) {
+      full.touchedRenderables.push(node)
+      if (node.onSelectionChanged(full)) full.selectedRenderables.push(node)
+    }
+    stack.push(...node.getChildren())
+  }
+  return full
+}
+
 function TextPart(props: { last: boolean; part: TextPart; message: AssistantMessage; topMargin?: boolean }) {
   const ctx = use()
   const { theme, syntax } = useTheme()
-  const rich = richMarkdown(
-    useRenderer(),
-    () => theme.markdownText,
-  )
-  // #135：assistant 未完成则流式渲染
-  const streaming = createMemo(() => !props.message.time?.completed)
-  // [local-smark] 渲染熔断：超预算内容在构造 parser-backed Markdown 前降级纯文本；
-  // streaming 与完成态共用同一确定性判定，分类不依赖完成状态，避免同一内容在流式中改变投影。
+  const renderer = useRenderer()
+  const rich = richMarkdown(renderer, () => theme.markdownText, () => ctx.width)
   const content = createMemo(() => props.part.text.trim())
-  // 超预算内容改走纯 text renderable：32KiB/1000 行由 text-budget 模块固定，
-  // per-Part 判定与完成态无关（streaming 与 settled 共用同一分类）。
-  const overBudget = createMemo(() => !withinMarkdownBudget(content()))
+  const options = {
+    get syntaxStyle() { return syntax() },
+    markdown: rich.syntax,
+    renderNode: rich.renderNode,
+    internalBlockMode: "top-level" as const,
+    tableOptions: { style: "grid" as const },
+    get conceal() { return ctx.conceal() },
+    get fg() { return theme.markdownText },
+    get bg() { return theme.background },
+    // 同一批更新中要先提交最后一段内容，再结束流式 Markdown 解析。
+    get content() { return content() },
+    get streaming() { return !props.message.time.completed },
+  }
+
+  // 用显示正文的同一种排版和列宽逐条测量，及时归还原生文本缓冲区。
+  function measure() {
+    const node = new MarkdownRenderable(renderer, { ...options, content: "" })
+    try {
+      // 与 JSX 一样先解码 HTML 实体，保证排版与跨屏复制都只解码一次。
+      setProp(node, "content", content())
+      const layout = node.getLayoutNode()
+      layout.calculateLayout(ctx.width)
+      const height = layout.getComputedHeight()
+      if (ctx.messageView(props.message.id) !== "selection") {
+        const wrap = markdownLayout(node)
+        return <box height={height} ref={(box: MeasuredPart) => { box[measured] = wrap }} />
+      }
+
+      const text = selectContent(node).getSelectedText()
+      return <text height={height} wrapMode="none" ref={(el: TextRenderable & MeasuredPart) => {
+        el.content = text
+        el[selectionSource] = node.content
+      }} />
+    } finally {
+      node.destroyRecursively()
+    }
+  }
+
   return (
     <Show when={content()}>
-      <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3} marginTop={props.topMargin ? 1 : 0} flexShrink={0}>
-        <Show
-          when={overBudget()}
-          fallback={
-            <markdown
-              syntaxStyle={syntax()}
-              markdown={rich.syntax}
-              renderNode={rich.renderNode}
-              content={content()}
-              streaming={streaming()}
-              internalBlockMode="top-level"
-              tableOptions={{ style: "grid" }}
-              conceal={ctx.conceal()}
-              fg={theme.markdownText}
-              bg={theme.background}
-            />
-          }
-        >
-          {/* 超预算纯文本投影：构造前分类，非 parser 失败 fallback。 */}
-          <text fg={theme.markdownText}>{content()}</text>
-        </Show>
+      <box
+        ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+        paddingLeft={3}
+        marginTop={props.topMargin ? 1 : 0}
+        flexShrink={0}
+      >
+        <Switch fallback={<markdown {...options} />}>
+          {/* 超过正文预算时，测量和显示都直接走纯文本。 */}
+          <Match when={!withinMarkdownBudget(content())}>
+            <text fg={theme.markdownText}>{content()}</text>
+          </Match>
+          <Match when={ctx.messageView(props.message.id) !== "auto"}>
+            {measure()}
+          </Match>
+        </Switch>
       </box>
     </Show>
   )
@@ -2683,26 +2768,26 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
 
 // Pending messages moved to individual tool pending functions
 
+function toolMetadata(part: ToolPart) {
+  return part.state.status === "pending" ? {} : { ...part.state.metadata, ...toolDisplayMetadata(part.state) }
+}
+
+function toolVisible(part: ToolPart, showDetails: boolean) {
+  if (stringValue(part.metadata?.executeParent) !== undefined) return false
+  return isVisibleAssistantPart(part, { showDetails, showThinking: true })
+}
+
+
 function ToolPart(props: { last: boolean; part: ToolPart; message: AssistantMessage }) {
   const ctx = use()
   const display = createMemo(() => toolDisplay(props.part.tool))
 
-  // Hide tool if showDetails is false and tool completed successfully
-  const shouldHide = createMemo(() => {
-    // 子调用由父 execute 列表呈现；独立记录继续供归因和审计读取。
-    if (typeof props.part.metadata?.executeParent === "string") return true
-    // #185：与 isVisibleAssistantPart 同口径（详情关+completed 隐藏）
-    if (ctx.showDetails()) return false
-    return !isVisibleAssistantPart(
-      { type: "tool", tool: props.part.tool, state: props.part.state },
-      { showDetails: ctx.showDetails(), showThinking: true },
-    )
-  })
+  const shouldHide = createMemo(() => !toolVisible(props.part, ctx.showDetails()))
 
   const toolprops = {
     get metadata() {
       // V2结果在structured，历史V1仍在metadata；共用展示入口而不改变持久化信封。
-      return props.part.state.status === "pending" ? {} : { ...props.part.state.metadata, ...toolDisplayMetadata(props.part.state) }
+      return toolMetadata(props.part)
     },
     get input() {
       return props.part.state.input ?? {}
@@ -3185,7 +3270,7 @@ function InlineTool(props: {
   const { navigate } = useRoute()
   const review = useContext(ToolAutoReview)
   const [hover, setHover] = createSignal(false)
-  const [errorExpanded, setErrorExpanded] = createSignal(false)
+  const [errorExpanded, setErrorExpanded] = useInteraction(() => `error:${props.part.id}`)
 
   const permission = createMemo(() => {
     const callID = sync.data.permission[ctx.sessionID]?.at(0)?.tool?.callID
@@ -3285,8 +3370,9 @@ export function InlineToolRow(props: {
         // 旧版多行分隔一旦成立就保留；在 Yoga 前改几何，避免 renderBefore 信号导致下一帧跳动。
         let margin = 0
         setPreLayoutSiblingMargin(el, (previous) => {
-          if (props.separate || el.height > 1 ||
-            (previous instanceof BoxRenderable && (previous.height > 1 || alwaysSeparate.has(previous)))) margin = 1
+          const separated = previous instanceof BoxRenderable &&
+            (previous.getLayoutNode().getComputedHeight() > 1 || alwaysSeparate.has(previous))
+          if (props.separate || el.getLayoutNode().getComputedHeight() > 1 || separated) margin = 1
           // 首个可见工具必须覆盖自分隔；连续工具才采用各自真实行高和前驱行高。
           const explicit = topMargin()
           return explicit === undefined ? margin : explicit ? 1 : 0
@@ -3825,33 +3911,39 @@ function WebSearch(props: ToolProps) {
   )
 }
 
-function Task(props: ToolProps) {
-  const { theme } = useTheme()
-  const { navigate } = useRoute()
-  const sync = useSync()
-  const dialog = useDialog()
+const TaskViews = createContext<() => ReturnType<typeof createTaskView>[]>()
 
-  // [0625] 可见 Task 卡片持有子会话正文使用权；卡片销毁即释放，正文不再长期驻留。
-  // 子 Session ID 在工具执行后才写入 metadata（pending 阶段不存在），acquisition 必须
-  // 跟随 metadata 响应式出现而不是只在 mount 取样一次；ID 变化先释放旧消费者。
-  // 同步触发交给 acquireParts 内部的 fullSynced 去重，与 message[].length 无关。
+function createTaskView(part: ToolPart, sync: ReturnType<typeof useSync>) {
+  const metadata = createMemo(() => toolMetadata(part))
+  const sessionID = createMemo(() => stringValue(metadata().sessionId))
+  const status = createMemo(() => sync.data.session_status[sessionID() ?? ""])
+  const count = createMemo(() => sync.session.taskToolCount(sessionID() ?? ""))
+  const busy = createMemo(() => {
+    const value = status()
+    return value !== undefined && value.type !== "idle"
+  })
+
+  const messages = createMemo(() => sync.data.message[sessionID() ?? ""] ?? [])
+  const settled = createMemo(() => messages().every((item) => item.role === "user" || item.time.completed !== undefined))
+
+  // 租约随任务存活。改宽、收起屏外正文时仍需接收进度，完成后只保留计数。
   createEffect(() => {
-    const child = stringValue(props.metadata.sessionId)
-    if (!child) return
+    const child = sessionID()
+    if (!child || (part.state.status === "error" && !busy())) return
+    const done = part.state.status === "completed" && !busy() && settled()
+    if (done && count() !== undefined) return
     let release: (() => void) | undefined
     let released = false
-    void sync.session
-      .acquireParts(child)
+    void sync.session.acquireParts(child)
       .then((handle) => {
-        if (released) {
+        if (released || done) {
           handle.release()
           return
         }
         release = handle.release
       })
-      .catch(() => {
-        // [0625] 子 Session 删除竞态或守护进程失败：计数已在 acquireParts 内回滚，
-        // 卡片没有正文可展示时保持现状，不重试不合成。
+      .catch((error) => {
+        if (!released) console.error("Failed to load task details", errorMessage(error))
       })
     onCleanup(() => {
       released = true
@@ -3859,29 +3951,18 @@ function Task(props: ToolProps) {
     })
   })
 
-  const sessionID = createMemo(() => stringValue(props.metadata.sessionId))
-  const messages = createMemo(() => sync.data.message[sessionID() ?? ""] ?? [])
-
   const tools = createMemo(() => {
-    return messages().flatMap((msg) =>
-      (sync.data.part[msg.id] ?? [])
-        .filter((part): part is ToolPart => part.type === "tool")
-        .map((part) => ({ tool: part.tool, state: part.state })),
-    )
+    if (count() !== undefined) return []
+    return messages().flatMap((msg) => (sync.data.part[msg.id] ?? []).filter((part) => part.type === "tool"))
   })
 
-  const current = createMemo(() =>
-    tools().findLast((x) => (x.state.status === "running" || x.state.status === "completed") && x.state.title),
-  )
-
-  const status = createMemo(() => sync.data.session_status[sessionID() ?? ""])
-  const isRunning = createMemo(() => {
-    const value = status()
-    return (
-      props.part.state.status === "running" ||
-      (props.metadata.background === true && value !== undefined && value.type !== "idle")
-    )
+  const current = createMemo(() => {
+    const tool = tools().findLast((item) => "title" in item.state && item.state.title)
+    if (!tool || !("title" in tool.state)) return undefined
+    return `${Locale.titlecase(tool.tool)} ${tool.state.title}`
   })
+
+  const isRunning = createMemo(() => part.state.status === "running" || (metadata().background === true && busy()))
   const retry = createMemo(() => {
     const value = status()
     if (value?.type !== "retry") return
@@ -3896,56 +3977,58 @@ function Task(props: ToolProps) {
   })
 
   const content = createMemo(() => {
-    const description = stringValue(props.input.description)
+    const description = stringValue(part.state.input.description)
     if (!description) return ""
-    let content = [
-      formatSubagentTitle(
-        Locale.titlecase(stringValue(props.input.subagent_type) ?? "General"),
-        description,
-        props.metadata.background === true,
-      ),
-    ]
-
-    const retrying = retry()
-    if (isRunning() && retrying) {
-      content.push(`↳ ${formatSubagentRetry(retrying.attempt, Locale.truncate(retrying.message, 80))}`)
-    } else if (isRunning() && tools().length > 0) {
-      if (current()) {
-        const state = current()!.state
-        const title = state.status === "running" || state.status === "completed" ? state.title : undefined
-        content.push(`↳ ${Locale.titlecase(current()!.tool)} ${title}`)
-      } else content.push(`↳ ${formatSubagentToolcalls(tools().length)}`)
+    const title = formatSubagentTitle(
+      Locale.titlecase(stringValue(part.state.input.subagent_type) ?? "General"),
+      description,
+      metadata().background === true,
+    )
+    if (!isRunning()) {
+      if (part.state.status !== "completed") return title
+      const total = count() ?? tools().length
+      return `${title}\n↳ ${formatCompletedSubagentDetail(total, Locale.duration(duration()))}`
     }
-
-    if (!isRunning() && props.part.state.status === "completed") {
-      content.push(`↳ ${formatCompletedSubagentDetail(tools().length, Locale.duration(duration()))}`)
-    }
-
-    return content.join("\n")
+    const status = retry()
+    if (status) return `${title}\n↳ ${formatSubagentRetry(status.attempt, Locale.truncate(status.message, 80))}`
+    if (!tools().length) return title
+    return `${title}\n↳ ${current() ?? formatSubagentToolcalls(tools().length)}`
   })
+  return { id: part.id, content, isRunning, sessionID, retry }
+}
 
+function Task(props: ToolProps) {
+  const { theme } = useTheme()
+  const { navigate } = useRoute()
+  const sync = useSync()
+  const dialog = useDialog()
+  const tasks = useContext(TaskViews)
+  const task = () => tasks?.().find((item) => item.id === props.part.id)
   return (
-    <InlineTool
-      icon={props.part.state.status === "completed" ? "✓" : "│"}
-      color={retry() ? theme.error : undefined}
-      spinner={isRunning()}
-      complete={stringValue(props.input.description)}
-      pending="Delegating…"
-      part={props.part}
-      onClick={() => {
-        if (sessionID()) {
-          // #213：Task metadata 在子会话创建时即写入，但其消息可能尚未到达
-          // #213：先前的 prefetch 可能标记子会话为已同步而实际为空；显式导航时强制刷新
-          // #213：点击 task 始终打开实时 agent 视图，而非可能为空的缓存快照
-          void sync.session.sync(sessionID()!, { force: true })
-          navigate({ type: "session", sessionID: sessionID()! })
-        }
-        const status = retry()
-        if (status) void DialogAlert.show(dialog, "Retry Error", status.message)
-      }}
-    >
-      {content()}
-    </InlineTool>
+    <Show when={task()}>
+      {(view) => (
+        <InlineTool
+          icon={props.part.state.status === "completed" ? "✓" : "│"}
+          color={view().retry() ? theme.error : undefined}
+          spinner={view().isRunning()}
+          complete={stringValue(props.input.description)}
+          pending="Delegating…"
+          part={props.part}
+          onClick={() => {
+            const child = view().sessionID()
+            if (child) {
+              // 任务创建时的预取可能为空，显式打开时刷新完整会话。
+              void sync.session.sync(child, { force: true })
+              navigate({ type: "session", sessionID: child })
+            }
+            const status = view().retry()
+            if (status) void DialogAlert.show(dialog, "Retry Error", status.message)
+          }}
+        >
+          {view().content()}
+        </InlineTool>
+      )}
+    </Show>
   )
 }
 
