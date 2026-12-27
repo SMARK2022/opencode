@@ -1,6 +1,8 @@
 {
   "$schema": "https://json.schemastore.org/tsconfig",
   "compilerOptions": {
+    "incremental": true,
+    "tsBuildInfoFile": "./node_modules/.cache/tsgo.tsbuildinfo",
     "target": "ESNext",
     "module": "ESNext",
     "skipLibCheck": true,
