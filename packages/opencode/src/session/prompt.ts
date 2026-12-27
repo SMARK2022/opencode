@@ -186,14 +186,14 @@ function sanitizeDecideMessages(messages: SessionV1.WithParts[]) {
 
 function adoptUserVariant(user: SessionV1.User, source: SessionV1.Info | undefined) {
   if (!source || source.role !== "user") return user
-  if (source.model.variant !== "persistent" && user.model.variant !== "persistent") return user
+  if (![source, user].some(message => message.model.variant?.includes("persistent"))) return user
   if (source.id === user.goalTurnID && source.model.variant === user.model.variant &&
     source.model.modelID === user.model.modelID && source.model.providerID === user.model.providerID) return user
   return { ...user, model: source.model, goalTurnID: source.id }
 }
 
 function goalVariant(variant?: string) {
-  return variant === "persistent" ? variant : undefined
+  return variant?.includes("persistent") ? variant : undefined
 }
 
 function minimumDecideMessages(messages: SessionV1.WithParts[], limit: number, handoff?: number) {
@@ -2417,7 +2417,7 @@ const layer = Layer.effect(
             const contextReminders = env.updates.map(update => update.astra ? update.message.text : reminderMessage(update.message.text).content)
             const handoff = (() => {
               if (!decide || !lastUser.goalTurnID || !astra) return undefined
-              if (user.model.variant !== "persistent" && lastUser.model.variant !== "persistent") return undefined
+              if (![user, lastUser].some(message => message.model.variant?.includes("persistent"))) return undefined
               const marker = msgs.findLastIndex(m => m.parts.some(part => part.type === "compaction"))
               if (marker < 0) return undefined
               if (lastUser === user && !currentUserMessage.parts.some(part => part.type === "text" && part.metadata?.compaction_continue)) return undefined

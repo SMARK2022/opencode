@@ -842,8 +842,8 @@ export function isAstra(model: unknown) {
 }
 
 export function isPersistent(model: unknown, variant?: string) {
-  return variant === "persistent" && isAstra(model) && isRecord(model) && isRecord(model.variants) &&
-    isRecord(model.variants.persistent) && model.variants.persistent.reasoningEffort === "disabled"
+  return !!variant?.includes("persistent") && isAstra(model) && isRecord(model) && isRecord(model.variants) &&
+    isRecord(model.variants[variant]) && model.variants[variant].reasoningEffort === "disabled"
 }
 
 export function inheritedVariant(model: unknown, variant?: string) {

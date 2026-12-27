@@ -390,7 +390,7 @@ export const TaskTool = Tool.define(
           .prompt({
             sessionID: ctx.sessionID,
             agent: currentParent.agent ?? ctx.agent,
-            variant: variant === "persistent" || currentParent.model?.variant === "persistent"
+            variant: variant?.includes("persistent") || currentParent.model?.variant?.includes("persistent")
               ? currentParent.model?.variant : variant,
             parts: [
               {
