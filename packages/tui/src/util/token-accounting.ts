@@ -66,6 +66,7 @@ export type TokenAccounting = {
 type Msg = {
   id: string
   role: string
+  modelID?: string
   parentID?: string
   cost?: number
   tokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } }
@@ -193,7 +194,8 @@ export function measureMessage(message: Msg, allParts: ReadonlyArray<TokenPart>)
     if (i <= tail.lastSFIdx || part.type !== "tool" || part.state.status !== "completed") continue
     if (estimate && (part.id ?? "") <= (estimate.afterPartID ?? "")) continue
     // 工具回执中的媒体按既有固定 token 规则计入输入，不用正文密度解释二进制载荷。
-    for (const attachment of part.state.attachments ?? []) attachmentTokens += AttachmentToken.estimateAttachment(attachment).tokens
+    for (const attachment of part.state.attachments ?? [])
+      attachmentTokens += AttachmentToken.estimateAttachment(attachment, Token.family(String(message.modelID))).tokens
   }
   return { info, atoms, hasFinish, tail, inputSample, outputChars, outputTokens, source, live, attachmentTokens }
 }
@@ -257,7 +259,7 @@ export function summarizeAccounting(items: ReadonlyArray<ReturnType<typeof measu
       messageID: item.info.parentID, input: stepInput, output: stepOutput, cost: 0,
       stepInput, stepOutput,
       inputEstimate: item.tail.inputEstimate,
-    }, outputRatio, item.tail, inputRatio)
+    }, outputRatio, item.tail, inputRatio, item.attachmentTokens)
     const extra = { input: projected.totalInput - stepInput, output: projected.totalOutput - stepOutput }
     value.input += extra.input
     value.output += extra.output
@@ -304,7 +306,7 @@ export function projectAccounting(
   // 两条路径都通过request交接，保证密度和输入估算来自同一个请求身份。
   const density = request.inputEstimate?.charsPerToken
   const inputRatio = density !== undefined && Number.isFinite(density) && density > 0 ? density : summary.inputRatio
-  const current = computeFinalTokens(undefined, [], request, summary.outputRatio, item.tail, inputRatio)
+  const current = computeFinalTokens(undefined, [], request, summary.outputRatio, item.tail, inputRatio, item.attachmentTokens)
   const pending = selected ? summary.pending.get(selected) : undefined
   const own = summary.tails.get(item.info.id)
   // 当前步骤已由 current 计入；请求补其他助手和较早未确认轴时必须扣掉 own。
@@ -343,7 +345,10 @@ export function projectAccounting(
     // #175：textDenom = denom - raw + text，至少为 1
     // #175：全媒体请求 textDenom 保底 1
     const textDenom = media ? Math.max(1, denom - media.rawChars + media.textChars) : denom
-    const alloc = (chars: number) => textDenom > 0 ? Math.round((chars / textDenom) * textAllocInput) : 0
+    // 分项按相对密度分配同一总量，确认基数包含的历史份额不能用当前正文率倒推。
+    const { encrypted = 0 } = bd
+    const discount = encrypted * (1 - inputRatio / 16)
+    const alloc = (chars: number) => Math.round(chars / Math.max(1, textDenom - discount) * textAllocInput)
     const system = alloc(bd.system)
     const instructions = alloc(bd.instructions)
     const skills = alloc(bd.skills)
@@ -355,7 +360,7 @@ export function projectAccounting(
     const attachments = attachmentTokens ?? alloc(bd.messages.attachments)
     // #127：历史 assistant/reasoning/tool-call 属于 input context，不是当前 step 新输出
     const inputAssistantText = alloc(bd.messages.assistantText)
-    const inputReasoning = alloc(bd.messages.reasoning)
+    const inputReasoning = alloc(bd.messages.reasoning - discount)
     const inputToolCalls = alloc(bd.messages.toolInput)
 
     // #127：当前 step live output：只统计本 step 新生成的 text/reasoning/tool

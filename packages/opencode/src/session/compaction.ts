@@ -289,7 +289,7 @@ const layer = Layer.effect(
       return Token.estimateRequest(
         { messages: msgs },
         TokenEstimate.inputHistory([], input.model),
-        undefined, { text: 4, reasoning: 4 },
+        undefined, { text: 4, encrypted: 16 },
       ).input
     })
 

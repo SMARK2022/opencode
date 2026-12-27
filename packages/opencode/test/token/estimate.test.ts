@@ -46,6 +46,9 @@ describe("TokenEstimate", () => {
     const short = source("gpt-target", 4, 0, 40)
     short.info.inputEstimate.bodyChars = 200
     expect(estimate([...peer, short]).input).toBe(next.input)
+    const single = source("gpt-target", 5, 800000, 100000)
+    expect(estimate([...peer, single]).input).toBe(1614)
+    expect(estimate([single]).input).toBe(1014)
     const unfinished = source("gpt-old", 10, 0, 500000)
     unfinished.info.inputEstimate.confirmed = false
     expect(estimate([...peer, unfinished]).input).toBe(next.input)

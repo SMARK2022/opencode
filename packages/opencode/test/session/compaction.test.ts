@@ -1805,8 +1805,15 @@ describe("session.compaction.process", () => {
       const ssn = yield* SessionNs.Service
       const session = yield* ssn.create({})
       yield* createUserMessage(session.id, "first")
-      yield* createUserMessage(session.id, "x".repeat(2_000))
+      yield* createUserMessage(session.id, "x".repeat(20_000))
       const keep = yield* createUserMessage(session.id, "tiny")
+      const test = yield* TestInstance
+      const reply = yield* createAssistantMessage(session.id, keep.id, test.directory)
+      yield* ssn.updatePart({
+        id: PartID.ascending(), messageID: reply.id, sessionID: session.id, type: "reasoning",
+        text: "summary", time: { start: 1, end: 2 },
+        metadata: { openai: { reasoningEncryptedContent: "x".repeat(16000) } },
+      })
       yield* createSummaryCompaction(session.id)
 
       const msgs = yield* ssn.messages({ sessionID: session.id })
@@ -1823,7 +1830,7 @@ describe("session.compaction.process", () => {
       const part = yield* readCompactionPart(session.id)
       expect(part?.type).toBe("compaction")
       expect(part?.tail_start_id).toBe(keep.id)
-    }).pipe(withCompaction({ config: cfg({ tail_turns: 2, preserve_recent_tokens: 100 }) })),
+    }).pipe(withCompaction({ config: cfg({ tail_turns: 2, preserve_recent_tokens: 2000 }) })),
   )
 
   itCompaction.instance(

@@ -121,7 +121,7 @@ const addUser = Effect.fn("Test.addUser")(function* (sessionID: SessionID, text?
 const addAssistant = Effect.fn("Test.addAssistant")(function* (
   sessionID: SessionID,
   parentID: MessageID,
-  opts?: { summary?: boolean; finish?: string; error?: SessionV1.Assistant["error"] },
+  opts?: { summary?: boolean; finish?: string; error?: SessionV1.Assistant["error"]; contextSummaryID?: MessageID },
 ) {
   const session = yield* SessionNs.Service
   const id = MessageID.ascending()
@@ -139,9 +139,10 @@ const addAssistant = Effect.fn("Test.addAssistant")(function* (
     cost: 0,
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
     summary: opts?.summary,
+    contextSummaryID: opts?.contextSummaryID,
     finish: opts?.finish,
     error: opts?.error,
-  } as unknown as SessionV1.Info)
+  })
   return id
 })
 
@@ -1545,7 +1546,7 @@ describe("MessageV2.filterCompacted", () => {
       })
 
       const u3 = yield* addUser(created.id, "third")
-      const a3 = yield* addAssistant(created.id, u3, { finish: "end_turn" })
+      const a3 = yield* addAssistant(created.id, u3, { finish: "end_turn", contextSummaryID: s1 })
       yield* session.updatePart({
         id: PartID.ascending(),
         sessionID: created.id,
@@ -1560,6 +1561,7 @@ describe("MessageV2.filterCompacted", () => {
       const forked = yield* session.fork({ sessionID: created.id })
       const childFiltered = MessageV2.filterCompacted(yield* MessageV2.stream(forked.id))
       expect(childFiltered).toHaveLength(parentFiltered.length)
+      expect(childFiltered.at(-1)?.info).toHaveProperty("contextSummaryID", childFiltered[1].info.id)
 
       const tailPart = childFiltered.flatMap((m) => m.parts).find((p) => p.type === "compaction")
       expect(tailPart?.type).toBe("compaction")

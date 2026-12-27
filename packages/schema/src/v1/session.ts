@@ -513,6 +513,7 @@ export const Assistant = Schema.Struct({
     root: Schema.String,
   }),
   summary: Schema.optional(Schema.Boolean),
+  contextSummaryID: optional(MessageID),
   cost: Schema.Finite,
   // V1 复用 canonical 元数据，不把 provisional input 混入 tokens.input。
   inputEstimate: optional(SessionMessage.InputEstimate),

@@ -19323,6 +19323,10 @@
           "summary": {
             "type": "boolean"
           },
+          "contextSummaryID": {
+            "type": "string",
+            "pattern": "^msg"
+          },
           "cost": {
             "type": "number"
           },

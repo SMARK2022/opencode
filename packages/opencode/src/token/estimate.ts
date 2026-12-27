@@ -13,6 +13,7 @@ export {
 export { sanitizeModelMessagesForTokenEstimate as sanitizeModelMessages } from "@opencode-ai/core/util/attachment-token"
 import type { AttachmentTokenEstimate } from "@opencode-ai/core/util/attachment-token"
 import { Token } from "@opencode-ai/core/util/token"
+import type { SessionV1 } from "@opencode-ai/core/v1/session"
 export function emptyAttachmentEstimate(): AttachmentTokenEstimate {
   return { tokens: 0, rawChars: 0, textChars: 0, count: 0, imageTokens: 0, pdfTokens: 0, otherTokens: 0 }
 }
@@ -44,6 +45,27 @@ type HistoryPart = {
 /** 为tail/prune等保留预算提供固定密度的文本估算，默认沿用4字符/token。 */
 export function estimateText(input: string, charsPerToken = DEFAULT_CHARS_PER_TOKEN) { return Math.max(0, Math.round((input || "").length / charsPerToken)) }
 
+// 后台摘要可能晚于主请求完成，沿用本轮实际加载的摘要身份。
+export function windowInput(
+  last: SessionV1.Assistant | undefined,
+  model: { providerID: string; id: string },
+  agent: string,
+  summary?: SessionV1.Assistant
+) {
+  const contextSummaryID = summary?.id
+  if (!last || last.summary || last.error || last.contextSummaryID !== contextSummaryID ||
+    last.agent !== agent || agent === "decide" || last.providerID !== model.providerID || last.modelID !== model.id)
+    return { contextSummaryID, input: 0, finish: undefined, id: undefined, previousID: undefined }
+  return stepInput(last)
+}
+
+function stepInput(last: SessionV1.Assistant) {
+  const tokens = last.tokens
+  const input = last.inputEstimate?.confirmed ? tokens.input + tokens.cache.read + tokens.cache.write : 0
+  return { contextSummaryID: last.contextSummaryID, id: last.id, finish: last.finish,
+    previousID: input > 0 ? last.id : undefined, input: input > 0 ? input : last.inputEstimate?.input ?? 0 }
+}
+
 /** 将V1历史转换为同provider/model、按时间从新到旧排列的Core确认样本。 */
 export function inputHistory(
   messages: ReadonlyArray<HistoryMessage>,
@@ -52,7 +74,7 @@ export function inputHistory(
   const history = modelHistory(messages, model)
   if (Token.learnInputRatios(history)) return history
   const peers = messages.filter(message =>
-    message.info.providerID === model.providerID &&
+    message.info.providerID === model.providerID && message.info.modelID !== model.id &&
     Token.family(String(message.info.modelID)) ===
       Token.family(model.id),
   ).filter(message => modelHistory([message], {
@@ -60,8 +82,7 @@ export function inputHistory(
   }).some(Token.hasEncryptedInput))
     .toSorted((a, b) => a.info.time.created - b.info.time.created ||
       a.info.id.localeCompare(b.info.id))
-  const peer = peers.findLast(
-    message => message.info.modelID !== model.id)
+  const peer = peers.at(-1)
   if (peer) return modelHistory(peers, {
     ...model, id: String(peer.info.modelID),
   })

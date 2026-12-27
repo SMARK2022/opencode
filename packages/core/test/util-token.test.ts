@@ -65,12 +65,12 @@ test("calibrates input density with thresholds, cache-inclusive samples and a sh
   expect(Token.charsPerTokenFromHistory([{ ...history[0], inputBreakdown: { ...inputBreakdown, messages: { ...inputBreakdown.messages, attachments: 100000 } } }])).toBe(4)
 })
 
-test("confirmed mixed densities estimate encrypted reasoning without inflating ordinary text", () => {
-  const breakdown = (reasoning: number): SessionMessage.InputBreakdown => ({
-    system: 0, instructions: 0, skills: 0, tools: 0, encrypted: reasoning,
-    messages: { userText: 0, assistantText: 0, reasoning, toolInput: 0, toolOutput: 0, attachments: 0, total: reasoning },
+test("confirmed text and encrypted densities estimate encrypted reasoning without inflating ordinary text", () => {
+  const breakdown = (encrypted: number): SessionMessage.InputBreakdown => ({
+    system: 0, instructions: 0, skills: 0, tools: 0, encrypted,
+    messages: { userText: 0, assistantText: 0, reasoning: encrypted, toolInput: 0, toolOutput: 0, attachments: 0, total: encrypted },
   })
-  // 两个确认点独立给定 /4 正文和 /16 推理，改变组成后仍应得到约50万输入。
+  // 两个确认点独立给定 /4 明文和 /16 密文，改变组成后仍应得到约50万输入。
   const history = [
     { bodyChars: 1_000_000, input: 212_500, inputBreakdown: breakdown(200_000) },
     { bodyChars: 1_000_000, input: 100_000, inputBreakdown: breakdown(800_000) },
@@ -83,12 +83,16 @@ test("confirmed mixed densities estimate encrypted reasoning without inflating o
   expect(result.input).toBeLessThan(500_100)
   expect(result.charsPerToken).toBe(4)
   expect(result.charsPerToken).toBe(Token.charsPerTokenFromHistory(history))
-  // 共线的混合样本不能把推理的高密度泄漏给后续纯文本请求。
+  // 共线的混合样本不能把密文的高密度泄漏给后续纯文本请求。
   const plain = Token.estimateRequest({ instructions: "t".repeat(5_000_000) }, [
     { bodyChars: 1_001_000, input: 31_500, inputBreakdown: breakdown(1_000_000) },
   ], [])
-  expect(plain.charsPerToken).toBe(8)
-  expect(plain.input).toBeGreaterThanOrEqual(625_000)
+  expect(plain.charsPerToken).toBe(4)
+  expect(plain.input).toBe(1_250_005)
+  const previous = { bodyChars: 176000, input: 33600, inputBreakdown: breakdown(16000) }
+  const growing = { instructions: "", input: [{ type: "reasoning", encrypted_content: "x".repeat(32000) }] }
+  growing.instructions = "t".repeat(196000 - JSON.stringify(growing).length)
+  expect(Token.estimateRequest(growing, [previous], [], undefined, previous).input).toBe(35600)
   // 字段增量的独立期望同时覆盖准备前 metadata、SDK options 和 Responses。
   for (const metadata of ["providerMetadata", "providerOptions"])
   for (const provider of ["openai", "copilot", "azure"]) {
@@ -232,6 +236,16 @@ test("public optional fields round-trip on the real current and V1 schemas", () 
   const estimate = Token.estimateRequest({ messages: [] }, [], [])
   // undefined必须从wire省略而数值零必须保留，两者分别表达无游标与已冻结的未知预算。
   const encoded = Schema.encodeSync(SessionMessage.InputEstimate)({ ...estimate, afterPartID: undefined, contextLimit: 0 })
+  const assistant = Schema.decodeUnknownSync(SessionV1.Assistant)({
+    id: "msg_a", parentID: "msg_u", sessionID: "ses_chat", role: "assistant", time: { created: 1 },
+    agent: "build", mode: "build", modelID: "gpt-6.3", providerID: "p", path: { cwd: "/", root: "/" },
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: 0,
+    contextSummaryID: "msg_summary",
+  })
+  const encode = Schema.encodeSync(SessionV1.Assistant)
+  expect(encode(assistant)).toHaveProperty("contextSummaryID", "msg_summary")
+  expect(encode({ ...assistant, contextSummaryID: undefined })).not.toHaveProperty("contextSummaryID")
   expect(encoded).not.toHaveProperty("afterPartID")
   expect(encoded).toHaveProperty("contextLimit", 0)
   const part = Schema.decodeUnknownSync(SessionV1.StepFinishPart)({ id: "prt_fixture", messageID: "msg_fixture",
@@ -260,6 +274,13 @@ test("source JSON and mixed-content calibration exercises the estimator rather t
 })
 
 test("prepared media handles SDK binary, base64 and native fields without inflating text tokens", () => {
+  const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64")
+  gif.writeUInt16LE(1024, 6)
+  gif.writeUInt16LE(1024, 8)
+  const history = Token.inputHistory([], { id: "gpt-6.3", provider: "openai" })
+  const image = { type: "file", mediaType: "image/gif", data: gif.toString("base64") }
+  const result = Token.estimateRequest({ messages: [{ role: "user", content: [image] }] }, history, [])
+  expect(result.inputBreakdown?.media?.imageTokens).toBe(1229)
   const bytes = Buffer.alloc(5625)
   // 同一7500字符图片负载经过不同 provider 准备格式，视觉预算与 raw JSON 计数都应一致。
   for (const content of [

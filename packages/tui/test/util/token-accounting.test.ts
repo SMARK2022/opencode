@@ -311,6 +311,33 @@ describe("tokenAccounting", () => {
   })
 
 
+  test("weights encrypted input separately and counts only new GPT images in the live window", () => {
+    const assistant = {
+      ...assistantMsg("a", "u"),
+      modelID: "gpt-6.3-astra",
+      inputEstimate: {
+        input: 5000, bodyChars: 32000, confirmed: false, charsPerToken: 4, afterPartID: "02",
+        inputBreakdown: {
+          encrypted: 16000, system: 0, instructions: 0, skills: 0, tools: 0,
+          messages: { userText: 16000, assistantText: 0, reasoning: 16000, toolInput: 0,
+            toolOutput: 0, attachments: 0, total: 32000 },
+        },
+      },
+    }
+    const image = (id: string): Part => ({
+      id, sessionID: "s", messageID: "a", type: "tool", callID: id, tool: "read",
+      state: {
+        status: "completed", input: {}, output: "", title: "read", metadata: {}, time: { start: 1, end: 2 },
+        attachments: [{ id, sessionID: "s", messageID: "a", type: "file", mime: "image/gif",
+          url: "data:image/gif;base64,R0lGODlhAAQABIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" }],
+      },
+    })
+    const acc = tokenAccounting([assistant], () => [image("01"), image("03")])
+    expect(acc.breakdown).toMatchObject({ reasoning: 1000, userMessages: 4000, pending: 1229 })
+    expect(acc.step.input).toBe(6229)
+    expect(acc.request.totalInput).toBe(6229)
+  })
+
   test("durable projection survives an empty visible history and preserves prepared input", () => {
     const tokens = { input: 9000, output: 700, reasoning: 30, cache: { read: 100, write: 20 } }
     const snapshot = (request: SessionRequestUsage) => tokenAccounting([], () => [], undefined, {

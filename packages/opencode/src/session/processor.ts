@@ -169,7 +169,8 @@ export interface Handle {
     },
   ) => Effect.Effect<void>
   readonly process: (
-    streamInput: LLM.StreamInput & { tools: Record<string, StreamingTool>; history?: readonly MessageV2.WithParts[]; requiredHandoff?: boolean }
+    streamInput: LLM.StreamInput & { tools: Record<string, StreamingTool>; history?: readonly MessageV2.WithParts[]
+      requiredHandoff?: boolean; previousID?: SessionV1.Assistant["id"] }
   ) => Effect.Effect<Result>
 }
 
@@ -1251,8 +1252,9 @@ const layer = Layer.effect(
                 ratio ? samples :
                 streamInput.history ?
                   TokenEstimate.inputHistory(streamInput.history, ctx.model) : [],
-                streamInput.inputSections ?? [], ratio)
-              // Core已分别折算正文、reasoning和媒体；这里的扩展只补充请求身份与水位。
+                streamInput.inputSections ?? [], ratio,
+                streamInput.previousID === metadata.history.at(-1)?.info.id ? samples[0] : undefined)
+              // Core 已分别折算明文、密文和媒体；这里的扩展只补充请求身份与水位。
               ctx.assistantMessage.inputEstimate = {
                 ...estimate,
                 contextLimit: ctx.model.limit.context,

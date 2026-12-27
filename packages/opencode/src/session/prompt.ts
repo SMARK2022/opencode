@@ -2240,7 +2240,8 @@ const layer = Layer.effect(
             continue
           }
 
-          // #140：overflow 改到 assembled prompt 的 estimatedInput 之后，避免 tail 旧用量连环压缩
+          const prior = TokenEstimate.windowInput(lastAssistant, model, lastUser.agent,
+            MessageV2.latest(canonical.filter(message => message.info.role === "assistant" && message.info.summary)).assistant)
 
           const agent = yield* Effect.gen(function* () {
             const agent = yield* agents.get(lastUser.agent)
@@ -2252,18 +2253,10 @@ const layer = Layer.effect(
               throw error
             }
             if (background) return agent
-            const summary = MessageV2.latest(msgs.filter(message =>
-              message.info.role === "assistant" && message.info.summary)).assistant
-            const prior = msgs.findLast(message =>
-              message.info.role === "assistant" && !message.info.summary && message.info.finish &&
-              !message.info.error && message.info.inputEstimate &&
-              (!summary || MessageV2.compareChronology(message.info, summary) > 0))?.info
             const cfg = yield* config.get()
             const limit = usable({ cfg, model })
-            const shouldStart = (message: typeof prior): message is SessionV1.Assistant =>
-              cfg.compaction?.auto !== false && limit > 0 && message?.role === "assistant" &&
-              message.id !== backgroundSample && (message.inputEstimate?.input ?? 0) >= limit * 0.95
-            if (shouldStart(prior)) {
+            if (cfg.compaction?.auto !== false && limit > 0 && prior.finish &&
+              prior.id !== backgroundSample && prior.input >= limit * 0.95) {
               backgroundSample = prior.id
               const frame = yield* Deferred.make<SessionCompaction.Prepare>()
               backgroundFrame = frame
@@ -2300,6 +2293,7 @@ const layer = Layer.effect(
           const msg: SessionV1.Assistant = {
             id: MessageID.ascending(),
             parentID: lastUser.id,
+            contextSummaryID: prior.contextSummaryID,
             role: "assistant",
             mode: agent.name,
             agent: agent.name,
@@ -2461,10 +2455,8 @@ const layer = Layer.effect(
               }))
             const modelMsgs = project(env.updates)
             const projected = modelMsgs.length
-            // 复用上一轮真实 prepared 快照作轻量预警；本轮硬溢出仍由 processor 的唯一准备入口判断。
             if (!isLastStep) {
-              const prior = msgs.findLast(message => message.info.role === "assistant" && message.info.inputEstimate)?.info
-              const estimatedInput = prior?.role === "assistant" ? prior.inputEstimate?.input ?? 0 : 0
+              const estimatedInput = prior.input
               const usableTokens = usable({ cfg: yield* config.get(), model })
               // 模型切换导致占比降低或无上限时复位，下次达到85%可重新提示。
               const threshold = usableTokens > 0 ? Math.floor(usableTokens * 0.85) : 0
@@ -2498,6 +2490,7 @@ const layer = Layer.effect(
             })
             const result = yield* handle.process({
               history: canonical,
+              previousID: prior.previousID,
               requiredHandoff: handoff !== undefined,
               astra: astra ? selection => Effect.gen(function* () {
                 const updates = yield* SessionContextEpoch.advanceAstra({

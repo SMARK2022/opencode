@@ -114,9 +114,8 @@ export function estimateAttachment(
   const text = placeholder({ mime, filename: input.filename })
   const tokens = mime.startsWith("image/")
     ? imageTokens(payload.payload, family)
-// #175：pdf 除数 1100
     : mime === "application/pdf"
-      ? Math.max(1, Math.round(payload.payload.length / 1100))
+      ? pdfTokens(payload.payload, family)
 // #175：其它 MIME 回退 Token.estimate
       : Math.max(1, Token.estimate(payload.payload))
 
@@ -126,7 +125,6 @@ export function estimateAttachment(
     textChars: text.length,
     count: 1,
     imageTokens: mime.startsWith("image/") ? tokens : 0,
-// #175：pdf 除数 1100
     pdfTokens: mime === "application/pdf" ? tokens : 0,
     otherTokens: !mime.startsWith("image/") && mime !== "application/pdf" ? tokens : 0,
   }
@@ -232,10 +230,17 @@ export function sanitizeModelMessagesForTokenEstimate(messages: unknown): Saniti
 }
 
 const blocks = [["gpt", 32], ["kimi", 28], ["deepseek", 42]] as const
-function imageTokens(data: string, family: string) {
+function pdfTokens(data: string, family: string) {
+  const pdf = Buffer.from(data, "base64").toString("latin1").replace(/%[^\r\n]*/g, "")
+  const pages = pdf.replace(/\([^()]*\)/g, "").match(/\/Type\s*\/Page\b/g)?.length
+  if (!pages) return Math.max(1, Math.round(data.length / 1100))
+  const text = Array.from(pdf.matchAll(/\(([^()\r\n]*)\)\s*Tj\b/g), m => m[1]).join("")
+  return pages * imageTokens(data, family, [612, 792]) + Token.estimate(text)
+}
+
+function imageTokens(data: string, family: string, size = imageSize(data)) {
   const step = blocks.find(([id]) => id === family)?.[1]
   const gpt = step === 32
-  const size = imageSize(data)
   if (!size?.every(Boolean)) return Math.max(1, Math.min(1600, Math.round(data.length / 750)))
   const deep = step === 42
   const scale = deep
@@ -251,21 +256,27 @@ function imageTokens(data: string, family: string) {
 
 function imageSize(data: string) {
   const head = Buffer.from(data.slice(0, 40), "base64")
-  if (head.length < 30) return
+  if (/^GIF8[79]a.{4}/s.test(head.toString("latin1")))
+    return [
+      head.readUInt16LE(6),
+      head.readUInt16LE(8)
+    ]
+  if (head.length < 30) return undefined
   if (head.readBigUInt64BE(0) === 0x89504e470d0a1a0an)
     return [head.readUInt32BE(16), head.readUInt32BE(20)]
   if (head.toString("ascii", 8, 12) === "WEBP") return webpSize(head)
-  if (head.readUInt16BE(0) !== 0xffd8) return
+  if (head.readUInt16BE(0) !== 0xffd8) return undefined
   for (let offset = 2; offset * 4 / 3 < data.length;) {
     const start = Math.floor(offset / 3) * 4
     const block = Buffer.from(data.slice(start, start + 16), "base64")
       .subarray(offset % 3)
-    if (block.length < 9 || block[0] !== 255) return
+    if (block.length < 9 || block[0] !== 255) return undefined
     if ([192, 193, 194, 195, 197, 198, 199,
       201, 202, 203, 205, 206, 207].includes(block[1]))
       return [block.readUInt16BE(7), block.readUInt16BE(5)]
     offset += block.readUInt16BE(2) + 2
   }
+  return undefined
 }
 
 function webpSize(head: Buffer) {

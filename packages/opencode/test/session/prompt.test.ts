@@ -84,6 +84,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { LocationServiceMap, locationServiceMapLayer } from "@opencode-ai/core/location-services"
 // #557：summary stub 的 computeDiff 使用真实纯计算。
 import { SummaryCache } from "../../src/session/summary-cache"
+import { TokenEstimate } from "../../src/token/estimate"
 
 const summary = Layer.succeed(
   SessionSummary.Service,
@@ -6982,7 +6983,27 @@ it.instance(
       yield* textTurn(chat.id, "warm second window", "second window response")
       yield* revert.revert({ sessionID: chat.id, messageID: second.info.parentID })
       yield* revert.cleanup(yield* sessions.get(chat.id))
-      yield* textTurn(chat.id, "continue after undo", "restored response")
+      const visible = MessageV2.filterCompacted(yield* MessageV2.stream(chat.id))
+      const prior = MessageV2.latest(visible).assistant
+      const summary = visible.find(m => m.info.role === "assistant" && m.info.summary)
+      if (!prior || !summary) throw new Error("missing restored window")
+      expect(prior.contextSummaryID).toBe(summary.info.id)
+      yield* sessions.updatePart({
+        id: PartID.ascending(), type: "reasoning", sessionID: chat.id, messageID: prior.id,
+        text: "summary", time: { start: 1, end: 2 },
+        metadata: { openai: { reasoningEncryptedContent: "x".repeat(16000) } },
+      })
+      yield* sessions.updateMessage({
+        ...prior, tokens: { ...prior.tokens, input: 40000, cache: { read: 0, write: 0 } },
+        inputEstimate: { input: 20000, bodyChars: 18000, confirmed: true, inputBreakdown: {
+          system: 0, instructions: 0, skills: 0, tools: 0, encrypted: 16000,
+          messages: { userText: 2000, assistantText: 0, reasoning: 16000, toolInput: 0,
+            toolOutput: 0, attachments: 0, total: 18000 },
+        } },
+      })
+      const next = yield* textTurn(chat.id, "continue after undo", "restored response")
+      if (next.result.info.role !== "assistant") throw new Error("missing assistant")
+      expect(next.result.info.inputEstimate?.input).toBeGreaterThan(40000)
       const restored = JSON.stringify((yield* llm.inputs).at(-1)?.messages)
       // assistant 文本不会进入 recent-user memento，两项正向断言证明 A 与中间历史恢复。
       expect(restored).toContain("canonical compacted summary")
@@ -8231,7 +8252,8 @@ const backgroundTurn = Effect.fn("test.backgroundTurn")(function* (
   yield* sessions.updateMessage({
     ...prior.assistant,
     time: { ...prior.assistant.time, completed: Date.now() },
-    inputEstimate: { input: 87000, bodyChars: 348000, confirmed: true, contextLimit: 100000 },
+    tokens: { ...prior.assistant.tokens, input: 2000, cache: { read: 84000, write: 1000 } },
+    inputEstimate: { input: 50000, bodyChars: 348000, confirmed: true, contextLimit: 100000 },
   })
   const summary = Promise.withResolvers<void>()
   const main = Promise.withResolvers<void>()
@@ -8265,6 +8287,7 @@ const backgroundTurn = Effect.fn("test.backgroundTurn")(function* (
   const inputs = yield* llm.inputs
   expect(inputs.filter((body) => summarizing({ body }))).toHaveLength(1)
   expect(inputs.filter((body) => !summarizing({ body }))).toHaveLength(single ? 1 : 2)
+  expect(JSON.stringify(inputs.find(body => !summarizing({ body })))).toContain("Context is approaching")
   return {
     llm,
     prompt,
@@ -8314,6 +8337,15 @@ it.instance(
     expect(primary).toHaveLength(3)
     expect(JSON.stringify(primary.at(-1))).toContain("Frozen history summary")
     expect(JSON.stringify(primary.at(-1))).toContain("Keep this newly admitted instruction")
+    const messages = yield* turn.sessions.messages({ sessionID: turn.chat.id })
+    const summary = messages.find(m => m.info.role === "assistant" && m.info.summary)
+    const last = MessageV2.latest(messages).assistant
+    const older = MessageV2.latest(messages.filter(m => m.info.id !== last?.id && m.info.id !== summary?.info.id)).assistant
+    if (!last || !older || summary?.info.role !== "assistant") throw new Error("missing adoption turns")
+    const model = { id: ref.modelID, providerID: ref.providerID }
+    expect(TokenEstimate.windowInput(older, model, "build").id).toBe(older.id)
+    expect(TokenEstimate.windowInput(older, model, "build", summary.info).id).toBeUndefined()
+    expect(TokenEstimate.windowInput(last, model, "build", summary.info).id).toBe(last.id)
     expect(inputs.filter(body => turn.summarizing({ body }))).toHaveLength(1)
     expect((yield* turn.sessions.messages({ sessionID: turn.chat.id })).some(message =>
       message.parts.some(part => part.type === "compaction"))).toBe(true)

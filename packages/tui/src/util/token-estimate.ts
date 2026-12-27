@@ -11,9 +11,9 @@ export type UsageInfo = {
   cost: string | undefined
 }
 
-export function estimateDataUrlInputTokens(url: string, mime: string) {
+export function estimateDataUrlInputTokens(url: string, mime: string, family?: string) {
   // #175：委托 core，禁止 TUI 本地 /750 分叉
-  return AttachmentToken.estimateAttachment({ url, mime, type: "file" }).tokens
+  return AttachmentToken.estimateAttachment({ url, mime, type: "file" }, family).tokens
 }
 
 export function sumConfirmed(
@@ -118,13 +118,14 @@ export function computeFinalTokens(
   outputRatio = 4,
   tail = measureTail(lastAssistant, modelParts(lastParts)),
   inputRatio = 4,
+  attachmentTokens = 0,
 ) {
   // 同一 tail 可由每消息 owner 预先测量，三个消费者不再重新读取或序列化 Part。
   const finish = tail.finish
   const estimate = tail.inputEstimate ?? request.inputEstimate
   const density = request.inputEstimate?.charsPerToken
   const ratio = density !== undefined && Number.isFinite(density) && density > 0 ? density : inputRatio
-  const pendingInputTokens = Math.round(tail.pendingIn / ratio)
+  const pendingInputTokens = Math.round(tail.pendingIn / ratio) + attachmentTokens
   // 输出使用独立历史校准；请求体的 JSON/附件输入密度不能解释新生成的文本与参数。
   const pendingOutputTokens = Math.round(tail.streamingOut / outputRatio)
   // patch/snapshot 是收尾记录，不代表新请求；真正的确认点才遮掉旧估算。

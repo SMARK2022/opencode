@@ -375,9 +375,9 @@ function stableJson(input: unknown): string {
   }
 }
 
-function estimateFileToken(url: string, mime: string, ratio: number) {
+function estimateFileToken(url: string, mime: string, ratio: number, family: string) {
   // 内联图片/PDF 沿已有编码负载启发式与图像封顶；不能把整份 data URL 当普通文本重复估算。
-  if (url.startsWith("data:")) return estimateDataUrlInputTokens(url, mime)
+  if (url.startsWith("data:")) return estimateDataUrlInputTokens(url, mime, family)
   return estimate(url, ratio)
 }
 
@@ -415,7 +415,7 @@ export function filterCompactedMessages(msgs: Iterable<WithParts>) {
 }
 
 // 当前窗口按投影用途分类；工具请求是输出，工具结果是下一轮输入，不能合并计入同一栏。
-function messageTokens(messages: WithParts[], ratio: number) {
+function messageTokens(messages: WithParts[], ratio: number, family: string) {
   const details: ContextUsageData["details"]["messages"] = {
     userText: 0,
     assistantText: 0,
@@ -463,7 +463,7 @@ function messageTokens(messages: WithParts[], ratio: number) {
             // 内联证明必须来自已计入窗口的同一正文，压缩前残留 output 不能证明指令仍可见。
             text.push(output)
             for (const attachment of part.state.attachments ?? []) {
-              details.attachments += estimateFileToken(attachment.url, attachment.mime, ratio)
+              details.attachments += estimateFileToken(attachment.url, attachment.mime, ratio, family)
             }
           }
           // 未解析 raw 属于流式请求载荷；完成/错误状态不得再把残留 raw 加入输出估算。
@@ -473,7 +473,7 @@ function messageTokens(messages: WithParts[], ratio: number) {
         }
         case "file":
           // data URL 使用既有视觉/PDF 启发式，普通 URL 只估算引用文本，不能把二者都按 base64 长度计费。
-          details.attachments += estimateFileToken(part.url, part.mime, ratio)
+          details.attachments += estimateFileToken(part.url, part.mime, ratio, family)
           break
         case "subtask":
           // subtask 是用户发起的任务载荷，不能因最终由子代理执行就挪到助手输出分类。
@@ -1133,7 +1133,8 @@ export async function computeContextData(input: ComputeContextDataInput): Promis
   const acc = tokenAccounting(input.messages, (id) => input.parts[id] ?? [], maxTokens,
     { session: input.session, last })
   // 分类与统计消费同一入口；会话累计来自持久 Session，不受可见消息窗口限制。
-  const msg = messageTokens(compacted, ratio)
+  const modelID = input.session?.request?.model?.modelID ?? modelInfo.modelID
+  const msg = messageTokens(compacted, ratio, Token.family(modelID))
   const usage = { ...acc.session, total: acc.session.input + acc.session.output + acc.session.reasoning
     + acc.session.cacheRead + acc.session.cacheWrite }
   // 发送中的快照已有分类总量，文件明细等确认后读取；历史无快照仍沿原路径展示。
@@ -1223,7 +1224,7 @@ export async function computeContextData(input: ComputeContextDataInput): Promis
   // 返回脱离流式 proxy 的数值与字符串，resize 消费同一轮完成的估算结果。
   // 首包前没有助手时仍使用服务端准备值；旧历史无统计时保留分类估算。
   return {
-    model: [input.session?.request?.model?.providerID ?? modelInfo.providerID, input.session?.request?.model?.modelID ?? modelInfo.modelID].filter(Boolean).join("/") || "(unknown)",
+    model: [input.session?.request?.model?.providerID ?? modelInfo.providerID, modelID].filter(Boolean).join("/") || "(unknown)",
     totalTokens,
     maxTokens,
     // #136：percentage 与 totalTokens 同源窗口，避免主柱与百分比分叉

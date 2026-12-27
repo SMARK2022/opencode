@@ -437,6 +437,9 @@ export function clonePrefix(
       const parentID = messageMap.get(data.parentID)
       if (!parentID) throw new ValidationError({ message: `Fork parent map misses ${data.parentID}` })
       data.parentID = parentID
+      if (data.contextSummaryID)
+        data.contextSummaryID =
+          messageMap.get(data.contextSummaryID)
     }
     return {
       id: targetID,

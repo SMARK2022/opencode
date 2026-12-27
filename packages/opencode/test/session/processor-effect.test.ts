@@ -872,6 +872,17 @@ it.live("session.processor publishes the shared text density without a V1 ratio 
         input: 40, bodyChars: 200, confirmed: true,
       }
       yield* session.updateMessage(short)
+      const previous = yield* assistant(chat.id, parent.id, path.resolve(dir))
+      previous.tokens.cache.read = 70000
+      previous.inputEstimate = {
+        input: 60000, bodyChars: 400000, confirmed: true,
+        inputBreakdown: {
+          encrypted: 300000, system: 0, instructions: 0, skills: 0, tools: 0,
+          messages: { userText: 100000, assistantText: 0, reasoning: 300000, toolInput: 0,
+            toolOutput: 0, attachments: 0, total: 400000 },
+        },
+      }
+      yield* session.updateMessage(previous)
       const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
       const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
       const history = yield* session.messages({
@@ -880,8 +891,16 @@ it.live("session.processor publishes the shared text density without a V1 ratio 
       const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
       yield* handle.process({ user: parent, sessionID: chat.id, model: mdl, agent: agent(), system: ["plain text"],
         history,
-        messages: [{ role: "user", content: "estimate" }], tools: {} })
+        previousID: previous.id,
+        messages: [
+          { role: "assistant", content: [{ type: "reasoning", text: "summary",
+            providerOptions: { openai: { reasoningEncryptedContent: "x".repeat(316000) } } }] },
+          { role: "user", content: "a".repeat(104000) },
+        ], tools: {} })
       expect(handle.message.inputEstimate?.charsPerToken).toBe(5)
+      // 70K 已确认输入加上 4K 正文、16K 密文的增量及 SDK 包装。
+      expect(handle.message.inputEstimate?.input).toBeGreaterThanOrEqual(72400)
+      expect(handle.message.inputEstimate?.input).toBeLessThan(75000)
       // provider确认量负责账本，prepared估算及其密度保留自己的字段语义。
       expect(handle.message.tokens.input).toBe(100)
       expect((yield* session.get(chat.id)).request?.inputEstimate?.charsPerToken).toBe(5)

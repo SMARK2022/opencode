@@ -75,7 +75,7 @@ export function hasEncryptedInput(sample: InputSample) {
   return sample.inputBreakdown?.encrypted !== undefined
 }
 
-/** 把一个确认点归一为可用于学习的文本字符、非媒体输入和可选reasoning字符。 */
+/** 将确认点归一为非媒体总字符数、非媒体输入 token 数和可选的密文字符数。 */
 export function inputRatioSample(item: InputSample) {
   // 有限正用量和至少100字符提供稳定的密度观测，过短文本不承担模型校准。
   if (!Number.isFinite(item.input) || !Number.isFinite(item.bodyChars) || item.input <= 0 || item.bodyChars < 100) return undefined
@@ -85,52 +85,51 @@ export function inputRatioSample(item: InputSample) {
   // 旧附件缺少media.tokens时无法完成这项分离，因此该点保留在历史中而不参与学习。
   if (input <= 0 || (!media && (item.inputBreakdown?.messages?.attachments ?? 0) > 0)) return undefined
   return { chars: Math.max(0, media ? item.bodyChars - media.rawChars + media.textChars : item.bodyChars), input,
-    reasoning: item.inputBreakdown?.encrypted }
+    encrypted: item.inputBreakdown?.encrypted }
 }
 
 /**
- * 从确认历史学习text与reasoning的字符/token密度。
+ * 从确认历史分别学习明文和密文的字符/token 密度。
  *
- * 完整分类样本求解 I = a*T + b*R，其中T为普通字符、R为推理字符，a/b为每token字符的倒数。
+ * 完整分类样本求解 I = a*T + b*E，T 包含正文和可读思考，E 只计密文，a、b 为各自密度的倒数。
  * 学习结果再用最近确认点的真实输入缩放，使载荷组成变化与provider的绝对使用量同时进入估算。
  */
 export function learnInputRatios(history: Iterable<InputSample>) {
   const all = { count: 0, chars: 0 }
   // fit累加二元正规方程所需的平方项和交叉项，避免逐请求重复处理正文。
-  const fit = { chars: 0, tt: 0, rr: 0, tr: 0, ti: 0, ri: 0 }
+  const fit = { chars: 0, tt: 0, ee: 0, te: 0, ti: 0, ei: 0 }
   let latest: ReturnType<typeof inputRatioSample>
   for (const item of history) {
     const sample = inputRatioSample(item)
     if (!sample) continue
     latest ??= sample
     all.chars += sample.chars
-    if (sample.reasoning !== undefined) {
-      const text = sample.chars - sample.reasoning
+    if (sample.encrypted !== undefined) {
+      const text = sample.chars - sample.encrypted
       fit.chars += sample.chars
       fit.tt += text * text
-      fit.rr += sample.reasoning * sample.reasoning
-      fit.tr += text * sample.reasoning
+      fit.ee += sample.encrypted * sample.encrypted
+      fit.te += text * sample.encrypted
       fit.ti += text * sample.input
-      fit.ri += sample.reasoning * sample.input
+      fit.ei += sample.encrypted * sample.input
     }
-    // 缺reasoning字段的旧点仍参与总样本门槛和最近点选择，二元拟合只读取有分类的点。
+    // 缺少 encrypted 的旧样本仍参与总量门槛和最近点选择，二元拟合只使用有密文计数的样本。
     if (++all.count >= INPUT_RATIO_HISTORY_SAMPLES) break
   }
   if (!latest || all.chars <= 500) return undefined
-  // 单点、单桶或共线样本能确定混合密度；两个区间分别约束正文和推理的极端值。
-  const pooled = Math.max(2, latest.chars / latest.input)
-  const mixed = { text: Math.min(8, pooled), reasoning: latest.reasoning ? Math.min(32, pooled) : 16 }
-  const det = fit.tt * fit.rr - fit.tr * fit.tr
-  // 行列式相对规模衡量两个组成轴是否可区分，过小则采用上面的混合密度。
-  if (latest.reasoning === undefined || fit.chars <= 500 || !(det / (fit.tt * fit.rr) >= 0.01)) return mixed
-  const text = (fit.ti * fit.rr - fit.ri * fit.tr) / det
-  const reasoning = (fit.ri * fit.tt - fit.ti * fit.tr) / det
-  if (text <= 0 || reasoning <= 0) return mixed
-  const ratio = { text: Math.min(8, Math.max(2, 1 / text)), reasoning: Math.min(32, Math.max(2, 1 / reasoning)) }
+  // 含密文的单一比例不能校准两个分量，交由调用方选择同族样本。
+  const plain = latest.encrypted ? undefined
+    : { text: Math.min(8, Math.max(2, latest.chars / latest.input)), encrypted: 16 }
+  const det = fit.tt * fit.ee - fit.te * fit.te
+  if (latest.encrypted === undefined || fit.chars <= 500 || !(det / (fit.tt * fit.ee) >= 0.01)) return plain
+  const text = (fit.ti * fit.ee - fit.ei * fit.te) / det
+  const encrypted = (fit.ei * fit.tt - fit.ti * fit.te) / det
+  if (text <= 0 || encrypted <= 0) return plain
+  const ratio = { text: Math.min(8, Math.max(2, 1 / text)), encrypted: Math.min(32, Math.max(2, 1 / encrypted)) }
   // scale让拟合公式在最近bodyChars上重算的输入与该点provider usage相等。
-  // 两个密度同乘scale后保留正文与推理的相对组成，同时跟随最近的绝对使用量。
-  const scale = ((latest.chars - latest.reasoning) / ratio.text + latest.reasoning / ratio.reasoning) / latest.input
-  return { text: Math.min(8, Math.max(2, ratio.text * scale)), reasoning: Math.min(32, Math.max(2, ratio.reasoning * scale)) }
+  // 两个密度同乘 scale，保留明文与密文的相对比例，同时跟随最近的绝对使用量。
+  const scale = ((latest.chars - latest.encrypted) / ratio.text + latest.encrypted / ratio.encrypted) / latest.input
+  return { text: Math.min(8, Math.max(2, ratio.text * scale)), encrypted: Math.min(32, Math.max(2, ratio.encrypted * scale)) }
 }
 
 export function charsPerTokenFromHistory(history: Iterable<InputSample>) {
@@ -138,12 +137,21 @@ export function charsPerTokenFromHistory(history: Iterable<InputSample>) {
   return learnInputRatios(history)?.text ?? CHARS_PER_TOKEN
 }
 
+function inputTokens(text: number, encrypted: number, ratio: { text: number; encrypted: number }, previous?: InputSample) {
+  const prior = previous && inputRatioSample(previous)
+  // 裁剪后的载荷要重新计量；只有两个分量都延续时才保留前次非媒体确认量。
+  if (prior?.encrypted && prior.encrypted <= encrypted && prior.chars - prior.encrypted <= text)
+    return prior.input + (text - (prior.chars - prior.encrypted)) / ratio.text + (encrypted - prior.encrypted) / ratio.encrypted
+  return text / ratio.text + encrypted / ratio.encrypted
+}
+
 /** 在一次JSON遍历中测量实际请求，再按学习到的两类密度折算输入token。 */
 export function estimateRequest(
   body: unknown,
   history: Iterable<InputSample> & { first?: boolean; family?: string },
   sections?: ReadonlyArray<SystemSection>,
-  ratio = learnInputRatios(history) ?? { text: history.first ? 4.5 : CHARS_PER_TOKEN, reasoning: 16 },
+  ratio = learnInputRatios(history) ?? { text: history.first ? 4.5 : CHARS_PER_TOKEN, encrypted: 16 },
+  previous?: InputSample,
 ) {
   const counts = {
     encrypted: 0,
@@ -280,8 +288,8 @@ export function estimateRequest(
   // total 只求和六个消息桶，不能用 bodyChars 补残差来掩盖 system 或转义计数的遗漏。
   counts.messages.total = counts.messages.userText + counts.messages.assistantText + counts.messages.reasoning + counts.messages.toolInput + counts.messages.toolOutput + counts.messages.attachments
   // 媒体使用AttachmentToken的独立预算，包装与占位字符仍留在正文折算中。
-  const input = Math.max(0, Math.round((bodyChars - media.rawChars + media.textChars - counts.encrypted) / ratio.text
-    + counts.encrypted / ratio.reasoning)) + media.tokens
+  const text = bodyChars - media.rawChars + media.textChars - counts.encrypted
+  const input = Math.max(0, Math.round(inputTokens(text, counts.encrypted, ratio, previous))) + media.tokens
   // 不请求细分时保留原有返回形状；显式传入sections时一并交付文本密度和分类测量。
   return { input, bodyChars, confirmed: false,
     ...(sections === undefined ? {} : { charsPerToken: ratio.text, inputBreakdown: {

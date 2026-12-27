@@ -382,6 +382,7 @@ export type AssistantMessage = {
     root: string
   }
   summary?: boolean
+  contextSummaryID?: string
   cost: number
   inputEstimate?: SessionMessageInputEstimate
   tokens: {
