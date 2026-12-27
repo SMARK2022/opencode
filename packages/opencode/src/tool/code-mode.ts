@@ -114,8 +114,12 @@ export type CatalogEntry = {
 
 const notebookTools = Object.freeze(Object.keys(VscodeNotebookDescriptions).map((name) => `vscode_notebook_${name}`))
 
-export function isNotebookTool(entry: CatalogEntry) {
+function isNotebookTool(entry: CatalogEntry) {
   return !entry.mcpStructured && notebookTools.includes(entry.id)
+}
+
+export function isExecutePreferredTool(entry: CatalogEntry) {
+  return isNotebookTool(entry) || (entry.id === "models" && !!entry.runtimeParameters)
 }
 
 export interface CodeModeHost {
@@ -202,9 +206,9 @@ export const describeCatalog = Effect.fn("CodeMode.describeCatalog")(function* (
         ).includes(entry.id),
     )
     .map((entry) => entry.path.join("."))
-  const searchOnly = catalog.filter(isNotebookTool).map((entry) => entry.path.join("."))
+  const searchOnly = catalog.filter(isExecutePreferredTool).map((entry) => entry.path.join("."))
   return CodeMode.make({ tools, discovery: { priority, searchOnly } }).instructions() +
-    (searchOnly.length
+    (catalog.some(isNotebookTool)
       ? '\nFor VS Code notebooks (.ipynb), use execute with search({ query: "vscode_notebook" }) for dedicated notebook tools.'
       : "") +
     "\nSignatures describe the declared tool data. Successful external results that cannot be represented in the sandbox are delivered as tool text (complete JSON for over-depth MCP objects)."

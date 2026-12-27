@@ -1,7 +1,9 @@
 import * as Tool from "./tool"
+import { ModelV2 } from "@opencode-ai/core/model"
 import { TaskPrompt } from "@opencode-ai/core/tool/task-prompt"
 import { ToolJsonSchema } from "./json-schema"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { storedModel } from "@opencode-ai/schema/session-v1"
 import { BackgroundJob } from "@/background/job"
 import { Session } from "@/session/session"
 import { SessionID, MessageID } from "../session/schema"
@@ -11,10 +13,12 @@ import { ProviderTransform } from "@/provider/transform"
 import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
-import { Effect, Exit, Schema, Scope } from "effect"
+import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
+import { Effect, Exit, Option, Schema, Scope, Struct } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Permission } from "@/permission"
+import { Provider } from "@/provider/provider"
 import { Database } from "@opencode-ai/core/database/database"
 import { InstanceState } from "@/effect/instance-state"
 import { FileEvidence } from "@opencode-ai/core/session/file-evidence"
@@ -35,11 +39,6 @@ export interface TaskPromptOps {
   cancel(sessionID: SessionID, closingJobID?: string): Effect.Effect<void>
   resolvePromptParts(template: string): Effect.Effect<SessionPrompt.PromptInput["parts"]>
   prompt(input: SessionPrompt.PromptInput): Effect.Effect<SessionV1.WithParts>
-}
-
-function inheritedTaskVariant(agent: Agent.Info, extra: Tool.Context["extra"], variant?: string) {
-  if (agent.model) return undefined
-  return ProviderTransform.inheritedVariant(extra?.model, variant)
 }
 
 const id = "task"
@@ -71,6 +70,10 @@ const BaseParameterFields = {
   description: Schema.String.annotate({ description: "A short (3-5 words) description of the task" }),
   prompt: Schema.String.annotate({ description: "The task for the agent to perform" }),
   subagent_type: Schema.String.annotate({ description: "The type of specialized agent to use for this task" }),
+  model: Schema.optional(Schema.String).annotate({
+    description:
+      "Only set this when the user explicitly requests a model or variant. Use providerID/modelID or providerID/modelID#variant. Look up chat models in Code Mode with tools.$opencode.models.",
+  }),
   task_id: Schema.optional(Schema.String).annotate({
     description:
       "This should only be set if you mean to resume a previous task (you can pass a prior task_id and the task will continue the same subagent session as before instead of creating a fresh one)",
@@ -84,8 +87,6 @@ const BaseParameterFields = {
       "Controls whether to pass parent session's inspected file list to the subagent. 'none': no file list (default for resume). 'summary': compact file path + range table (default for new subagents).",
   }),
 }
-
-const BaseParameters = Schema.Struct(BaseParameterFields)
 
 export const Parameters = Schema.Struct({
   ...BaseParameterFields,
@@ -115,28 +116,76 @@ function renderOutput(input: {
   ].join("\n")
 }
 
+const requestedModel = Effect.fn("TaskTool.requestedModel")(function* (
+  provider: Provider.Interface,
+  requested: string,
+) {
+  const ref = yield* Effect.try({
+    try: () => ModelV2.Ref.parse(requested),
+    catch: () => new Error(`Invalid model reference: ${requested}. Use providerID/modelID or providerID/modelID#variant.`),
+  })
+  const full = yield* provider.getModel(ref.providerID, ref.id).pipe(
+    Effect.mapError(() => new Error(`Model "${ref.providerID}/${ref.id}" is not available.`)),
+  )
+  if (!Provider.isChatModel(full))
+    return yield* Effect.fail(new Error(`Model "${requested}" is not a chat model.`))
+  if (ref.variant !== undefined && !Object.hasOwn(full.variants ?? {}, ref.variant))
+    return yield* Effect.fail(new Error(`Variant "${ref.variant}" is not available for "${ref.providerID}/${ref.id}".`))
+  return { providerID: ref.providerID, modelID: ref.id, variant: ref.variant }
+})
+
+const resumedModel = Effect.fn("TaskTool.resumedModel")(function* (
+  sessions: Session.Interface,
+  sessionID: SessionID,
+  model: NonNullable<Session.Info["model"]>,
+) {
+  const saved = Session.promptModel(model)
+  if (model.variant !== "default") return saved
+  // 存储把“无档”和具名 default 都记作 default，最近一条子消息仍保留原选择。
+  const latest = yield* sessions.findMessage(sessionID, (info) => info.role === "user")
+  const user = Option.getOrUndefined(latest)?.info
+  if (
+    user?.role === "user" &&
+    user.model.providerID === saved.providerID &&
+    user.model.modelID === saved.modelID &&
+    user.model.variant === "default"
+  ) return user.model
+  return saved
+})
+
 export const TaskTool = Tool.define(
   id,
   Effect.gen(function* () {
     const agent = yield* Agent.Service
     const background = yield* BackgroundJob.Service
     const config = yield* Config.Service
+    const provider = yield* Provider.Service
     const sessions = yield* Session.Service
     const scope = yield* Scope.Scope
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const codeMode = yield* Effect.promise(() => import("./code-mode"))
+
+    const validateEnabledOptions = Effect.fnUntraced(function* (
+      params: Schema.Schema.Type<typeof Parameters>,
+      codemode: ConfigV1.Info["codemode"],
+    ) {
+      if (params.model !== undefined && !(yield* codeMode.configuration(codemode)).enabled)
+        yield* Effect.fail(new Error("Task model override requires Code Mode"))
+      if (params.background === true && !flags.experimentalBackgroundSubagents) {
+        yield* Effect.fail(
+          new Error("Background subagents require OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true"),
+        )
+      }
+    })
 
     const run = Effect.fn("TaskTool.execute")(function* (
       params: Schema.Schema.Type<typeof Parameters>,
       ctx: Tool.Context,
     ) {
       const cfg = yield* config.get()
+      yield* validateEnabledOptions(params, cfg.codemode)
       const runInBackground = params.background === true
-      if (runInBackground && !flags.experimentalBackgroundSubagents) {
-        return yield* Effect.fail(
-          new Error("Background subagents require OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true"),
-        )
-      }
 
       const parent = yield* sessions.get(ctx.sessionID)
       let current = parent
@@ -250,6 +299,24 @@ export const TaskTool = Tool.define(
             ),
         ),
       ])
+      const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.orDie,
+      )
+      if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
+      const variant = msg.info.variant
+
+      const inherited = { modelID: msg.info.modelID, providerID: msg.info.providerID, variant }
+      const selection = yield* Effect.gen(function* () {
+        const requested = params.model
+        if (requested !== undefined) return yield* requestedModel(provider, requested)
+        if (session?.model && (session.agent === next.name || !next.model))
+          return yield* resumedModel(sessions, session.id, session.model)
+        if (next.model) return { ...next.model, variant: yield* Agent.modelVariant(next, next.model, provider) }
+        return { ...inherited, variant: ProviderTransform.inheritedVariant(ctx.extra?.model, variant) }
+      })
+      const { variant: childVariant, ...model } = selection
+      const stored = storedModel(selection)
       // 每次恢复都重算权限；新建与恢复记录同一个实际执行子代理。
       const nextSession = session
         ? { ...session, agent: next.name, permission: nextPermission }
@@ -257,39 +324,24 @@ export const TaskTool = Tool.define(
             parentID: ctx.sessionID,
             title: params.description + ` (@${next.name} subagent)`,
             agent: next.name,
+            model: stored,
             permission: nextPermission,
           })
 
-      const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
-        Effect.provideService(Database.Service, database),
-        Effect.orDie,
-      )
-      if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
-      const variant = msg.info.variant
-      const inherited = inheritedTaskVariant(next, ctx.extra, variant)
-
-      const model = next.model ?? {
-        modelID: msg.info.modelID,
-        providerID: msg.info.providerID,
-      }
       if (session) {
         // setAgentModel 要求本轮模型；连同权限经同一 Session owner 回写，不依赖 promptOps 的副作用。
         yield* sessions.setPermission({ sessionID: session.id, permission: nextPermission })
         yield* sessions.setAgentModel({
           sessionID: session.id,
           agent: next.name,
-          model: {
-            id: model.modelID,
-            providerID: model.providerID,
-            variant: inherited,
-          },
+          model: stored,
           time: Date.now(),
         })
       }
       const metadata = {
         parentSessionId: ctx.sessionID,
         sessionId: nextSession.id,
-        model,
+        model: selection,
         ...(runInBackground ? { background: true } : {}),
       }
 
@@ -335,11 +387,8 @@ export const TaskTool = Tool.define(
         const result = yield* ops.prompt({
           messageID: MessageID.ascending(),
           sessionID: nextSession.id,
-          model: {
-            modelID: model.modelID,
-            providerID: model.providerID,
-          },
-          variant: inherited,
+          model,
+          variant: childVariant,
           agent: next.name,
           parts: parentContext
             ? [...parts, { type: "text" as const, text: `<parent_context>\n${parentContext}\n</parent_context>` }]
@@ -357,8 +406,8 @@ export const TaskTool = Tool.define(
           const retry = yield* ops.prompt({
             messageID: MessageID.ascending(),
             sessionID: nextSession.id,
-            model: { modelID: model.modelID, providerID: model.providerID },
-            variant: inherited,
+            model,
+            variant: childVariant,
             agent: next.name,
             parts: [{ type: "text" as const, text: NO_OUTPUT_NUDGE, synthetic: true }],
           })
@@ -534,15 +583,21 @@ export const TaskTool = Tool.define(
       )
     })
 
-    return {
-      description: flags.experimentalBackgroundSubagents
-        ? [TaskPrompt.description, BACKGROUND_DESCRIPTION].join("\n\n")
-        : TaskPrompt.description,
-      parameters: Parameters,
-      output: Schema.Struct({ sessionID: Schema.String, status: Schema.Literals(["running", "completed"]), content: Schema.String }),
-      jsonSchema: flags.experimentalBackgroundSubagents ? undefined : ToolJsonSchema.fromSchema(BaseParameters),
-      execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
-        run(params, ctx).pipe(Effect.orDie),
-    }
+    return () => Effect.gen(function* () {
+      const cfg = yield* config.get()
+      const omitted: Array<"background" | "model"> = []
+      if (!flags.experimentalBackgroundSubagents) omitted.push("background")
+      if (!(yield* codeMode.configuration(cfg.codemode)).enabled) omitted.push("model")
+      return {
+        description: flags.experimentalBackgroundSubagents
+          ? [TaskPrompt.description, BACKGROUND_DESCRIPTION].join("\n\n")
+          : TaskPrompt.description,
+        parameters: Parameters,
+        output: Schema.Struct({ sessionID: Schema.String, status: Schema.Literals(["running", "completed"]), content: Schema.String }),
+        jsonSchema: omitted.length ? ToolJsonSchema.fromSchema(Parameters.mapFields(Struct.omit(omitted))) : undefined,
+        execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
+          run(params, ctx).pipe(Effect.orDie),
+      }
+    })
   }),
 )

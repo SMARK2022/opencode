@@ -22,6 +22,7 @@ import { SessionProcessor } from "@/session/processor"
 import { SessionTools } from "@/session/tools"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 import { ToolRegistry } from "@/tool/registry"
+import { ToolJsonSchema } from "@/tool/json-schema"
 import type { TaskPromptOps } from "@/tool/task"
 import { Truncate } from "@/tool/truncate"
 // 调用生产配置入口，验证缺省环境值不会遮盖 JSON 中的显式 false。
@@ -65,10 +66,12 @@ const shell = process.platform === "win32" ? Bun.which("pwsh") ?? Bun.which("pow
 // 空 MCP 是产品入口的原始缺口，测试必须通过正常目录找到 execute。
 const layer = (flags: Partial<RuntimeFlags.Info> = {}, http?: HttpClient.HttpClient, codemode?: ConfigV1.Info["codemode"], env: Record<string, string | undefined> = {}, permission: ConfigV1.Info["permission"] = { "*": "allow" },
   echo?: { live: Deferred.Deferred<MessageV2.ToolPart>; registered: Deferred.Deferred<void> },
+  providerLayer = provider.layer,
 ) =>
   LayerNode.compile(
     LayerNode.group([
       ToolRegistry.node,
+      Provider.node,
       Config.node,
       Database.node,
       FSUtil.node,
@@ -87,7 +90,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}, http?: HttpClient.HttpCli
       SessionRevert.node,
     ]),
     [
-      [Provider.node, provider.layer],
+      [Provider.node, providerLayer],
       [
         Config.node,
         TestConfig.layer({
@@ -494,6 +497,97 @@ const resolveTools = Effect.fn("TestExecute.resolveTools")(function* (
   return { tools: tools.tools, instructions: tools.instructions, sessions, session, processor, user, agent }
 })
 
+{
+  const latest = ProviderTest.model({ family: "atlas", name: "Atlas Chat", variants: { high: {}, default: {} } })
+  const other = ProviderTest.info({ name: "Other" })
+  const own = ProviderTest.info({ name: "My Gateway", models: {
+    "vendor/atlas-v2": latest,
+    "vendor/atlas-v2-twin": latest,
+    "vendor/atlas-v1": { ...latest, release_date: "2024-06-01" },
+    "vector-alias": { ...latest, name: "Vector alias", family: "text-embedding", api: { ...latest.api, id: "text-embedding-3-small" } },
+    "voyage/voyage-4-lite": { ...latest, name: "Voyage", family: "voyage", api: { ...latest.api, id: "voyage/voyage-4-lite" } },
+    "workers-ai/@cf/baai/bge-m3": { ...latest, name: "BGE", family: "bge", api: { ...latest.api, id: "workers-ai/@cf/baai/bge-m3" } },
+    "bge-multilingual-gemma2": { ...latest, name: "BGE Gemma", family: "gemma", api: { ...latest.api, id: "bge-multilingual-gemma2" } },
+    "nvidia/nv-embedcode-7b-v1": { ...latest, name: "EmbedCode", family: undefined, api: { ...latest.api, id: "nvidia/nv-embedcode-7b-v1" } },
+    "whisper-large-v3": { ...latest, name: "Whisper", family: "whisper", capabilities: { ...latest.capabilities, input: { ...latest.capabilities.input, text: false, audio: true } } },
+    "vendor/image": { ...latest, capabilities: { ...latest.capabilities, output: { ...latest.capabilities.output, text: false } } },
+  } })
+  const catalog = ProviderTest.fake({ list: () => Effect.succeed({ gateway: other, openai: own }) })
+  testEffect(layer({}, undefined, undefined, {}, { "*": "allow" }, undefined, catalog.layer)).instance("Execute browses and pages the enabled chat model catalog", () => Effect.gen(function* () {
+    const fixture = yield* resolveTools()
+    expect(fixture.tools.models).toBeUndefined()
+    expect(fixture.instructions.join("\n")).not.toContain("tools.$opencode.models(")
+    const execute = fixture.tools.execute?.execute
+    if (!execute) throw new Error("Expected native Execute")
+    const result = yield* Effect.promise(() => Promise.resolve(execute({ code: `
+      const found = await search({query:"models",namespace:"$opencode"});
+      const browse = await tools.$opencode.models({});
+      const first = await tools.$opencode.models({provider:"My Gateway",query:"atlas CHAT",limit:1});
+      const last = await tools.$opencode.models({provider:"OPENAI",all:true,offset:first.next});
+      const empty = await tools.$opencode.models({query:"unknown"});
+      const cross = await tools.$opencode.models({all:true,offset:2,limit:2});
+      const excluded = await Promise.all(["vector-alias","voyage-4-lite","bge-m3","bge-multilingual-gemma2","nv-embedcode","whisper"].map(query=>tools.$opencode.models({query})));
+      return {found:found.items.map(item=>item.path),browse:browse.providers.map(p=>p.models.map(m=>m.id)),first,last,empty,cross,excluded};
+    ` }, { toolCallId: "discover-models", abortSignal: new AbortController().signal, messages: [] })))
+    const data = JSON.parse(scriptResult(result).output)
+    expect(data.found).toContain("tools.$opencode.models")
+    expect(data.browse).toEqual([["openai/vendor/atlas-v2", "openai/vendor/atlas-v2-twin"], ["gateway/gpt-5.2"]])
+    expect(data.first).toEqual({ total: 3, next: 1, providers: [{ id: "openai", name: "My Gateway", models: [{
+      id: "openai/vendor/atlas-v2", name: "Atlas Chat", released: Date.UTC(2025, 0, 1), variants: ["high", "default"],
+      cost: { input: 0, output: 0, cache: { read: 0, write: 0 } }, status: "active",
+    }] }] })
+    expect(data.last).toMatchObject({ total: 3, next: null, providers: [{ models: [{ id: "openai/vendor/atlas-v2-twin" }, { id: "openai/vendor/atlas-v1" }] }] })
+    expect(data.empty).toEqual({ total: 0, next: null, providers: [] })
+    expect(data.cross).toMatchObject({ total: 4, next: null, providers: [{ models: [{ id: "openai/vendor/atlas-v1" }] }, { models: [{ id: "gateway/gpt-5.2" }] }] })
+    expect(data.excluded).toEqual(Array.from({ length: 6 }, () => ({ total: 0, next: null, providers: [] })))
+  }))
+}
+
+it.instance("a Session rule revokes an advertised models leaf before its invocation", () => Effect.gen(function* () {
+  const fixture = yield* resolveTools()
+  const execute = fixture.tools.execute?.execute
+  if (!execute) throw new Error("Expected native Execute")
+  yield* fixture.sessions.setPermission({
+    sessionID: fixture.session.id, permission: [{ permission: "models", pattern: "*", action: "deny" }],
+  })
+  const result = yield* Effect.tryPromise(() => Promise.resolve(execute({ code: "return await tools.$opencode.models({})" }, {
+    toolCallId: "revoked-models", messages: [],
+  }))).pipe(Effect.exit)
+  expect(Exit.isFailure(result)).toBe(true)
+  const parts = (yield* fixture.sessions.messages({ sessionID: fixture.session.id })).flatMap(message => message.parts)
+  expect(parts.some(part => part.type === "tool" && part.tool === "models")).toBe(false)
+}))
+
+for (const { name, enabled } of [{ name: "models", enabled: true }, { name: "execute", enabled: true }, { name: "models", enabled: false }]) {
+  testEffect(layer({}, undefined, enabled)).instance(`a custom ${name} keeps its own tool surface (Code Mode ${enabled})`, () => Effect.gen(function* () {
+    const instance = yield* TestInstance
+    const directory = path.join(instance.directory, ".opencode", "tool")
+    yield* Effect.promise(() => mkdir(directory, { recursive: true }))
+    yield* Effect.promise(() => Bun.write(path.join(directory, name + ".ts"),
+      'export default {description:"custom fixture",args:{},async execute(){return "custom"}}'))
+    const fixture = yield* resolveTools()
+    const direct = fixture.tools[name]?.execute
+    if (!direct) throw new Error("Expected custom tool")
+    expect(yield* Effect.promise(() => Promise.resolve(direct({}, { toolCallId: "custom", messages: [] })))).toMatchObject({ output: "custom" })
+    if (!enabled) {
+      expect(fixture.tools.execute).toBeUndefined()
+      expect(fixture.instructions).toEqual([])
+      return
+    }
+    if (name === "execute") {
+      expect(fixture.tools.models).toBeDefined()
+      expect(fixture.instructions).toEqual([])
+      return
+    }
+    const execute = fixture.tools.execute?.execute
+    if (!execute) throw new Error("Expected native Execute")
+    const result = yield* Effect.promise(() => Promise.resolve(execute({ code: "return await tools.$opencode.models({})" }, {
+      toolCallId: "custom-models", messages: [],
+    })))
+    expect(scriptResult(result).output).toBe("custom")
+  }))
+}
+
 it.instance("input block regular expressions reach the native grep tool intact", () =>
   Effect.gen(function* () {
     const instance = yield* TestInstance
@@ -594,6 +688,7 @@ it.instance("execute catalog preserves final system and OAuth rules with upstrea
       const enabled = scenario.execute
       const fixture = yield* resolveTools(model, {
         execute: enabled,
+        models: scenario.available !== 0,
         ...Object.fromEntries(notebooks.slice(scenario.available).map((name) => [name, false])),
       })
       if (fixture.user.role !== "user") throw new Error("Expected user fixture")
@@ -635,6 +730,8 @@ it.instance("execute catalog preserves final system and OAuth rules with upstrea
         expect(system.match(/^# Code Mode$/gm) ?? []).toHaveLength(enabled ? 1 : 0)
         expect(notebooks.filter((name) => prepared.tools[name])).toEqual(enabled ? [] : notebooks)
         expect(system).not.toContain("tools.$opencode.vscode_notebook_")
+        expect(system).not.toContain("tools.$opencode.models(")
+        expect(Boolean(prepared.tools.models)).toBe(!enabled && scenario.available !== 0)
         const discover = enabled && scenario.available > 0
         expect(system.match(/VS Code notebooks \(\.ipynb\).*search\(\{ query: "vscode_notebook" \}\)/g) ?? []).toHaveLength(
           discover ? 1 : 0,
@@ -971,7 +1068,8 @@ background.instance("execute composes structured todos, answers and resumable ta
   const pending = yield* Effect.promise(() => Promise.resolve(execute({code: `
     const todos = await tools.$opencode.todowrite({todos:[{content:"inspect",status:"in_progress",priority:"high"}]});
     const answers = await tools.$opencode.question({questions:[{question:"Continue?",header:"Test",options:[]}]});
-    const task = await tools.$opencode.task({description:"typed foreground",prompt:"reply",subagent_type:"general"});
+    const model = (await tools.$opencode.models({query:"gpt-5.2"})).providers[0].models[0].id;
+    const task = await tools.$opencode.task({description:"typed foreground",prompt:"reply",subagent_type:"general",model});
     const background = await tools.$opencode.task({description:"typed background",prompt:"reply",subagent_type:"general",background:true});
     return {todos,answers,task,background};
   `}, {toolCallId:"execute-values", abortSignal:new AbortController().signal, messages:[]}))).pipe(Effect.forkScoped)
@@ -986,6 +1084,9 @@ background.instance("execute composes structured todos, answers and resumable ta
   expect(data.answers).toEqual({answers:[["continue"]]})
   expect(data.task.status).toBe("completed")
   expect(data.task.content).toBe("child reply")
+  expect((yield* sessions.get(SessionID.make(data.task.sessionID))).model).toEqual({
+    id: provider.model.id, providerID: provider.model.providerID, variant: "default",
+  })
   expect(data.background.status).toBe("running")
   // 恢复身份必须与真实子调用一致，不能靠另造一个看似有效的字符串满足输出schema。
   const ids = (yield* sessions.messages({sessionID:fixture.session.id})).flatMap((message) => message.parts)
@@ -2406,6 +2507,21 @@ it.instance("published composition example samples actual files", () =>
   }),
 )
 
+for (const enabled of [true, false]) {
+  testEffect(layer({ experimentalBackgroundSubagents: true }, undefined, enabled)).instance("Task model field follows Code Mode with background enabled " + enabled, () =>
+    Effect.gen(function* () {
+      const fixture = yield* resolveTools()
+      const registry = yield* ToolRegistry.Service
+      const task = (yield* registry.tools({ providerID: provider.model.providerID, modelID: provider.model.id, agent: fixture.agent }))
+        .find(tool => tool.id === "task")
+      if (!task) throw new Error("Expected Task")
+      const schema = ToolJsonSchema.fromTool(task)
+      expect(Boolean(schema.properties?.model)).toBe(enabled)
+      expect(schema.properties?.background).toBeDefined()
+    }),
+  )
+}
+
 for (const input of [
   { flags: {} },
   { flags: { OPENCODE_CODEMODE: "false" } },
@@ -2423,6 +2539,14 @@ for (const input of [
       const mode = yield* configuration(input.config)
       const enabled = mode.enabled
       const retained = !enabled || mode.keepTools
+      const task = (yield* registry.tools({ providerID: provider.model.providerID, modelID: provider.model.id, agent: fixture.agent }))
+        .find(tool => tool.id === "task")
+      if (!task) throw new Error("Expected Task")
+      const schema = ToolJsonSchema.fromTool(task)
+      expect(Boolean(schema.properties?.model)).toBe(enabled)
+      expect(schema.properties?.background).toBeUndefined()
+      expect(fixture.tools.models).toBeUndefined()
+      expect((yield* registry.ids()).includes("models")).toBe(enabled)
       expect(Boolean(fixture.tools.execute)).toBe(enabled)
       expect(Boolean(fixture.tools.read)).toBe(retained)
       expect((yield* registry.ids()).includes("execute")).toBe(enabled)
@@ -2436,7 +2560,7 @@ for (const input of [
         sessionID: fixture.session.id,
         model: provider.model,
         agent: fixture.agent,
-        system: ['return tools.$opencode.read("mode.txt").then(page => page.content)'],
+        system: ['return [(await tools.$opencode.read("mode.txt")).content, (await tools.$opencode.models({})).providers[0].models[0].id]'],
         messages: [],
         tools: fixture.tools,
       })
@@ -2445,7 +2569,7 @@ for (const input of [
         .find((p) => p.type === "tool" && p.tool === "execute")
       expect(parent?.type === "tool" && parent.state.status).toBe("completed")
       if (parent?.type === "tool" && parent.state.status === "completed")
-        expect(parent.state.output).toContain("mode succeeds")
+        expect(JSON.parse(scriptResult(parent.state).output)).toEqual(["mode succeeds", "openai/gpt-5.2"])
       // 会话权限禁用 Execute 后，用户选择的原工具显示模式保持不变。
       yield* fixture.sessions.setPermission({
         sessionID: fixture.session.id,
@@ -2453,6 +2577,8 @@ for (const input of [
       })
       const denied = yield* resolveTools(provider.model, undefined, undefined, fixture.session.id)
       expect(denied.tools.execute).toBeUndefined()
+      expect(Boolean(denied.tools.models)).toBe(retained)
+      expect(denied.instructions).toEqual([])
       expect(Boolean(denied.tools.read)).toBe(retained)
       // 禁用 read 同时从目录移除它，脚本猜到路径也不能绕过真实权限。
       const noRead = yield* resolveTools(provider.model, { read: false })

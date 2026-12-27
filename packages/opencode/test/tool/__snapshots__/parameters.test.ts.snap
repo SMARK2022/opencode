@@ -371,6 +371,10 @@ exports[`tool parameters JSON Schema (wire shape) task 1`] = `
       ],
       "type": "string",
     },
+    "model": {
+      "description": "Only set this when the user explicitly requests a model or variant. Use providerID/modelID or providerID/modelID#variant. Look up chat models in Code Mode with tools.$opencode.models.",
+      "type": "string",
+    },
     "prompt": {
       "description": "The task for the agent to perform",
       "type": "string",

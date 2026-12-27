@@ -30,7 +30,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { isRecord } from "@/util/record"
 import { observeWorktree } from "@/util/code-input"
 import { isDeepStrictEqual } from "node:util"
-import { describeCatalog, fetchHTTP, isNotebookTool, makeExecutionBudget, type CatalogEntry } from "@/tool/code-mode" // 人工等待只暂停父执行预算。
+import { describeCatalog, fetchHTTP, isExecutePreferredTool, makeExecutionBudget, type CatalogEntry } from "@/tool/code-mode" // 人工等待只暂停父执行预算。
 
 type ToolTimingInput = {
   source: "local" | "mcp"
@@ -652,7 +652,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   const hasExecute = Boolean(eligible.execute?.runtimeParameters)
   const executeOnly = new Set(
     catalog
-      .filter((entry) => (mode.enabled && !mode.keepTools) || (hasExecute && isNotebookTool(entry)))
+      .filter((entry) => (mode.enabled && !mode.keepTools) || (hasExecute && isExecutePreferredTool(entry)))
       .map((entry) => entry.id),
   )
   const inputObservers: Record<string, SessionProcessor.StreamingTool["observeInput"]> = {
