@@ -1,12 +1,14 @@
-// Low-level OpenAI Responses WebSocket protocol helpers. Session pooling,
-// fallback, and continuation state intentionally live above this file.
-
+import { once } from "node:events"
 import WebSocket from "ws"
 import { APICallError } from "ai"
-import { ProviderError } from "@/provider/error"
-import { errorMessage } from "@/util/error"
 import { NetworkProxy } from "@opencode-ai/core/network-proxy"
+import { ProviderError } from "@/provider/error"
 import { isRecord } from "@/util/record"
+import { Option, Schema } from "effect"
+
+const parseEvent = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))
+const SUCCESS: readonly unknown[] = Object.freeze(["response.completed", "response.done"])
+const TERMINAL: readonly unknown[] = Object.freeze([...SUCCESS, "response.failed", "response.incomplete", "error"])
 
 export const PROTOCOL_HEADER = "responses_websockets=2026-02-06"
 export const MESSAGE_TOO_BIG_CLOSE_CODE = 1009
@@ -23,10 +25,10 @@ export interface StreamResponsesWebSocketOptions {
   body: Record<string, unknown>
   idleTimeout?: number
   signal?: AbortSignal
-  onFirstEvent?: (error?: WrappedError) => void
+  onEvent?: (event: Item, text: string, error?: WrappedError) =>
+    string | ProviderError.ResponseStreamError
   onComplete?: (event: Record<string, unknown>) => void
   onTerminal?: (event: Record<string, unknown>) => void
-  onRetryableTerminal?: (event: Record<string, unknown>) => Promise<WebSocket | undefined>
   onConnectionInvalid?: (error: ProviderError.ResponseStreamError, closeCode?: number) => void
   onAbort?: (error: Error) => void
 }
@@ -41,34 +43,6 @@ export function toWebSocketUrl(url: string) {
   return url.replace(/^http/, "ws")
 }
 
-export function normalizeHeaders(headers: HeadersInit | undefined): Record<string, string> {
-  const result: Record<string, string> = {}
-  if (!headers) return result
-
-  if (headers instanceof Headers) {
-    headers.forEach((value, key) => {
-      result[key.toLowerCase()] = value
-    })
-    return result
-  }
-
-  if (Array.isArray(headers)) {
-    for (const [key, value] of headers) {
-      result[key.toLowerCase()] = value
-    }
-    return result
-  }
-
-  for (const [key, value] of Object.entries(headers)) {
-    if (value != null) result[key.toLowerCase()] = value
-  }
-  return result
-}
-
-export function isAbortError(error: unknown): error is DOMException {
-  return error instanceof DOMException && error.name === "AbortError"
-}
-
 export async function connectResponsesWebSocket(options: ConnectResponsesWebSocketOptions) {
   options.signal?.throwIfAborted()
   const route = await NetworkProxy.resolveProxyRoute(
@@ -76,95 +50,59 @@ export async function connectResponsesWebSocket(options: ConnectResponsesWebSock
     "provider",
   )
   options.signal?.throwIfAborted()
-  return new Promise<WebSocket>((resolve, reject) => {
-    const headers: Record<string, string> = {
-      ...options.headers,
-      "openai-beta": options.headers["openai-beta"] ?? PROTOCOL_HEADER,
-    }
-    delete headers["content-length"]
+  const headers: Record<string, string> = {
+    ...options.headers,
+    "openai-beta": options.headers["openai-beta"] ?? PROTOCOL_HEADER,
+  }
+  delete headers["content-length"]
 
-    const connect = { headers, ...(route.type === "proxy" ? { proxy: route.proxy } : {}) }
-    const socket = new WebSocket(options.url, connect)
-    socket.on("error", () => {
-      if (socket.readyState === WebSocket.OPEN) socket.terminate()
-    })
-    const timeout = options.timeout ? AbortSignal.timeout(options.timeout) : undefined
-    function onTimeout() {
-      cleanup()
-      socket.terminate()
-      reject(new Error("WebSocket connect timed out"))
-    }
-    timeout?.addEventListener("abort", onTimeout, { once: true })
-
-    function cleanup() {
-      timeout?.removeEventListener("abort", onTimeout)
-      socket.off("open", onOpen)
-      socket.off("error", onError)
-      socket.off("close", onClose)
-      options.signal?.removeEventListener("abort", onAbort)
-    }
-
-    function onOpen() {
-      cleanup()
-      resolve(socket)
-    }
-
-    function onError(error: unknown) {
-      cleanup()
-      reject(error instanceof Error ? error : new Error(errorMessage(error), { cause: error }))
-    }
-
-    function onClose(code: number, reason: Buffer) {
-      cleanup()
-      reject(new Error(closeMessage("WebSocket closed before open", code, reason)))
-    }
-
-    function onAbort() {
-      cleanup()
-      socket.terminate()
-      reject(abortError(options.signal))
-    }
-
-    socket.once("open", onOpen)
-    socket.once("error", onError)
-    socket.once("close", onClose)
-    options.signal?.addEventListener("abort", onAbort, { once: true })
+  const connect = { headers, ...(route.type === "proxy" ? { proxy: route.proxy } : {}) }
+  const socket = new WebSocket(options.url, connect)
+  socket.on("error", () => {
+    if (socket.readyState === WebSocket.OPEN) socket.terminate()
   })
+  const timeout = options.timeout ? AbortSignal.timeout(options.timeout) : undefined
+  const signal = AbortSignal.any([options.signal, timeout].filter(s => s !== undefined))
+  try {
+    await once(socket, "open", { signal })
+    return socket
+  } catch (error) {
+    socket.terminate()
+    options.signal?.throwIfAborted()
+    if (timeout?.aborted) throw new Error("WebSocket connect timed out", { cause: error })
+    throw error
+  }
 }
 
 export function streamResponsesWebSocket(options: StreamResponsesWebSocketOptions) {
+  const { socket, onEvent = (_event, text) => text, onTerminal = () => {} } = options
   const encoder = new TextEncoder()
-
-  let socket = options.socket
-  let controller: ReadableStreamDefaultController<Uint8Array> | undefined
-  let cleanupSocket = () => {}
+  const cancel = new AbortController()
+  const signal = options.signal ?? cancel.signal
   let completed = false
-  let emitted = false
   let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let controller: ReadableStreamDefaultController<Uint8Array>
 
   function cleanup() {
+    completed = true
     if (idleTimer) clearTimeout(idleTimer)
-    cleanupSocket()
-    options.signal?.removeEventListener("abort", onAbort)
+    socket.onmessage = socket.onerror = socket.onclose = null
+    signal.removeEventListener("abort", onAbort)
   }
 
-  function terminateSocket(target = socket) {
-    target.on("error", () => {})
-    target.terminate()
-  }
-
-  function closeCompleted() {
+  function onAbort() {
+    const error = abortError(signal)
     cleanup()
-    controller?.enqueue(encoder.encode("data: [DONE]\n\n"))
-    controller?.close()
+    socket.terminate()
+    options.onAbort?.(error)
+    controller.error(error)
   }
 
   function invalidate(error: ProviderError.ResponseStreamError, closeCode?: number) {
     if (completed) return
-    completed = true
     cleanup()
     options.onConnectionInvalid?.(error, closeCode)
-    controller?.error(error)
+    controller.error(error)
   }
 
   function resetIdleTimeout(message: string) {
@@ -174,54 +112,19 @@ export function streamResponsesWebSocket(options: StreamResponsesWebSocketOption
     idleTimer = setTimeout(() => invalidate(new ProviderError.ResponseStreamError(message)), options.idleTimeout)
   }
 
-  async function onMessage(data: WebSocket.RawData, isBinary: boolean) {
-    if (completed) return
-    if (isBinary) {
-      invalidate(new ProviderError.ResponseStreamError("Unexpected binary WebSocket frame"))
-      return
+  function onMessage({ data }: WebSocket.MessageEvent) {
+    if (typeof data !== "string") {
+      return invalidate(new ProviderError.ResponseStreamError("Unexpected binary WebSocket frame"))
     }
-
-    const text = data.toString()
-    const event = (() => {
-      try {
-        const parsed = JSON.parse(text)
-        return typeof parsed === "object" && parsed !== null ? parsed : undefined
-      } catch {
-        return undefined
-      }
-    })()
-
-    if (event?.type === "error" && options.onRetryableTerminal) {
-      cleanupSocket()
-      if (idleTimer) clearTimeout(idleTimer)
-      idleTimer = undefined
-      try {
-        const next = await options.onRetryableTerminal(event)
-        if (completed) {
-          if (next) terminateSocket(next)
-          return
-        }
-        if (next) {
-          attach(next)
-          return
-        }
-      } catch (error) {
-        invalidate(
-          new ProviderError.ResponseStreamError(error instanceof Error ? error.message : String(error), {
-            cause: error,
-          }),
-        )
-        return
-      }
-    }
-
+    const text = data
+    const event: Record<string, unknown> = Option.getOrElse(parseEvent(text), () => ({}))
     const wrappedError = parseWrappedError(event, text)
-    if (wrappedError && event) {
-      if (!emitted) options.onFirstEvent?.(wrappedError)
-      completed = true
+    const frame = onEvent(event, text, wrappedError)
+    if (frame instanceof Error) return invalidate(frame)
+    if (wrappedError) {
       cleanup()
-      options.onTerminal?.(event)
-      controller?.error(
+      onTerminal(event)
+      controller.error(
         new APICallError({
           message: wrappedError.message,
           url: socket.url,
@@ -234,100 +137,45 @@ export function streamResponsesWebSocket(options: StreamResponsesWebSocketOption
       return
     }
 
-    if (!emitted) options.onFirstEvent?.()
-    controller?.enqueue(
+    controller.enqueue(
       encoder.encode(
-        `${text
+        `${frame
           .split(/\r?\n/)
           .map((line) => `data: ${line}`)
           .join("\n")}\n\n`,
       ),
     )
-    emitted = true
     resetIdleTimeout("idle timeout waiting for websocket")
-
-    if (!event) return
-
-    if (event.type === "response.completed" || event.type === "response.done") {
-      completed = true
-      options.onComplete?.(event)
-      options.onTerminal?.(event)
-      closeCompleted()
-      return
-    }
-
-    if (event.type === "response.failed" || event.type === "response.incomplete" || event.type === "error") {
-      completed = true
-      options.onTerminal?.(event)
-      closeCompleted()
-    }
-  }
-
-  function onError(error: Error) {
-    invalidate(new ProviderError.ResponseStreamError(error.message, { cause: error }))
-  }
-
-  function onClose(code: number, reason: Buffer) {
-    if (completed) return
-    invalidate(
-      new ProviderError.ResponseStreamError(closeMessage("WebSocket closed before response.completed", code, reason)),
-      code,
-    )
-  }
-
-  function onAbort() {
-    const error = abortError(options.signal)
-    if (completed) return
-    completed = true
+    if (!TERMINAL.includes(event.type)) return
+    if (SUCCESS.includes(event.type)) options.onComplete?.(event)
+    onTerminal(event)
     cleanup()
-    terminateSocket()
-    options.onAbort?.(error)
-    controller?.error(error)
-  }
-
-  function onCancel(reason: unknown) {
-    if (completed) return
-    completed = true
-    cleanup()
-    terminateSocket()
-    options.onAbort?.(cancelError(reason))
-  }
-
-  function attach(next: WebSocket) {
-    cleanupSocket()
-    socket = next
-    socket.on("message", onMessage)
-    socket.once("error", onError)
-    socket.once("close", onClose)
-    cleanupSocket = () => {
-      socket.off("message", onMessage)
-      socket.off("error", onError)
-      socket.off("close", onClose)
-    }
-    const { stream: _stream, background: _background, ...payload } = options.body
-    resetIdleTimeout("idle timeout sending websocket request")
-    socket.send(JSON.stringify({ type: "response.create", ...payload }), (error) => {
-      if (completed) return
-      resetIdleTimeout("idle timeout waiting for websocket")
-      if (error) invalidate(new ProviderError.ResponseStreamError(error.message, { cause: error }))
-    })
+    controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+    controller.close()
   }
 
   return new Response(
     new ReadableStream<Uint8Array>({
       start(next) {
         controller = next
-        options.signal?.addEventListener("abort", onAbort, { once: true })
-
-        if (options.signal?.aborted) {
-          onAbort()
-          return
-        }
-
-        attach(socket)
+        if (signal.aborted) return onAbort()
+        signal.addEventListener("abort", onAbort, { once: true })
+        socket.onmessage = onMessage
+        socket.onerror = e => invalidate(new ProviderError.ResponseStreamError(e.message, { cause: e.error }))
+        socket.onclose = e => invalidate(
+          new ProviderError.ResponseStreamError(closeMessage("WebSocket closed before response.completed", e.code, e.reason)),
+          e.code,
+        )
+        const { stream: _stream, background: _background, ...payload } = options.body
+        resetIdleTimeout("idle timeout sending websocket request")
+        socket.send(JSON.stringify({ type: "response.create", ...payload }), (error) => {
+          resetIdleTimeout("idle timeout waiting for websocket")
+          if (error) invalidate(new ProviderError.ResponseStreamError(error.message, { cause: error }))
+        })
       },
       cancel(reason) {
-        onCancel(reason)
+        cancel.abort(reason)
+        if (!completed) onAbort()
       },
     }),
     {
@@ -357,23 +205,19 @@ function parseWrappedError(event: Record<string, unknown> | undefined, body: str
   }
 }
 
-function cancelError(reason: unknown) {
-  if (isAbortError(reason)) return reason
-  if (reason instanceof Error) return reason
-  return new DOMException(typeof reason === "string" ? reason : "Aborted", "AbortError")
-}
-
 function abortError(signal: AbortSignal | undefined) {
   const reason = signal?.reason
   if (reason instanceof Error) return reason
   return new DOMException("Aborted", "AbortError")
 }
 
-function closeMessage(message: string, code: number, reason: Buffer) {
+function closeMessage(message: string, code: number, reason: string) {
   const details = [`code ${code}`]
   if (code === MESSAGE_TOO_BIG_CLOSE_CODE) details.push("message too big")
-  if (reason.length > 0) details.push(reason.toString())
+  if (reason.length > 0) details.push(reason)
   return `${message} (${details.join(": ")})`
 }
+
+type Item = Record<string, unknown>
 
 export * as OpenAIWebSocket from "./ws"

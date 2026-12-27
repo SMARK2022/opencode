@@ -362,6 +362,7 @@
         "venice-ai-sdk-provider": "2.1.1",
         "web-tree-sitter": "0.25.10",
         "which": "6.0.1",
+        "ws": "8.21.0",
         "xdg-basedir": "5.1.0",
         "zod": "catalog:",
       },
@@ -384,6 +385,7 @@
         "@types/semver": "catalog:",
         "@types/turndown": "5.0.5",
         "@types/which": "3.0.4",
+        "@types/ws": "8.18.1",
         "drizzle-kit": "catalog:",
       },
       "optionalDependencies": {
