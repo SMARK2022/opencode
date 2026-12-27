@@ -1,5 +1,6 @@
 import { Cause, Clock, Effect, Option, Schedule, Stream } from "effect"
-import { FetchHttpClient, Headers, HttpClientRequest, type HttpClientResponse } from "effect/unstable/http"
+import { FetchHttpClient, Headers, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
+import { RequestExecutor } from "../executor"
 import { FetchTiming } from "../http-timing"
 import { Auth } from "../auth"
 import { render as renderEndpoint } from "../endpoint"
@@ -207,7 +208,17 @@ export const httpJson = <Body, Frame>(input: HttpJsonInput<Body, Frame>): HttpJs
           ))
           return prepared.framing.frame(
             observeSSE(response, request, startedAt).pipe(
-              // 字节读取失败是运输故障；协议/JSON解码仍在原有不可重试分支。
+              // 进度帧已经打开流时，恢复请求的 HTTP 响应随正文错误交付。
+              Stream.tapError((error) => {
+                if (error instanceof LLMError || error.reason._tag !== "DecodeError") return Effect.void
+                const cause = error.reason.cause
+                if (!(cause instanceof Error && cause.cause instanceof Response)) return Effect.void
+                const failed = HttpClientResponse.fromWeb(prepared.request, cause.cause)
+                return Headers.CurrentRedactedNames.pipe(
+                  Effect.flatMap(names => RequestExecutor.statusError(prepared.request, names)(failed)),
+                  Effect.asVoid,
+                )
+              }),
               Stream.mapError((error) => error instanceof LLMError ? error : new LLMError({
                 module: "HttpTransport",
                 method: "frames",

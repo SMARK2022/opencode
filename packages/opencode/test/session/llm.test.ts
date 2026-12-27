@@ -2452,9 +2452,11 @@ describe("session.llm.stream", () => {
         expect(capture.body.model).toBe(model.id)
         // native 的回调必须收到真正 Responses lowering 后的同一正文，而非预编译 LLMRequest。
         expect(prepared).toHaveLength(1)
-        expect(prepared[0]).toEqual(capture.body)
+        const { type, ...body } = capture.body
+        expect(type).toBe("response.create")
+        expect(prepared[0]).toEqual({ ...body, stream: true })
         expect(prepared[0]).not.toHaveProperty("messages")
-        expect(capture.body.stream).toBe(true)
+        expect(capture.body.stream).toBeUndefined()
         expect((capture.body.reasoning as { effort?: string } | undefined)?.effort).toBe("high")
         expect(capture.body.include).toEqual(["reasoning.encrypted_content"])
         expect(JSON.stringify(capture.body.input)).toContain("You are a helpful assistant.")

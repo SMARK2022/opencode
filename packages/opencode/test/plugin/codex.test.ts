@@ -5,7 +5,7 @@ import { NetworkProxy } from "@opencode-ai/core/network-proxy"
 import { createServer, type IncomingMessage } from "node:http"
 import { type AddressInfo } from "node:net"
 import { WebSocketServer } from "ws"
-import { OpenAIWebSocketPool } from "../../src/plugin/openai/ws-pool"
+import { OpenAIWebSocketPool } from "@opencode-ai/core/provider/openai/ws-pool"
 import {
   CODEX_HEADERS,
   CODEX_USER_AGENT,

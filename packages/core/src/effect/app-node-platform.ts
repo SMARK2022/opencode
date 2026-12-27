@@ -1,6 +1,7 @@
 import { NodeFileSystem, NodePath } from "@effect/platform-node"
 import { LLMClient, RequestExecutor } from "@opencode-ai/llm/route"
-import { FileSystem, Layer, Path } from "effect"
+import { Context, FileSystem, Layer, Path } from "effect"
+import { OpenAIWebSocketPool } from "../provider/openai/ws-pool"
 import { FetchHttpClient } from "effect/unstable/http"
 import { HttpClient } from "effect/unstable/http"
 import { NetworkProxy } from "../network-proxy"
@@ -21,10 +22,22 @@ export const httpClient = makeGlobalNode({
   ))),
   deps: [],
 })
+export class Responses extends Context.Service<Responses, ReturnType<typeof OpenAIWebSocketPool.createWebSocketFetch>>()(
+  "@opencode/Responses",
+) {}
+export const responses = makeGlobalNode({
+  service: Responses,
+  layer: Layer.effect(Responses, OpenAIWebSocketPool.scoped),
+  deps: [],
+})
 export const requestExecutor = makeGlobalNode({
   service: RequestExecutor.Service,
-  layer: RequestExecutor.layer,
-  deps: [httpClient],
+  layer: RequestExecutor.layer.pipe(
+    Layer.provide(HttpClient.layerMergedContext(HttpClient.HttpClient).pipe(
+      Layer.provide(Layer.effect(FetchHttpClient.Fetch, Responses)),
+    )),
+  ),
+  deps: [httpClient, responses],
 })
 export const llmClient = makeGlobalNode({ service: LLMClient.Service, layer: LLMClient.layer, deps: [requestExecutor] })
 

@@ -8,8 +8,10 @@ import { NoSuchModelError, type Provider as SDK } from "ai"
 import { Npm } from "@opencode-ai/core/npm"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { Plugin } from "../plugin"
-import type { Hooks } from "@opencode-ai/plugin"
-import { isCodexAuthPlugin } from "../plugin/openai/codex"
+import { OpenAIWebSocketPool } from "@opencode-ai/core/provider/openai/ws-pool"
+import { LayerNodePlatform } from "@opencode-ai/core/effect/app-node-platform"
+import { EventV2Bridge } from "@/event-v2-bridge"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { type LanguageModelV3 } from "@ai-sdk/provider"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
@@ -20,7 +22,7 @@ import { iife } from "@/util/iife"
 import { Global } from "@opencode-ai/core/global"
 import path from "path"
 import { pathToFileURL } from "url"
-import { Effect, Layer, Context, Schema, Types, ScopedCache } from "effect"
+import { Effect, Layer, Context, Schema, Stream, Types, ScopedCache } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { EffectPromise } from "@/effect/promise"
@@ -310,7 +312,11 @@ function timeoutFetch(options: Record<string, any>, model: { providerID: string;
     const headerTimeoutCtl = typeof headerTimeoutMs === "number" ? timeoutController(headerTimeoutMs) : undefined
     const signals: AbortSignal[] = []
 
-    if (opts.signal) signals.push(opts.signal)
+    const caller: (AbortSignal & OpenAIWebSocketPool.SessionRequest) | null | undefined = opts.signal
+    if (caller) {
+      Object.assign(opts, { [OpenAIWebSocketPool.title]: caller[OpenAIWebSocketPool.title] })
+      signals.push(caller)
+    }
     signals.push(chunkAbortCtl.signal)
     if (headerTimeoutCtl) signals.push(headerTimeoutCtl.signal)
     // 总期限加入既有取消链，显式 false 仍关闭此期限；路由恢复必须保留同一组合信号。
@@ -1747,6 +1753,13 @@ const layer = Layer.effect(
     const modelsDevSvc = yield* ModelsDev.Service
     const runtimeFlags = yield* RuntimeFlags.Service
 
+    const responses = yield* LayerNodePlatform.Responses
+    const events = yield* EventV2Bridge.Service
+    yield* events.subscribe(SessionV1.Event.Deleted).pipe(
+      Stream.runForEach(event => Effect.sync(() => responses.remove(event.data.sessionID))),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+
     const state = yield* InstanceState.make<State>(() =>
       Effect.gen(function* () {
         const bridge = yield* EffectBridge.make()
@@ -1787,9 +1800,6 @@ const layer = Layer.effect(
           // @ts-expect-error
           providers[providerID] = mergeDeep(match, provider)
         }
-
-        const canLoadPluginAuth = (hook: Hooks, id: ProviderV2.ID, stored: boolean) =>
-          stored || (isCodexAuthPlugin(hook) && Boolean(providers[id] ?? cfg.provider?.[id]))
 
         // load plugins first so config() hook runs before reading cfg.provider
         const plugins = yield* plugin.list()
@@ -2032,7 +2042,7 @@ const layer = Layer.effect(
           if (disabled.has(providerID)) continue
 
           const stored = yield* auth.get(providerID).pipe(Effect.orDie)
-          if (!canLoadPluginAuth(plugin, providerID, Boolean(stored))) continue
+          if (!stored) continue
           if (!plugin.auth.loader) continue
 
           const options = yield* Effect.promise(() =>
@@ -2059,7 +2069,7 @@ const layer = Layer.effect(
             const aliasDB = database[aliasProviderID]
             if (!aliasDB) continue
             const stored = yield* auth.get(aliasProviderID).pipe(Effect.orDie)
-            if (!canLoadPluginAuth(plugin, aliasProviderID, Boolean(stored))) continue
+            if (!stored) continue
             if (!plugin.auth.loader) continue
             const options = yield* Effect.promise(() =>
               runWithAlias(aliasID, baseProvider, () =>
@@ -2284,6 +2294,7 @@ const layer = Layer.effect(
         const existing = s.sdk.get(key)
         if (existing) return existing
 
+        options["fetch"] ??= responses
         options["fetch"] = timeoutFetch(options, model, bridge)
         delete options["chunkTimeout"]
         delete options["headerTimeout"]
@@ -2528,7 +2539,7 @@ export function parseModel(model: string) {
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [FSUtil.node, Config.node, Auth.node, Env.node, Plugin.node, ModelsDev.node, RuntimeFlags.node],
+  deps: [FSUtil.node, Config.node, Auth.node, Env.node, Plugin.node, ModelsDev.node, RuntimeFlags.node, LayerNodePlatform.responses, EventV2Bridge.node],
 })
 
 export * as Provider from "./provider"

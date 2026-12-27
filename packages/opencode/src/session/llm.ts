@@ -33,7 +33,8 @@ import { LLMNativeRuntime } from "./llm/native-runtime"
 import { LLMRequestPrep } from "./llm/request"
 import { FreeformTools } from "./llm/freeform"
 import type { Token } from "@opencode-ai/core/util/token"
-import { PURPOSE_HEADER } from "@/plugin/openai/ws-pool"
+import { FetchHttpClient } from "effect/unstable/http"
+import { PURPOSE_HEADER, type SessionRequest, title } from "@opencode-ai/core/provider/openai/ws-pool"
 
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
 
@@ -113,6 +114,9 @@ const live: Layer.Layer<
         { concurrency: "unbounded" },
       )
 
+      const transport: SessionRequest = {
+        [title]: input.agent.name === "title",
+      }
       const isWorkflow = language instanceof GitLabWorkflowLanguageModel
       const prepared = yield* LLMRequestPrep.prepare({
         ...input,
@@ -300,7 +304,9 @@ const live: Layer.Layer<
           })
           return {
             type: "native" as const,
-            stream: native.stream,
+            stream: native.stream.pipe(
+              Stream.provideService(FetchHttpClient.RequestInit, transport),
+            ),
           }
         }
         yield* Effect.logInfo("llm runtime selected", {
@@ -408,8 +414,12 @@ const live: Layer.Layer<
                       input.model,
                       prepared.messageTransformOptions,
                     )
-                  }
-                  if (args.type === "stream") {
+                    if (transport[title]) {
+                      args.params.abortSignal = Object.assign(
+                        AbortSignal.any([args.params.abortSignal ?? input.abort]),
+                        transport,
+                      )
+                    }
                     wire.prepare(args.params)
                   }
                   if (args.type === "stream" && input.onRequestPrepared) {

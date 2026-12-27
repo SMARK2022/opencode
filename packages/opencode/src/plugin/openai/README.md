@@ -1,32 +1,7 @@
-# OpenAI Responses WebSocket
+# Responses WebSocket
 
-Enabled by default on all release channels. HTTP and WebSocket use the same system proxy and bypass rules.
+Streamed `POST /responses` requests with an existing session header can use WebSocket through the default model fetch or the built-in Codex fetch after authentication. Custom fetch implementations stay in control. There is no capability probe or provider list.
 
-## Flow
+The transport reuses connections by session, request purpose, URL and handshake headers (excluding per-request trace IDs). The WebSocket runtime negotiates frame compression. A failed upgrade sends the original request over HTTP and remembers that choice for the lane.
 
-1. A streamed `POST /responses` request arrives.
-2. If it has no `session-id` or `x-session-affinity` header, use HTTP.
-3. Title requests use HTTP.
-4. If that session's socket is busy or already in fallback mode, use HTTP.
-5. Otherwise, reuse its open socket or open a new one.
-6. Send `response.create` and return WebSocket events as SSE.
-
-## Lifetime
-
-- Connect timeout: 15 seconds.
-- Active requests use the Provider's `chunkTimeout` and total `timeout`; HTTP fallback has the same response-body protection, independent of Content-Type.
-- Unused connections are pruned after 5 minutes.
-- After a completed response, keep the socket for reuse.
-- Reuse a socket for up to 55 minutes, then replace it on the next request.
-
-## Retries
-
-- Retry WebSocket stream/setup failures up to 5 times, then use HTTP for that session until the pool entry is idle-pruned.
-- `websocket_connection_limit_reached` consumes the same retry budget and HTTP fallback.
-- If a WebSocket fails after its first event, fail it as retryable rather than replaying partial output in transport.
-- Abort or cancel closes the socket.
-
-## Next Steps
-
-- `previous_response_id` continuation.
-- Optional second WebSocket for concurrent requests in one session. Currently these use HTTP.
+After a completed response, an append-only request with compatible settings sends the new input and `previous_response_id`. Otherwise it sends the full request. Explicit continuation IDs and conversations belong to the caller. If the server rejects the automatic ID before output, the transport retries the original body once on a new connection.

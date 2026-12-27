@@ -280,7 +280,7 @@ const statusReason = (input: {
   return new UnknownProviderReason({ message: input.message, status: input.status, http: input.http })
 }
 
-const statusError =
+export const statusError =
   (request: HttpClientRequest.HttpClientRequest, redactedNames: ReadonlyArray<string | RegExp>) =>
   (response: HttpClientResponse.HttpClientResponse) =>
     Effect.gen(function* () {

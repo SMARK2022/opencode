@@ -5,7 +5,7 @@ import type { Auth } from "@opencode-ai/sdk/v2"
 import { OAUTH_DUMMY_KEY } from "../../auth"
 import { setTimeout as sleep } from "node:timers/promises"
 import { createServer } from "http"
-import { OpenAIWebSocketPool } from "./ws-pool"
+import { OpenAIWebSocketPool } from "@opencode-ai/core/provider/openai/ws-pool"
 import { OauthCallbackPage } from "@opencode-ai/core/oauth/page"
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -277,32 +277,23 @@ function waitForOAuthCallback(pkce: PkceCodes, state: string): Promise<TokenResp
   })
 }
 
-const codexHooks = new WeakSet<Hooks>()
-
-export function isCodexAuthPlugin(hooks: Hooks) {
-  return codexHooks.has(hooks)
-}
-
 export async function BuiltinCodexAuthPlugin(input: PluginInput) {
-  const hooks = await CodexAuthPlugin(input, { experimentalWebSockets: true })
-  codexHooks.add(hooks)
-  return hooks
+  return CodexAuthPlugin(input, { experimentalWebSockets: true })
 }
 
 export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPluginOptions = {}): Promise<Hooks> {
   const issuer = options.issuer ?? ISSUER
   const codexApiEndpoint = options.codexApiEndpoint ?? CODEX_API_ENDPOINT
-  let websocketFetchInstalled = false
-  const websocketFetches: Array<ReturnType<typeof OpenAIWebSocketPool.createWebSocketFetch>> = []
+  let websocketFetch: ReturnType<typeof OpenAIWebSocketPool.createWebSocketFetch> | undefined
 
   return {
     async dispose() {
-      for (const websocketFetch of websocketFetches) websocketFetch.close()
-      websocketFetches.length = 0
+      websocketFetch?.close()
     },
     async event(input) {
-      if (input.event.type !== "session.deleted") return
-      for (const websocketFetch of websocketFetches) websocketFetch.remove(input.event.properties.info.id)
+      if (input.event.type === "session.deleted") {
+        websocketFetch?.remove(input.event.properties.info.id)
+      }
     },
     provider: {
       id: "openai",
@@ -348,19 +339,8 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
       provider: "openai",
       async loader(getAuth: () => Promise<Auth | undefined>) {
         const auth = await getAuth()
-        const websocketFetch = options.experimentalWebSockets
-          ? OpenAIWebSocketPool.createWebSocketFetch({
-              // 独立 serve 未安装全局包装，池内 HTTP 回退仍须统一选路。
-              httpFetch: Object.assign(
-                (request: RequestInfo | URL, init?: RequestInit) =>
-                  NetworkProxy.fetch(request, { ...init, purpose: "provider" }),
-                { preconnect: fetch.preconnect },
-              ),
-            })
-          : undefined
-        if (websocketFetch) {
-          websocketFetches.push(websocketFetch)
-          websocketFetchInstalled = true
+        if (options.experimentalWebSockets) {
+          websocketFetch ??= OpenAIWebSocketPool.createWebSocketFetch()
         }
         if (auth?.type !== "oauth") return websocketFetch ? { fetch: websocketFetch } : {}
 
@@ -591,14 +571,9 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
     },
     "chat.headers": async (input, output) => {
       if (input.model.providerID !== "openai") return
-      // #169：openai oauth 会话对外伪装 Codex TUI，保留 tip session-id / title 头
       Object.assign(output.headers, CODEX_HEADERS)
       // 兼容代理识别连字符session-id；保留完整Session身份，不能替换为缩短的正文缓存键。
       output.headers["session-id"] = input.sessionID
-      // Temporary fetch-layer hack: title generation currently shares the conversation
-      // session ID, so the OpenAI plugin marks it for HTTP fallback until transport
-      // context can be passed directly instead of smuggled through headers.
-      if (websocketFetchInstalled && input.agent === "title") output.headers[OpenAIWebSocketPool.TITLE_HEADER] = "true"
     },
     "chat.params": async (input, output) => {
       if (input.model.providerID !== "openai") return

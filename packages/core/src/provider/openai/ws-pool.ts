@@ -1,13 +1,15 @@
 import WebSocket from "ws"
-import { ProviderError } from "@/provider/error"
 import { isDeepStrictEqual } from "node:util"
-import { Option, Schema } from "effect"
-import { isRecord } from "@/util/record"
-import { NetworkProxy } from "@opencode-ai/core/network-proxy"
+import { Effect, Option, Schema } from "effect"
+import { isRecord } from "../../util/record"
+import { NetworkProxy } from "../../network-proxy"
 import { OpenAIWebSocket } from "./ws"
 
 export const TITLE_HEADER = "x-opencode-title"
 export const PURPOSE_HEADER = "x-opencode-request-purpose"
+
+export const title = Symbol("responses.title")
+export type SessionRequest = RequestInit & { [title]?: boolean }
 
 const parse = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 
@@ -38,6 +40,7 @@ interface PoolEntry {
   socket?: WebSocket
   connectedAt?: number
   headers?: Record<string, string>
+  previous?: OpenAIWebSocket.Checkpoint
   lastUsedAt: number
   busy: boolean
   fallback: boolean
@@ -56,12 +59,12 @@ export function createWebSocketFetch(options: CreateWebSocketFetchOptions = {}) 
   const pruneTimer = setInterval(() => prune(), Math.min(idleTimeout, 60_000))
   pruneTimer.unref()
 
-  async function websocketFetch(input: Parameters<typeof fetch>[0], init: RequestInit = {}): Promise<Response> {
+  async function websocketFetch(input: Parameters<typeof fetch>[0], init: SessionRequest = {}): Promise<Response> {
     const url = input instanceof Request ? input.url : String(input)
     const headers = new Headers(init.headers)
     const key = sessionKey(headers, url)
     const httpInit = withoutInternalHeaders(init, headers)
-    if (!key) return httpFetch(input, httpInit)
+    if (!key || init[title]) return httpFetch(input, httpInit)
     const entry: PoolEntry = pool.get(key) ?? {
       lastUsedAt: Date.now(), busy: false, fallback: false, streamFailures: 0,
     }
@@ -77,46 +80,70 @@ export function createWebSocketFetch(options: CreateWebSocketFetchOptions = {}) 
       entry.streamFailures = failures
     }
 
-    const signal = init.signal ?? new AbortController().signal
-    const connection = await socket(entry, target, Object.fromEntries(headers), options, signal)
-    if (!connection) return httpFetch(input, httpInit)
-    const first = Promise.withResolvers<boolean | OpenAIWebSocket.WrappedError>()
-    const request: OpenAIWebSocket.StreamResponsesWebSocketOptions = {
-      socket: connection,
-      body,
-      signal,
-      idleTimeout: options.idleTimeout,
-      onEvent(event, text, error) {
-        const rejected = connectionLimitError(event)
-        if (rejected instanceof Error) return rejected
-        first.resolve(error ?? true)
-        return event.type === "response.done" ? JSON.stringify({ ...event, type: "response.completed" }) : text
-      },
-      onTerminal(event) {
-        release()
-        if (event.type !== "response.completed" && event.type !== "response.done") return invalidate(entry)
-      },
-      onConnectionInvalid(_error, closeCode) {
-        release(entry.streamFailures + 1)
-        const large = closeCode === OpenAIWebSocket.MESSAGE_TOO_BIG_CLOSE_CODE
-        entry.fallback = large || entry.streamFailures > (options.streamRetries ?? 5)
-        invalidate(entry)
-        first.resolve(!entry.fallback)
-      },
-      onAbort(error) {
-        release()
-        invalidate(entry)
-        first.reject(error)
-      },
+    const cancel = new AbortController()
+    const signal = init.signal ? AbortSignal.any([init.signal, cancel.signal]) : cancel.signal
+    const settings = [entry, target, Object.fromEntries(headers), options, signal] as const
+    const initHTTP = { ...httpInit, signal }
+    const send = async (socket: WebSocket | undefined): Promise<Response> => {
+      if (!socket) return httpFetch(input, initHTTP)
+      const first = Promise.withResolvers<boolean | OpenAIWebSocket.WrappedError | Response>()
+      const turn = OpenAIWebSocket.createContinuation(body, entry.previous)
+      let delta = turn?.delta
+      let started = false
+      const request: OpenAIWebSocket.StreamResponsesWebSocketOptions = {
+        socket,
+        body: delta ?? body,
+        signal,
+        cancel,
+        idleTimeout: options.idleTimeout,
+        onEvent(event, text, error) {
+          const rejected = OpenAIWebSocket.rejection(event, error?.status)
+          if (delta && rejected) {
+            invalidate(entry)
+            const retry = connect(...settings).then(send)
+            if (started) return retry
+            first.resolve(retry)
+            return undefined
+          }
+          if (turn?.observe(event)) delta = undefined
+          started = true
+          if (rejected instanceof Error) {
+            first.resolve(false)
+            return rejected
+          }
+          first.resolve(error ?? true)
+          return event.type === "response.done" ? JSON.stringify({ ...event, type: "response.completed" }) : text
+        },
+        onTerminal(event) {
+          release()
+          if (event.type !== "response.completed" && event.type !== "response.done") return invalidate(entry)
+          entry.previous = turn?.checkpoint(event)
+        },
+        onConnectionInvalid(_error, closeCode) {
+          release(entry.streamFailures + 1)
+          const large = closeCode === OpenAIWebSocket.MESSAGE_TOO_BIG_CLOSE_CODE
+          entry.fallback = large || entry.streamFailures > (options.streamRetries ?? 5)
+          invalidate(entry)
+          first.resolve(false)
+        },
+        onAbort(error) {
+          release()
+          invalidate(entry)
+          first.reject(error)
+        },
+      }
+      const response = OpenAIWebSocket.streamResponsesWebSocket(request)
+      const result = await first.promise
+      if (result instanceof Response) return result
+      if (result === false && entry.fallback) return httpFetch(input, initHTTP)
+      if (typeof result === "boolean" || result.status < 200 || result.status > 599) return response
+      return new Response(result.body, {
+        status: result.status,
+        headers: { "content-type": "application/json", ...result.headers },
+      })
     }
-    const response = OpenAIWebSocket.streamResponsesWebSocket(request)
-    const result = await first.promise
-    if (result === false) return httpFetch(input, httpInit)
-    if (typeof result === "boolean" || result.status < 200 || result.status > 599) return response
-    return new Response(result.body, {
-      status: result.status,
-      headers: { "content-type": "application/json", ...result.headers },
-    })
+
+    return connect(...settings).then(send)
   }
 
   function prune() {
@@ -150,16 +177,7 @@ export function createWebSocketFetch(options: CreateWebSocketFetchOptions = {}) 
   return websocketFetch
 }
 
-const CONNECTION_LIMIT_REACHED_CODE = "websocket_connection_limit_reached"
-
-function connectionLimitError(event: Record<string, unknown>) {
-  if (event.type !== "error" || !isRecord(event.error) || event.error.code !== CONNECTION_LIMIT_REACHED_CODE) return undefined
-  return new ProviderError.ResponseStreamError(
-    typeof event.error.message === "string" ? event.error.message : CONNECTION_LIMIT_REACHED_CODE,
-  )
-}
-
-async function socket(
+async function connect(
   entry: PoolEntry,
   url: string,
   headers: Record<string, string>,
@@ -199,6 +217,7 @@ function invalidate(entry: PoolEntry) {
   entry.socket?.terminate()
   entry.socket = undefined
   entry.headers = undefined
+  entry.previous = undefined
   entry.connectedAt = undefined
 }
 
@@ -208,5 +227,10 @@ export function withoutInternalHeaders(init: RequestInit, headers = new Headers(
   headers.delete(PURPOSE_HEADER)
   return { ...init, headers }
 }
+
+export const scoped = Effect.acquireRelease(
+  Effect.sync(() => createWebSocketFetch()),
+  pool => Effect.sync(pool.close),
+)
 
 export * as OpenAIWebSocketPool from "./ws-pool"
