@@ -11,18 +11,15 @@
 //   bun script/guard/ci.ts nightly-base <site/data/index.json>
 //       nightly 的对比基准：看板里最近一次测过、且是 HEAD 祖先的提交；HEAD 已测过时 skip=true
 import { appendFileSync } from "node:fs"
-import { PROTECTED_GLOBS, PROTECTED_PATHS } from "./rules"
-import { guardPlan } from "./affected-rules"
+import {
+  flag,
+  git,
+  diffPaths,
+  pathList,
+} from "./core/snapshot"
+import { guardPlan, isProtected } from "./core/scope"
 import { gh, preflightRuns, preflightState } from "./preflight"
 import { isCompleteBench } from "./report"
-
-// 不依赖 ./lib（它会加载 typescript）：plan 任务只装 bun，不装工作区依赖
-const flag = (a: string[], name: string) => (a.includes(name) ? a[a.indexOf(name) + 1] : undefined)
-const posix = (p: string) => p.replaceAll("\\", "/")
-function git(cwd: string, ...a: string[]) {
-  const p = Bun.spawnSync(["git", "-C", cwd, ...a], { stdout: "pipe", stderr: "pipe" })
-  return { ok: p.exitCode === 0, out: p.stdout.toString().trim(), err: p.stderr.toString().trim() }
-}
 
 const repo = process.cwd()
 const [cmd, ...args] = import.meta.main ? process.argv.slice(2) : []
@@ -78,13 +75,8 @@ if (cmd === "plan") {
   const head = flag(args, "--head") ?? "HEAD"
   const from = must(git(repo, "rev-parse", "--verify", `${base}^{commit}`), "解析比较基准")
   const to = must(git(repo, "rev-parse", "--verify", `${head}^{commit}`), "解析待检提交")
-  const files = must(git(repo, "diff", "--name-only", "-z", "--no-renames", from, to), "git diff")
-    .split("\0")
-    .map(posix)
-    .filter(Boolean)
-  const protectedHit = files.filter(
-    (f) => PROTECTED_PATHS.some((p) => f === p || f.startsWith(p)) || PROTECTED_GLOBS.some((re) => re.test(f)),
-  )
+  const files = pathList(must(diffPaths(repo, from, to), "git diff"))
+  const protectedHit = files.filter(isProtected)
   if (protectedHit.length) console.log(`受保护路径改动：\n  ${protectedHit.join("\n  ")}`)
   const plan = guardPlan(files, repo, flag(args, "--platforms"))
   const previous =

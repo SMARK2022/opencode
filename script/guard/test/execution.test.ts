@@ -6,11 +6,11 @@ import { mkdtemp, readdir, rm } from "node:fs/promises"
 import {
   GATE_STEP,
   environmentFailure,
-  preflightPlatforms,
   preflightRuns,
   preflightState,
   type PreflightRun,
 } from "../preflight"
+import { preflightPlatforms } from "../core/scope"
 
 const base = "1".repeat(40)
 
@@ -362,7 +362,13 @@ test("leak checks respect suite ownership and concurrent cleanup", async () => {
     `,
     )
     const result = Bun.spawnSync(
-      [process.execPath, "test", "--preload", path.resolve(import.meta.dir, "../leak-preload.ts"), file],
+      [
+        process.execPath,
+        "test",
+        "--preload",
+        path.resolve(import.meta.dir, "../testing/leak-preload.ts"),
+        file,
+      ],
       { cwd: dir, stdout: "pipe", stderr: "pipe" },
     )
     expect(result.exitCode).toBe(0)
@@ -376,7 +382,13 @@ async function leakRun(source: string) {
   try {
     await Bun.write(path.join(dir, "case.test.ts"), source)
     const result = Bun.spawnSync(
-      [process.execPath, "test", "--preload", path.resolve(import.meta.dir, "../leak-preload.ts"), "./case.test.ts"],
+      [
+        process.execPath,
+        "test",
+        "--preload",
+        path.resolve(import.meta.dir, "../testing/leak-preload.ts"),
+        "./case.test.ts",
+      ],
       { cwd: dir, stdout: "pipe", stderr: "pipe" },
     )
     return { code: result.exitCode, output: result.stderr.toString() }

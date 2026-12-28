@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test"
 import path from "node:path"
 import os from "node:os"
 import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises"
-import { posix } from "../lib"
+import { posix } from "../core/snapshot"
 
 const CHECK = path.join(import.meta.dir, "..", "check.ts")
 const PKGS: Record<string, string> = {
@@ -144,7 +144,7 @@ describe("依赖矩阵 B1：值、类型、动态、re-export、require、import
     const clean = "export function pull(): void {}"
     await using fx = await fixture({
       [core]: clean,
-      [file]: 'import { pull } from "@opencode-ai/core/data"; export function run() { pull() }',
+      [file]: 'import { pull } from "@opencode-ai/core/data"; export function run() { pull(); return 1 }',
     })
     const pkg = JSON.stringify({ name: "@opencode-ai/core", exports: { "./*": "./src/*.ts" } })
     await fx.write("packages/core/package.json", pkg)
@@ -169,7 +169,7 @@ describe("依赖矩阵 B1：值、类型、动态、re-export、require、import
     await fx.run("--write-baseline")
     const promised = "export function pull(): Promise<void> { return Promise.resolve() }"
     await fx.write(core, input.failing || input.vendor ? promised : clean)
-    await fx.write(file, 'import { pull } from "@opencode-ai/core/data"; export function run() { pull(); }')
+    await fx.write(file, 'import { pull } from "@opencode-ai/core/data"; export function run() { pull(); return 1; }')
     fx.git("add", "packages")
     await fx.write(core, input.failing ? clean : promised)
     const result = await fx.run("--staged")
@@ -257,7 +257,7 @@ describe("能力与写法棘轮", () => {
     ]))
   test("测试里 new Function 执行源码 → 失败", () =>
     expectRules({ "packages/tui/test/a.test.ts": `const f = new Function("return 1")\nf()` }, ["test-source-exec"]))
-  test("注释允许跨文件等量改写，暂存总数增加才失败", async () => {
+  test("注释允许跨文件等量改写，暂存区只增注释时失败", async () => {
     const a = "packages/core/src/a.ts"
     const b = "packages/core/test/b.test.tsx"
     await using fx = await fixture({ [a]: "// #517\nexport const a = 1" })
@@ -272,6 +272,44 @@ describe("能力与写法棘轮", () => {
     const result = await fx.run("--staged")
     expect(result.rules).toEqual(["comment"])
     expect(result.json.totals.comment).toEqual({ current: 3, baseline: 1 })
+  })
+  test("注释净增时，每个文件按自身新增代码行数计算 5% 额度", async () => {
+    const a = "packages/core/src/a.ts"
+    const b = "packages/core/test/b.test.ts"
+    const doc = "packages/core/README.md"
+    const code = (n: number) => Array.from({ length: n }, (_, i) => `export const value${i} = ${i}`).join("\n")
+    const original = "// original\nexport const url = 'https://example.com'"
+    await using fx = await fixture({ [a]: original })
+    await fx.run("--write-baseline")
+    const check = () => fx.run("--files", `${a},${b},${doc}`, "--syntax-only")
+    await fx.write(doc, "text\n".repeat(100))
+    await fx.write(a, `${original}\n\n/* added */\n`)
+    await fx.write(b, code(100))
+    const borrowed = await check()
+    expect(borrowed.rules).toEqual(["comment"])
+    expect(borrowed.json.violations[0].file).toBe(a)
+    await fx.write(a, `${original}\n/* added */\n${code(19)}`)
+    expect((await check()).rules).toEqual(["comment"])
+    await fx.write(a, `${original}\n/* added */\n${code(20)}`)
+    expect((await check()).code).toBe(0)
+    const revised = "// revised\nexport const url = 'https://example.com' // added"
+    await fx.write(a, `${revised}\n${code(39)}`)
+    const excess = await check()
+    expect(excess.rules).toEqual(["comment"])
+    expect(excess.json.notes.join()).toContain(`${a} 新增代码 39 行，新增或改写注释 2 条，允许 1 条`)
+    await fx.write(a, `${revised}\n${code(40)}`)
+    await fx.write(b, `// other\n${code(19)}`)
+    const other = await check()
+    expect(other.rules).toEqual(["comment"])
+    expect(other.json.violations[0].file).toBe(b)
+    await fx.write(b, `// other\n${code(20)}`)
+    fx.git("add", a, b, doc)
+    await fx.write(b, `// other\n${code(19)}`)
+    const staged = await fx.run("--staged")
+    expect(staged.code).toBe(0)
+    expect(staged.json.totals.comment).toEqual({ current: 3, baseline: 1 })
+    fx.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "code and comments")
+    expect((await fx.run("--commit", "HEAD", "--changed-since", "HEAD^")).code).toBe(0)
   })
   test("新增合法的可选值检查通过", async () => {
     const r = await expectRules({ "packages/core/src/a.ts": `export const f = (a?: { b?: number }) => a?.b ?? 0` }, [])

@@ -10,7 +10,8 @@
 //   GUARD_IDLE=off|static|full   回合结束检查：关闭 / 只静态 / 静态 + 受影响测试（默认 full）
 import path from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
-import { isGuardPath } from "../../script/guard/rules"
+import { PATCH_BUDGET, PLAN_MAX_CHARS, PLAN_MAX_LINES } from "../../script/guard/core/policy"
+import { EDIT_SOURCE, isGuardPath, PATCH, PLAN } from "../../script/guard/core/scope"
 
 const EDIT_TOOLS = new Set(["edit", "write", "patch", "apply_patch", "multiedit"])
 const SHELL_TOOLS = new Set(["bash", "shell"])
@@ -62,7 +63,28 @@ export const GuardPlugin: Plugin = async ({ $, client, directory }) => {
       const gate = edited.filter(isGuardPath)
       if (gate.length)
         output.output += `\n\n[guard] 提醒：${gate.join("、")} 属于门禁（规则、基线、预算、hook、CI）。提交时写明 Guard-Change: 理由，沿用既有审批策略；不要为了让检查通过而放宽规则或提高基线。`
-      const files = edited.filter((f) => /^packages\/.*\.[cm]?[jt]sx?$/.test(f))
+      const plans = edited.filter((file) => PLAN.test(file))
+      const patches = edited.filter((file) => PATCH.test(file))
+      if (plans.length || patches.length) {
+        const { planSize, patchSize } = await import("../../script/guard/rules/size")
+        for (const plan of plans) {
+          const file = Bun.file(path.join(worktree, plan))
+          if (!(await file.exists())) continue
+          const size = planSize(await file.text())
+          if (size.overLines || size.overChars)
+            output.output += `\n\n[guard] 提示（提交将被 plan-size 阻断）：${plan} 当前 ${size.lines} 行 / ${size.chars} 字符，超出上限（${PLAN_MAX_LINES} 行 / ${PLAN_MAX_CHARS} 字符），请合并重复章节并裁剪淘汰细节，勿拼接超长行。`
+        }
+        for (const patchFile of patches) {
+          const file = Bun.file(path.join(worktree, patchFile))
+          if (!(await file.exists())) continue
+          const size = patchSize(await file.text())
+          if (size.newFile)
+            output.output += `\n\n[guard] 提示（提交将被 patch-new-file 阻断）：${patchFile} 包含 new file mode。请将新增源码移入 packages/*/src/。`
+          if (size.overBudget)
+            output.output += `\n\n[guard] 提示（提交将被 patch-size 阻断）：${patchFile} 净增 ${size.net} 行，超出上限 ${PATCH_BUDGET} 行。尽量在业务包中封装适配，或提交时写 Guard-Allow-Large: 理由。`
+        }
+      }
+      const files = edited.filter((file) => EDIT_SOURCE.test(file))
       if (!files.length) return
       const r = await $`bun script/guard/check.ts ${worktree} --files ${files.join(",")} --syntax-only`
         .cwd(worktree)

@@ -3,8 +3,8 @@ import path from "node:path"
 import os from "node:os"
 import { mkdtemp, rm, symlink } from "node:fs/promises"
 import { planAffected } from "../affected"
-import { buildCoverageMap, selectTests, type CoverageMap } from "../select-tests"
-import { guardPlan } from "../affected-rules"
+import { buildCoverageMap, selectTests, type CoverageMap } from "../testing/coverage"
+import { guardPlan } from "../core/scope"
 
 const fixtures: string[] = []
 afterEach(async () => {

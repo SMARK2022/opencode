@@ -18,11 +18,19 @@
 import path from "node:path"
 import os from "node:os"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { git, gitPath, flag, posix, originRepo, exportCommit } from "./lib"
-import { MAIN_BRANCH, PROTECTED_PATHS, PROTECTED_GLOBS } from "./rules"
-import { guardPlan, ALWAYS_RUN } from "./affected-rules"
-import { HTTPAPI, HTTP_MODES } from "./affected"
-import { selectTests } from "./select-tests"
+import {
+  diffPaths,
+  exportCommit,
+  flag,
+  git,
+  gitPath,
+  pathList,
+  pendingPaths,
+  posix,
+} from "./core/snapshot"
+import { MAIN_BRANCH } from "./core/policy"
+import { guardPlan, HTTPAPI, HTTP_MODES, isProtected, ROOT_INPUT } from "./core/scope"
+import { coveragePlan, syncMaps, type Plan } from "./testing/coverage"
 import { UI } from "./ui"
 
 const args = process.argv.slice(2)
@@ -32,18 +40,11 @@ const here = import.meta.dir
 const ci = process.env.GITHUB_ACTIONS === "true"
 const testsMode = ci ? undefined : process.env.GUARD_TESTS
 const started = performance.now()
-const failures: {
-  title: string
-  code: number
-  out: string
-  log: string
-  summary: string[]
-}[] = []
+const failures: UI.Failure[] = []
 const notes: string[] = []
 let waiting = ""
 
-type Progress = { feed: (text: string) => void; render: () => string; result: () => string }
-type StepOptions = { cwd?: string; states?: Record<number, UI.State>; progress?: Progress }
+type StepOptions = { cwd?: string; states?: Record<number, UI.State>; progress?: UI.Progress }
 
 // 运行一个步骤：实时显示，结束后一行结果；失败时保留输出与完整日志
 async function step(name: string, detail: string, cmd: string[], opts: StepOptions = {}) {
@@ -77,7 +78,7 @@ async function step(name: string, detail: string, cmd: string[], opts: StepOptio
       code,
       out,
       log: saveLog(`${name}-${detail}`, out),
-      summary: cmd[0] === "bun" && cmd[1] === "test" ? failureSummary(out) : [],
+      summary: cmd[0] === "bun" && cmd[1] === "test" ? UI.failureSummary(out) : [],
     })
   // 通过时也转出放行记录，让人看到哪些提交是按 Guard-Allow-Large 放行的
   if (state === "ok")
@@ -101,12 +102,7 @@ async function ruleCheck(detail: string, params: string[], base: string, files: 
     const result = await check("规则检查", policy.dir)
     if (result.state !== "ok") return
 
-    const changed = files.some(
-      (file) =>
-        PROTECTED_PATHS.some((prefix) => file.startsWith(prefix)) ||
-        PROTECTED_GLOBS.some((pattern) => pattern.test(file)),
-    )
-    if (!changed) return
+    if (!files.some(isProtected)) return
 
     // 此处只加载候选规则；受检源码快照由 check.ts 导出。
     const tree = params.includes("--staged") ? git(repo, "write-tree") : undefined
@@ -137,89 +133,7 @@ function saveLog(name: string, text: string) {
   return posix(path.relative(repo, file))
 }
 
-function failureSummary(output: string) {
-  const entries: string[] = []
-  let details: string[] = []
-  let frame = ""
-  // Bun 先打印报错，再打印 (fail)；末尾的失败清单会重复用例名。
-  for (const raw of Bun.stripANSI(output).split("\n")) {
-    const line = raw.trim()
-    if (/^\d+ tests? failed:$/.test(line)) break
-    if (line.startsWith("(fail)")) {
-      const context = [...details, frame].filter(Boolean).map((s) => `   ${s}`)
-      entries.push([`${entries.length + 1}. ${line}`, ...context].join("\n"))
-    }
-    if (/^\((fail|pass)\)|^\.+$/.test(line)) {
-      details = []
-      frame = ""
-    } else if (/^(?:[\w.]*error|timeout):/i.test(line)) {
-      details = [line.slice(0, 240)]
-      frame = ""
-    } else if (details.length && details.length < 3 && /^(?:Expected:|Received:|\+\s)/.test(line)) {
-      details.push(line.slice(0, 240))
-    } else if (details.length && !frame && /^at\s/.test(line)) {
-      frame = line.slice(0, 240)
-    }
-  }
-  return entries
-}
-
-// 覆盖率图由 nightly 发布到 release「guard-coverage-map」；本地没有或超过一天才去取（GUARD_MAP_SYNC=off 关闭）
-function syncMaps() {
-  if (process.env.GUARD_MAP_SYNC === "off" || testsMode === "off") return
-  const dir = gitPath(repo, "guard-cache")
-  const probe = Bun.file(path.join(dir, "coverage-map-opencode.json"))
-  if (probe.size > 0 && Date.now() - probe.lastModified < 86_400_000) return
-  const slug = originRepo(repo)
-  const cmd = [
-    "gh",
-    "release",
-    "download",
-    "guard-coverage-map",
-    ...(slug ? ["-R", slug] : []),
-    "--pattern",
-    "coverage-map-*.json",
-    "--dir",
-    dir,
-    "--clobber",
-  ]
-  const r = Bun.which("gh") ? Bun.spawnSync(cmd, { cwd: repo, stdout: "pipe", stderr: "pipe" }) : undefined
-  if (r?.exitCode !== 0)
-    notes.push("没有取到覆盖率图（gh release download guard-coverage-map），本次按静态依赖图选测试")
-}
-
-// ── 选测试：静态依赖图给出计划；覆盖率图可用时以它为准（静态图经测试夹具几乎连到全部测试，单靠它常升级为全量）──
-type Plan = {
-  pkg: string
-  full: boolean
-  tests: string[]
-  via: string
-  command: string[]
-}
-
 async function planTests(files: string[]) {
-  const selection = await staticPlan(files)
-  for (const plan of selection.plans) {
-    if (plan.pkg === "script/guard" || plan.full) continue
-    const map = gitPath(repo, "guard-cache", `coverage-map-${plan.pkg.split("/").slice(1).join("-")}.json`)
-    if (!Bun.file(map).size) continue
-
-    // 覆盖率图是可选输入；读取或比较失败时保留已经算好的静态计划。
-    const dir = path.join(repo, plan.pkg)
-    const pick = await selectTests(dir, map, files, plan.tests).catch(() => undefined)
-    if (!pick || pick.mode === "stale") continue
-    if (pick.unmapped?.length) {
-      plan.tests = [...new Set([...plan.tests, ...(pick.tests ?? [])])]
-      continue
-    }
-    plan.full = pick.mode === "full"
-    plan.tests = [...new Set([...(pick.tests ?? []), ...plan.tests.filter((f) => ALWAYS_RUN.some((re) => re.test(f)))])]
-    plan.via = "覆盖率图"
-  }
-  return { plans: selection.plans.filter((p) => p.full || p.tests.length), inputs: selection.inputs }
-}
-
-async function staticPlan(files: string[]) {
   const cache = gitPath(repo, "guard-cache")
   mkdirSync(cache, { recursive: true })
   const dir = mkdtempSync(path.join(cache, "affected-"))
@@ -235,58 +149,9 @@ async function staticPlan(files: string[]) {
       out,
     ])
     if (r.state !== "ok") throw new Error(r.out)
-    const result: { plan: (Omit<Plan, "full" | "via"> & { mode: string })[]; inputs: string[] } =
-      await Bun.file(out).json()
-    return {
-      plans: result.plan.map((p) => ({ ...p, full: p.mode === "full", via: "静态依赖图" })),
-      inputs: result.inputs,
-    }
+    return coveragePlan(repo, files, await Bun.file(out).json())
   } finally {
     rmSync(dir, { recursive: true, force: true })
-  }
-}
-
-// bun test --dots：每个通过的用例输出一个点，失败输出 (fail) 行；总数按测试文件里的 test()/it() 估算
-const CASE = /^\s*(?:test|it)(?:\.(?:skip|todo|only|if\([^)]*\)|each\([^)]*\)|concurrent|serial|failing))*\s*\(/gm
-async function estimateCases(cwd: string, files: string[]) {
-  const list = files.length
-    ? files
-    : await Array.fromAsync(new Bun.Glob("**/*.test.{ts,tsx}").scan({ cwd })).then((all) =>
-        all.filter((f) => !f.includes("node_modules")),
-      )
-  let n = 0
-  for (const f of list)
-    n += (
-      (
-        await Bun.file(path.join(cwd, f))
-          .text()
-          .catch(() => "")
-      ).match(CASE) ?? []
-    ).length
-  return n
-}
-
-function testProgress(total: number): Progress {
-  let pass = 0
-  let fail = 0
-  let tail = ""
-  const dots = () => (/^\.+$/.test(tail) ? tail.length : 0)
-  return {
-    feed(text) {
-      const lines = (tail + text).split("\n")
-      tail = lines.pop() ?? ""
-      for (const l of lines) {
-        if (/^\.+$/.test(l)) pass += l.length
-        else if (l.startsWith("(fail)")) fail++
-      }
-    },
-    render() {
-      const done = pass + dots() + fail
-      const failed = fail ? `  ${UI.red(`✗${fail}`)}` : ""
-      // 估算偏低（循环生成用例等）时不再画进度条，只计数
-      return done < total ? `${UI.bar(done / total)} ${done}/~${total}${failed}` : `${done} 个用例${failed}`
-    },
-    result: () => `${pass + dots()} 通过${fail ? ` · ${UI.red(`${fail} 失败`)}` : ""}`,
   }
 }
 
@@ -319,8 +184,8 @@ function testJobs(plans: Plan[]) {
         step(
           "测试",
           `${plan.pkg} · ${scope} · ${plan.via}`,
-          [...plan.command, "--dots", "--preload", path.join(here, "leak-preload.ts"), ...rel],
-          { cwd, progress: testProgress(await estimateCases(cwd, rel)) },
+          [...plan.command, "--dots", "--preload", path.join(here, "testing", "leak-preload.ts"), ...rel],
+          { cwd, progress: await UI.testProgress(cwd, rel) },
         ),
     ]
     return [
@@ -367,9 +232,6 @@ async function preflight(sha: string, base: string, plan: ReturnType<typeof guar
   if (r.state === "wait") waiting = "通过后再 push 一次即可，本地不用等"
 }
 
-// 会影响测试结果的仓库根配置
-const ROOT_INPUT = /^(package\.json|bun\.lock|bunfig\.toml|tsconfig[^/]*\.json|patches\/)/
-
 async function push() {
   const revision = git(repo, "rev-parse", "--verify", `${flag(args, "--sha") ?? "HEAD"}^{commit}`)
   if (!revision.ok) throw new Error(`无法解析待推送提交：${revision.err}`)
@@ -378,9 +240,9 @@ async function push() {
   const comparison = git(repo, "rev-parse", "--verify", `${since}^{commit}`)
   if (!comparison.ok) throw new Error(`无法解析比较基准：${comparison.err}`)
   const base = comparison.out
-  const diff = git(repo, "diff", "--name-only", "-z", "--no-renames", base, sha)
+  const diff = diffPaths(repo, base, sha)
   if (!diff.ok) throw new Error(`无法计算待检改动：${diff.err}`)
-  const range = diff.out.split("\0").map(posix).filter(Boolean)
+  const range = pathList(diff.out)
   const testing = testsMode !== "off"
   if (!testing) notes.push("GUARD_TESTS=off：本地未执行测试与契约")
 
@@ -389,7 +251,7 @@ async function push() {
   if (remote) return preflight(sha, base, plan, "主线验证")
 
   // 规则检查与选测试互不依赖，同时进行
-  if (testing) syncMaps()
+  if (testing) syncMaps(repo, notes)
   const [, selection] = await Promise.all([
     ruleCheck(
       `${since}..${sha.slice(0, 8)} · ${range.length} 个文件`,
@@ -404,24 +266,9 @@ async function push() {
   if (!testing && range.length) deferred.push("测试与契约")
   if (!failures.length && selection) {
     // 测试跑在工作区上：待推送提交就是 HEAD，且测试会加载的包里没有未提交改动时，本地结果才代表这个提交
-    // 不经过 git()：它会裁掉首行行首的空格，而那是状态列的一部分
-    const status = Bun.spawnSync([
-      "git",
-      "-C",
-      repo,
-      "status",
-      "--porcelain",
-      "-z",
-      "--no-renames",
-      "--untracked-files=all",
-    ])
-    if (status.exitCode !== 0) throw new Error(`无法检查测试工作区：${status.stderr.toString()}`)
-    const pending = status.stdout
-      .toString()
-      .split("\0")
-      .filter(Boolean)
-      .map((entry) => posix(entry.slice(3)))
-      .filter((file) => ROOT_INPUT.test(file) || selection.inputs.some((dir) => file.startsWith(dir + "/")))
+    const pending = pendingPaths(repo).filter(
+      (file) => ROOT_INPUT.test(file) || selection.inputs.some((dir) => file.startsWith(dir + "/")),
+    )
     const head = git(repo, "rev-parse", "HEAD").out
     if (sha === head && !pending.length) {
       const tests = testJobs(selection.plans)
@@ -442,7 +289,7 @@ async function push() {
 async function main() {
   if (tier === "commit") {
     const message = flag(args, "--message")
-    const changed = git(repo, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD")
+    const changed = diffPaths(repo, "HEAD", undefined, true)
     if (!changed.ok) throw new Error(changed.err)
     await ruleCheck(
       "暂存区",
@@ -462,10 +309,10 @@ async function main() {
       await parallel([...tests.jobs, ...contractJobs(guardPlan(files, repo).stopContracts)])
     }
   } else if (tier === "suites") {
-    const range = git(repo, "diff", "--name-only", "-z", "--no-renames", flag(args, "--since")!, "HEAD")
+    const range = diffPaths(repo, flag(args, "--since")!, "HEAD")
     if (!range.ok) throw new Error(range.err)
     const files = range.out.split("\0").filter(Boolean)
-    syncMaps()
+    if (testsMode !== "off") syncMaps(repo, notes)
     const selection = await planTests(files)
     if (!failures.length) {
       const tests = testJobs(selection.plans)
@@ -482,17 +329,7 @@ async function main() {
   }
 
   for (const n of notes) UI.note(n)
-  for (const f of failures) {
-    UI.section(f.title)
-    const output = f.out.trim()
-    if (f.summary.length) {
-      UI.raw(`失败摘要（${f.summary.length} 条，按出现顺序）`)
-      UI.raw(f.summary.join("\n"))
-    }
-    UI.raw(UI.dim(output.length > 8000 ? "原始输出（仅显示末尾 8000 字符）" : "原始输出（完整）"))
-    UI.raw(output.slice(-8000))
-    UI.raw(UI.dim(`完整日志：${f.log}`))
-  }
+  for (const failure of failures) UI.showFailure(failure)
   if (tier === "push" || failures.length || waiting) {
     const ms = performance.now() - started
     if (failures.length) {

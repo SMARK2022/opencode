@@ -1,7 +1,19 @@
-import { RUNTIME } from "./affected-rules"
-
 // 机械门禁的唯一规则表。改这里 = 改架构；放宽规则或提高基线时单独开 PR。
 // 依赖矩阵与白名单取自官方 v1.19.6 实测依赖图：上游代码在这些规则下为 0 违规。
+
+export const RUNTIME_PACKAGES = ["core", "opencode", "tui", "server", "cli", "llm", "plugin", "sdk/js", "codemode"]
+
+// 契约测试每次正常 push 都验证；它们加载的包也算作本次测试的输入。
+export const CONTRACT_PACKAGES = ["schema", "protocol"]
+
+export const RUNTIME = new RegExp("^packages/(" + RUNTIME_PACKAGES.join("|") + ")/")
+export const RUNTIME_SOURCE = new RegExp(RUNTIME.source + "src/")
+
+// 预算和冒烟测试始终入选；改到守卫自身时另跑守卫自测。
+export const ALWAYS_RUN = [/\/test\/budget\//, /\/test\/smoke\//]
+
+// 某个包的受影响测试超过这个比例，直接跑该包全量（避免挑选本身的开销和遗漏）。
+export const FULL_RATIO = 0.5
 
 export const MAIN_BRANCH = "dev1-smark"
 
@@ -96,7 +108,7 @@ export type Level = "error" | "warn"
 export const BOUNDARY_RULES: Record<string, { level: Level; fix: string }> = {
   "B0-unregistered-package": {
     level: "error",
-    fix: "新包必须在 rules.ts 的 PACKAGE_DEPS 或 UNGOVERNED 中登记，未登记的包不自动获得依赖权限。",
+    fix: "新包必须在 core/policy.ts 的 PACKAGE_DEPS 或 UNGOVERNED 中登记，未登记的包不自动获得依赖权限。",
   },
   "B1-package-deps": {
     level: "error",
@@ -163,6 +175,8 @@ export const SEMANTIC_RULES: Record<string, { level: Level; fix: string }> = {
   },
 }
 
+export const COMMENT_RATIO = 0.05
+
 export const RATCHETS: Ratchet[] = [
   // 生命周期与能力入口
   {
@@ -171,6 +185,37 @@ export const RATCHETS: Ratchet[] = [
     scope: "src",
     packages: RUNTIME,
     fix: "模块级可变状态会跨实例、跨测试泄漏。状态放进 InstanceState 或 Layer 的 scope。",
+  },
+  {
+    id: "ambient-context",
+    level: "error",
+    scope: "src",
+    packages: RUNTIME,
+    exclude:
+      /^packages\/.+\/src\/effect\/|^packages\/core\/src\/state\.ts$|^packages\/opencode\/src\/util\/local-context\.ts$/,
+    fix: "禁止自建隐式上下文或向既有/宿主对象附着隐式状态。通过显式参数、Context.Service 或既有传输边界传递。",
+  },
+  {
+    id: "no-paradigm-roundtrip",
+    level: "error",
+    scope: "src",
+    packages: RUNTIME,
+    exclude: /^packages\/.+\/src\/effect\//,
+    fix: "禁止无意义的协议或运行期往返包装（如转入后立刻还原原协议，或在无运行期能力需求时套壳执行）。保持原协议直接消费，或留在既有管线内组合。",
+  },
+  {
+    id: "no-single-use-wrapper",
+    level: "error",
+    scope: "src",
+    packages: RUNTIME,
+    fix: "禁止新增零逻辑私有转发函数。直接调用目标函数，不要只为改名套一层包装。",
+  },
+  {
+    id: "no-stateless-class",
+    level: "error",
+    scope: "src",
+    packages: RUNTIME,
+    fix: "业务代码禁止新增无实例状态的类或纯方法集合工厂。直接用普通函数或框架既有的 Service/Schema。",
   },
   {
     id: "raw-timer",
@@ -295,7 +340,7 @@ export const RATCHETS: Ratchet[] = [
     id: "comment",
     level: "error",
     scope: "all",
-    fix: "受检文件的注释总数不得增加。精简重复说明，保留必要的约束。",
+    fix: `注释总数不增时放行。总数增加时，注释净增的文件各自按本文件新增代码行数的 ${COMMENT_RATIO * 100}% 限制新增和改写的注释。`,
   },
   // 测试写法
   {
@@ -349,14 +394,16 @@ export const RATCHETS: Ratchet[] = [
   },
 ]
 
-// ── 代码形状（shape.ts）：只作用于 TUI 主线运行时代码 ──
-export const SHAPE_SCOPE = RUNTIME
+// ── 代码形状（rules/complexity.ts）：只作用于 TUI 主线运行时代码 ──
 export const SHAPE_RULES: Record<string, { level: Level; fix: string }> = {
   "cc-excess": {
     level: "error",
-    fix: "函数圈复杂度超过 10。删掉没有生产者的防御分支，或在信任边界用 Schema 一次性解码。",
+    fix: "函数圈复杂度超过 10。先删除未证实的防御分支或用数据驱动分发，不要机械切碎方法或塞进高阶回调规避检查。",
   },
-  "depth-excess": { level: "error", fix: "控制结构嵌套超过 3 层。用提前返回压平，或抽出有名字的函数。" },
+  "depth-excess": {
+    level: "error",
+    fix: "控制结构嵌套超过 3 层。先删除多余分支并用提前返回压平，仅按真实职责边界抽取具名函数。",
+  },
   "poll-loop": { level: "error", fix: "循环里 sleep 轮询。改为订阅事件、Deferred 或 Stream。" },
   "unneeded-guards": {
     level: "error",
@@ -364,7 +411,7 @@ export const SHAPE_RULES: Record<string, { level: Level; fix: string }> = {
   },
   "await-in-loop": {
     level: "error",
-    fix: "循环内逐个 await 把 IO 串行化。考虑 Effect.forEach({ concurrency }) 或批量查询。",
+    fix: "循环内逐个 await 把 IO 串行化。独立批处理用并发执行或批量查询；有序异步流直接使用 for await。",
   },
 }
 
@@ -373,12 +420,13 @@ export const SHAPE_RULES: Record<string, { level: Level; fix: string }> = {
 // 超出时由人放行：提交信息里写一行 `Guard-Allow-Large: 理由`，带这行的 git commit 在 OpenCode 里会弹出确认。
 export const ALLOW_LARGE_TRAILER = "Guard-Allow-Large"
 export const GUARD_CHANGE_TRAILER = "Guard-Change"
-export const isGuardPath = (file: string) =>
-  file.startsWith("script/guard/") ||
-  file === ".opencode/plugins/guard.ts" ||
-  file.startsWith(".husky/") ||
-  /^\.github\/workflows\/guard[^/]*\.yml$/.test(file)
 export const CHANGE_BUDGET = 300 // 单个提交：src 非测试代码净增行数（新文件同样计入）
+export const CHURN_BUDGET = 650
+export const MAX_PROD_FILES = 12
+export const MAX_LINE_LENGTH = 200
+export const PATCH_BUDGET = 150
+export const PLAN_MAX_LINES = 1200
+export const PLAN_MAX_CHARS = 75000
 export const BIG_FILE_LINES = 2000 // 超过这个行数的文件……
 export const BIG_FILE_GROWTH = 100 // ……单个提交里最多净增这么多行
 export const TINY_MODULE_LINES = 40 // 新文件少于这么多有效行且只有一个导入方 → 合并回去
@@ -389,9 +437,77 @@ export const OTHER_RULES: Record<string, { level: Level; fix: string }> = {
     level: "error",
     fix: `受保护规则变更必须写明 ${GUARD_CHANGE_TRAILER}: 理由，沿用仓库既有权限审批策略。规模放行不代替规则变更声明。`,
   },
+  "opencode-layer": {
+    level: "error",
+    fix: "opencode 内部禁止反向依赖：后端与核心域不导入 @opencode-ai/tui，核心域不导入具体插件子路径，普通 CLI 不直连 bus/global 或 session/run-state。共享纯逻辑下沉到 core/util，跨层类型用 import type。",
+  },
+  "no-redundant-export": {
+    level: "error",
+    fix: "非包入口的业务文件禁止新增间接转导出（re-export）。消费者直接从实际声明模块导入。",
+  },
+  "owned-cc-excess": {
+    level: "error",
+    fix: "新增辅助函数、横向拆分或同模块/类内方法簇复杂度超限。优先削减冗余状态与防御路径、复用既有抽象，不要通过切片或互调小类分散复杂度。",
+  },
+  "no-useless-state": {
+    level: "error",
+    fix: "禁止无用状态：只写不读的可变变量或类字段、无观察点的变量/属性连续覆盖、可由同对象状态直接推导的布尔字段，或存在等价状态的静态状态表/内部状态分派。",
+  },
+  "no-duplicate-state-source": {
+    level: "error",
+    fix: "禁止用多个状态容器重复维护同一身份键的可推导状态（如 Map 存状态同时用 Set 维护活跃态）。保留唯一事实源，其余状态按需推导。",
+  },
+  "no-duplicate-state-update": {
+    level: "error",
+    fix: "禁止在多个兄弟回调或清理分支中重复赋值同一组状态字段。抽出单一终态收尾函数复用。",
+  },
+  "coordination-state-excess": {
+    level: "error",
+    fix: "作用域、嵌套状态对象或本次改动新增的跨调用可变协调状态超限。保留单一事实源并复用既有协调机制。",
+  },
+  "no-useless-type": {
+    level: "error",
+    fix: "禁止新增无独立消费者的内部单属性包装类型链，或存在未消费/未分派死变体的内部状态联合类型。直接使用原始结构或真实分支状态。",
+  },
+  "no-dto-chain": {
+    level: "error",
+    fix: "禁止连续两层以上的纯字段搬运/改名中间结构。直接消费源结构或在边界完成一次真实转换。",
+  },
+  "no-relay-chain": {
+    level: "error",
+    fix: "禁止在既有入口与目标之间连续新增两层以上的纯转发中间函数。直接调用目标实现。",
+  },
+  "no-pass-through-option": {
+    level: "error",
+    fix: "禁止新增布尔/模式控制参数连续透传两层以上。使用既有上下文或在真正拥有该行为的模块内完成判断。",
+  },
+  "no-unused-contract-expansion": {
+    level: "error",
+    fix: "禁止为不存在的生产消费者新增可选控制参数（全未传或全传同一常量）。删除无生产调用方的扩展参数。",
+  },
+  "plan-size": {
+    level: "error",
+    fix: `单份规划文档不得超过 ${PLAN_MAX_LINES} 行或 ${PLAN_MAX_CHARS} 字符（不含换行）。合并重复章节并裁剪淘汰轮次细节，勿拼接超长行。`,
+  },
+  "patch-new-file": {
+    level: "error",
+    fix: "patches/*.patch 禁止新建源码文件（new file mode）。新增模块放进 packages/*/src/ 接受类型与门禁保护。",
+  },
+  "patch-size": {
+    level: "error",
+    fix: `单个提交的 patches/*.patch 净增超过 ${PATCH_BUDGET} 行。尽量在业务包中封装适配；确属必要大补丁时写 \`${ALLOW_LARGE_TRAILER}: 理由\` 交给人确认。`,
+  },
   "change-size": {
     level: "error",
     fix: `单个提交净增超过 ${CHANGE_BUDGET} 行。拆成几个各自完整的提交；确属一个整体时，在提交信息里写 \`${ALLOW_LARGE_TRAILER}: 理由\` 交给人确认。`,
+  },
+  "change-churn": {
+    level: "error",
+    fix: `单个提交 src 非测试代码增删总计超过 ${CHURN_BUDGET} 行。拆分改动；确属整体重构时写 \`${ALLOW_LARGE_TRAILER}: 理由\` 交给人确认。`,
+  },
+  "change-files": {
+    level: "error",
+    fix: `单个提交触碰超过 ${MAX_PROD_FILES} 个 src 非测试文件。缩小单次改动边界；确属整体重构时写 \`${ALLOW_LARGE_TRAILER}: 理由\` 交给人确认。`,
   },
   "file-lines": {
     level: "error",
@@ -401,6 +517,10 @@ export const OTHER_RULES: Record<string, { level: Level; fix: string }> = {
     level: "error",
     fix: "新增行平均长度超限。精简过密的表达式，避免合并多行代码来规避行数预算。",
   },
+  "added-line-max": {
+    level: "error",
+    fix: `src 非测试代码单行新增超过 ${MAX_LINE_LENGTH} 字符。拆分过密的单行表达式，避免用超长行规避行数统计。`,
+  },
   "tiny-module": {
     level: "error",
     fix: `新文件少于 ${TINY_MODULE_LINES} 行有效代码，且只有一个导入方。把它合并回那个调用方，不要为几行代码单独建文件。`,
@@ -408,3 +528,44 @@ export const OTHER_RULES: Record<string, { level: Level; fix: string }> = {
   "ci-soft": { level: "error", fix: "失败不阻塞的 CI 等于注释。要么设为必过，要么删除该 job。" },
   "ci-timeout": { level: "error", fix: "超时只在各包 test 脚本里定义一次。CI 按平台放宽超时等于给慢测试开后门。" },
 }
+
+export const LIMITS = {
+  cc: 10,
+  depth: 3,
+  moveCC: 2,
+  helpers: 2,
+  clusterMinCC: 2,
+  literalRatio: 0.5,
+  methodBag: 2,
+  serialDepth: 2,
+  spread: 4,
+  dispatch: 5,
+  serial: 3,
+  serialCC: 18,
+  heavyCC: 14,
+  clusterCC: 35,
+  classMethods: 5,
+  moduleFunctions: 6,
+  newStates: 3,
+  states: 4,
+  containers: 4,
+  capturedBy: 2,
+  bagStates: 2,
+  matchedNames: 2,
+  relayLayers: 2,
+  dtoLayers: 2,
+  wrapperTypes: 2,
+  controlVariants: 8,
+  optionFields: 10,
+  smallOptions: 6,
+  constantCalls: 2,
+  updateCallbacks: 3,
+  sharedWrites: 2,
+}
+
+export const ruleInfo = (rule: string): { level: Level; fix: string } =>
+  BOUNDARY_RULES[rule] ??
+  SHAPE_RULES[rule] ??
+  SEMANTIC_RULES[rule] ??
+  OTHER_RULES[rule] ??
+  RATCHETS.find((r) => r.id === rule) ?? { level: "error", fix: "" }

@@ -1,10 +1,9 @@
-import type { Node, Program, SourceFile, Symbol, Type, TypeChecker } from "typescript"
-import { ts } from "./lib"
-import { identify, type Finding } from "./identity"
-import { VALIDATION_SCOPE } from "./rules"
+import type { Node, SourceFile, Symbol, Type, TypeChecker } from "typescript"
+import { ts } from "../analysis/source"
+import { identify, type Finding } from "../core/identity"
+import { VALIDATION_SCOPE } from "../core/policy"
 
-export function semantic(program: Program, source: SourceFile, file: string) {
-  const checker = program.getTypeChecker()
+export function semantic(checker: TypeChecker, source: SourceFile, file: string) {
   const findings: (Finding & { message: string })[] = []
   const report = (node: Node, what: string, type: Type, rule = "unneeded-guards") => {
     const hit = identify(node)
@@ -57,6 +56,13 @@ export function semantic(program: Program, source: SourceFile, file: string) {
         excluded.clear()
       }
     }
+    if (ts.isIfStatement(node) || ts.isConditionalExpression(node)) {
+      const cond = ts.isIfStatement(node) ? node.expression : node.condition
+      if (cond.kind !== ts.SyntaxKind.TrueKeyword && cond.kind !== ts.SyntaxKind.FalseKeyword && definite(cond)) {
+        const type = checker.getTypeAtLocation(cond)
+        if (type.flags & ts.TypeFlags.BooleanLiteral) report(cond, "条件恒为定值", type)
+      }
+    }
     if (ts.isTypeOfExpression(node)) validation(node, node.expression)
     if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) validation(node, node.expression)
     if (
@@ -93,6 +99,30 @@ export function semantic(program: Program, source: SourceFile, file: string) {
         const probe = nullish(checker, node.right) ? node.left : nullish(checker, node.left) ? node.right : undefined
         if (probe && definite(probe) && !nullable(checker.getTypeAtLocation(probe)))
           report(node, node.getText(source), checker.getTypeAtLocation(probe))
+        const litSide =
+          ts.isStringLiteralLike(node.right) || ts.isNumericLiteral(node.right)
+            ? node.right
+            : ts.isStringLiteralLike(node.left) || ts.isNumericLiteral(node.left)
+              ? node.left
+              : undefined
+        const valSide = litSide === node.right ? node.left : litSide === node.left ? node.right : undefined
+        if (
+          litSide &&
+          valSide &&
+          !ts.isTypeOfExpression(valSide) &&
+          !ts.isStringLiteralLike(valSide) &&
+          !ts.isNumericLiteral(valSide) &&
+          definite(valSide)
+        ) {
+          const type = checker.getTypeAtLocation(valSide)
+          const unionParts = parts(type)
+          if (unionParts.length > 0 && unionParts.every((p) => p.isStringLiteral() || p.isNumberLiteral())) {
+            const target = ts.isNumericLiteral(litSide) ? Number(litSide.text) : litSide.text
+            const values = unionParts.map((p) => (p.isStringLiteral() || p.isNumberLiteral() ? p.value : undefined))
+            if (!values.includes(target) || (values.length === 1 && values[0] === target))
+              report(node, node.getText(source), type)
+          }
+        }
         const operand = ts.isTypeOfExpression(node.left)
           ? node.left
           : ts.isTypeOfExpression(node.right)

@@ -16,7 +16,7 @@ import {
   type Sample,
   type Target,
 } from "../bench/harness"
-import { measure, expectScaleInvariant } from "../budget"
+import { measure, expectScaleInvariant } from "../testing/budget"
 import { assertReply } from "../bench/protocol"
 import { isCompleteBench, renderBenchMarkdown, type BenchResult } from "../report"
 import { SCENARIO_BUDGETS } from "../bench/budgets"

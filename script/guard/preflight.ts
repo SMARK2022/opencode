@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // preflight 按实际执行的测试平台判定；每次查询远端最新结果，避免复用已重跑或覆盖不全的成功记录。
-import { guardPlan, preflightPlatforms } from "./affected-rules"
-export { preflightPlatforms } from "./affected-rules"
-import { MAIN_BRANCH } from "./rules"
+import { guardPlan } from "./core/scope"
+import { diffPaths, flag, git, originRepo } from "./core/snapshot"
+import { MAIN_BRANCH } from "./core/policy"
 
 export type PreflightRun = {
   databaseId: number
@@ -115,7 +115,6 @@ export const gh = (...params: string[]) => {
 }
 
 async function main() {
-  const { git, flag, originRepo } = await import("./lib")
   const args = process.argv.slice(2)
   const cmd = args[0] ?? "ensure"
   if (!["ensure", "start", "status", "wait"].includes(cmd)) throw new Error(`未知命令：${cmd}`)
@@ -129,7 +128,7 @@ async function main() {
   if (!comparison.ok) throw new Error(`无法解析比较基准：${comparison.err}`)
   const base = comparison.out
   const branch = `preflight/${sha.slice(0, 12)}`
-  const diff = git(repo, "diff", "--name-only", "-z", "--no-renames", base, sha)
+  const diff = diffPaths(repo, base, sha)
   if (!diff.ok) throw new Error(diff.err)
   const plan = guardPlan(diff.out.split("\0").filter(Boolean), repo, flag(args, "--platforms"))
   const platforms = plan.platforms

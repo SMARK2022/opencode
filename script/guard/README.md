@@ -1,341 +1,165 @@
-# script/guard：机械门禁
+# Guard：代码门禁
 
-规则写在代码里，由 hook、插件和 CI 执行。
-PR 使用目标分支 policy，push/preflight 使用固定比较提交的 policy；
-本地 commit/stop 使用 HEAD，push 使用 since。
-规则可以编辑，当前候选必须同时通过可信规则与候选规则检查。
+Guard 对比两份源码，拦截新增违规；按提交检查改动规模，按影响范围选择测试。Git Hook、OpenCode 插件和 GitHub Actions 共用这套检查。
 
-## 文件一览
+## 日常使用
 
-| 文件                                                             | 作用                                                                                                                                        |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rules.ts`                                                       | 全部规则：包依赖矩阵、core 入口白名单、边界规则 B0–B10/F1、棘轮、形状规则、改动规模阈值、受保护路径、平台敏感路径                           |
-| `check.ts`                                                       | 静态检查。可检查工作区、暂存区（`--staged`）、某个提交（`--commit`）或指定文件（`--files`）；输出终端文本、JSON、Markdown 和 `::error` 注释 |
-| `graph.ts`、`syntax.ts`                                          | 按 tsconfig/exports 解析依赖，区分类型与运行时导入，按 AST 绑定识别受限能力                                                                 |
-| `size.ts`                                                        | 改动规模：单个提交的净增、大文件的单次增长、只有一个导入方的小新文件（不读基线）                                                            |
-| `baseline.json`                                                  | 存量基线，**由你生成**，只降不升（C2）                                                                                                      |
-| `gate.ts`                                                        | 分层入口：`commit` / `stop` / `push` / `contracts`                                                                                          |
-| `ui.ts`                                                          | 门禁的终端输出：每步一行，终端里实时显示转圈和测试进度条                                                                                    |
-| `select-tests.ts`、`affected.ts`、`affected-rules.ts`            | 选测试：静态依赖确定必跑集合，覆盖率图补充；多套执行入口分别运行                                                                            |
-| `preflight.ts`                                                   | 跨平台预检：固定待推送提交与比较 base，逐项核对请求平台的实际任务结果                                                                       |
-| `bench/`                                                         | 端到端 A/B 基准：harness、预算、OpenCode 场景（list / open / stream / abort）                                                               |
-| `report.ts`                                                      | 结果页：job summary、PR 置顶评论、看板数据合并                                                                                              |
-| `dashboard/index.html`                                           | 看板单页，不依赖任何 CDN（内置 SVG 折线图），亮色/暗色自适应                                                                                |
-| `ci.ts`、`site.sh`                                               | 只给 workflow 用的小工具                                                                                                                    |
-| `unneeded-guards.ts`、`shape.ts`、`leak-preload.ts`、`budget.ts` | 多余防御检查、形状度量、测试泄漏检测、测试级预算                                                                                            |
-| `semantic.ts`、`identity.ts`、`lib.ts` | 类型与局部数据流规则、违规身份、Git 源码与快照读取 |
-| `test/`、`tsconfig.json`                                         | 规则、测试选择、执行链、基准、实际工作流判定的反例测试，以及 guard 自身类型检查                                                             |
+以下命令从仓库根目录执行。安装项目依赖后，静态检查需要 Bun、Node.js、Git 和 tar；远端预检使用已登录的 `gh`。
 
-另外两处：`.opencode/plugins/guard.ts`（Agent 侧插件），以及 `.github/workflows/` 下的 `guard.yml`、`guard-nightly.yml`、`guard-bench-commits.yml`。
+| 目的 | 命令 |
+| --- | --- |
+| 只看本次编辑的语法和局部依赖 | `bun script/guard/check.ts . --files packages/core/src/foo.ts --syntax-only` |
+| 对指定文件做正式检查 | `bun script/guard/check.ts . --files packages/core/src/foo.ts,packages/core/src/bar.ts` |
+| 检查暂存区 | `bun script/guard/check.ts . --staged` |
+| 按提交钩子的方式检查暂存区与提交信息 | `bun script/guard/gate.ts commit --message <提交信息文件>` |
+| 对比两个提交，输出 JSON | `bun script/guard/check.ts . --commit <head> --changed-since <base> --json guard.json` |
+| 只查看静态选测计划 | `bun script/guard/affected.ts . --files packages/core/src/foo.ts` |
+| 只验证 Guard 本身 | `bun run --cwd script/guard typecheck` 和 `bun run --cwd script/guard test` |
 
-## 已执行的设计约束
+文件名用仓库相对路径，多个文件用逗号分隔。根目录的 `bun run lint` 调用 `check.ts .`，检查整个工作区。
 
-| 约束               | 机械判定与失败条件                                                                                                                                                        |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Core 的旧 SDK 引用 | B8 只允许类型导入/导出；运行时引用直接失败                                                                                                                                |
-| 依赖环             | B10 冻结已有静态运行时成环边；新增环边或替换例外位置失败，类型引用不计入运行时环。需要完整依赖图，只在 push、CI 和全量扫描时检查                                         |
-| 兼容入口           | F1 固定纯转发结构及目标；混入实现、重定向到其他目标或移除锁定都会失败                                                                                                     |
-| 受限 API           | 计时器、ManagedRuntime、Effect 执行/吞错、Schema.Any、Solid 异步 effect 和测试固定等待按 AST 绑定识别，覆盖别名、解构、本地转发和文字属性访问；字符串与说明文字不作为调用 |
-| 快照完整性         | 暂存检查导出完整 index；只解析改动文件的导入，改到 package.json、tsconfig、bunfig 时改为完整依赖图。无效引用、语法错误、冲突 index、无效基线返回执行失败                 |
-| 测试执行入口       | 新测试文件必须登记可达运行器；纯 echo、仅编译、脚本循环、漏掉发现文件的入口失败。按各包自己的 test 脚本参数执行（如 `--timeout 30000`）                                 |
-| 资源泄漏           | 整轮测试结束时（所有 afterAll 执行完）仍在运行、会阻止进程退出的计时器和子进程判为泄漏，报告仓库内的创建位置；`unref()` 过的计时器不算                                    |
-| 基准与预算         | 场景错误、空/非法样本、缺失指标、无效参数返回失败；取消必须发生在主模型流启动后。SQL 预算覆盖迭代消费并隔离并发/嵌套测量                                                  |
+`check.ts` 和 `gate.ts` 退出码：`0` 通过，`1` 有阻断项或仍在等待预检，`2` 执行异常。看到违规时先看规则名、文件位置、实际值和允许值。执行异常时先查错误信息，例如无效比较引用、冲突的暂存区、语法错误或无效基线。
 
-写法规则比较 base/candidate 两个快照中的具体违规身份。
-表达式身份忽略无关空白、注释和行号。`comment` 只比较受检文件的注释总数，每条 `//` 和每块 `/* … */` 各计一次，允许等量改写或跨文件移动。类型和 lint 禁用指令仍单独检查。
-同身份在受检文件集合内按出现重数计算，允许跨文件搬移，复制仍计为新增；不同身份不能相互抵消。
-fallback/swallow 使用函数路径及发生序号，日志文案不参与身份。
-圈复杂度和嵌套深度按文件与函数路径逐个比较；完整实现搬移一对一继承，复制不能继承，函数间的超额不能相互抵消。
+## Agent 操作
 
-类型分析读取同一暂存或提交快照，只检查选中的改动文件。
-编辑反馈通过 Git batch 读取 HEAD 旧文本，使用局部图；提供方定义按需读取，受检集合保持不变。
-push/CI 保留完整依赖图检测依赖环；包定义、tsconfig、bunfig 变更沿用完整检查。
-v2/v3 基线只保存架构允许项与 forwarder。一次可信检查同时执行 C2，并取候选与可信允许数的较小值。
-新增语义规则从比较快照继承存量，无需重写业务代码或提高基线计数。
-根 `bun run lint`、正式 Guard 检查共用 `check.ts`，按同一 policy 配置比较两份源码的 lint 诊断。保留根 lint 的文件范围，包含测试和工程代码；配置变动同时执行候选检查。编辑反馈保持轻量，不运行完整 lint。
-`await-in-loop` 的原检测条件保持，新增命中以 error 阻断。
-HTTP API 的 coverage/auth/effect 分别建图、按命中行选测，进入现有 Preflight Matrix 的并行任务池。
+`.opencode/plugins/guard.ts` 追踪当前会话使用编辑工具触及的文件。插件读取文件并反馈结果，不改写源码。
 
-### 防御性模式硬规则
+1. 编辑 `packages/` 下的源码后，插件对编辑目标执行 `--syntax-only`。此模式用 Git 批量读取 HEAD 中的对照文本，按需追踪定义，省去完整包类型检查和 Oxlint。
+2. 编辑 `docs/plans/*.md` 或 `patches/*.patch` 后，插件提示文档超限、补丁超限及新建文件标记。修改门禁声明路径时，插件提示提交信息要求。
+3. 会话空闲时，插件对本轮触及的 `packages/` 文件执行 `gate.ts stop --files ...`，随后清空记录。违规和测试失败以 `noReply` 写回会话，检查器异常单独通知用户。
+4. 只改动指定任务所需的代码。遇到复杂度、状态或转发违规，先检查能否复用已有实现、删除中间层或收回多余状态。按相同范围复查，保留原有断言和预算。
 
-| 规则 | 拦截范围 | 保留的合法行为 |
-| --- | --- | --- |
-| `unneeded-guards` | 已知类型上的重复判空、typeof、Array.isArray、String/Number 恒等转换、required 属性 in、同类型断言 | 联合判别、索引读取、泛型、as const、同名局部函数 |
-| `boundary-only-validation` | core/opencode 的 session/tool/permission 和 TUI 内对业务 unknown 的收窄、断言、类型谓词及 Schema 解码 | catch 变量窄化、instanceof 分派、规则范围外的解码入口 |
-| `no-impossible-branch` | 同一控制块内提前 return/throw 后重判同一条件 | 写入、调用、await 等可能改变事实后的复查 |
-| `no-presentation-roundtrip` | 内部模板或 formatter 结果再恢复数字区间、match 解析；JSON stringify/parse 往返 | 原始外部文本解析、单纯缩进与行数计算 |
-| `fallback` | catch 返回替代成功值，Effect 恢复 API/handler 经别名、解构或转发调用 | rethrow、Promise.reject、Effect.fail、yield* 失败传播、纯诊断 |
-| `normalization-owner-only` | 在字段声明 owner 外为可选 Config/Schema 字段补字面默认值 | Config/Schema 内定义默认值、普通局部业务可选值 |
+会话范围来自编辑工具参数。Shell 修改不会自动加入；多人编辑同一文件时，反馈基于文件当前内容。提交前以暂存快照为准。
 
-全部新增命中均为 error；分析失败返回 2，新增违规返回 1。
-`defensive-check` 的语法数量代理已删除。
-D3 不推导任意数组长度，D4 不追踪跨进程文本；通用重复计算和多份领域状态不靠语法猜测。
+插件拒绝关闭 Hook、修改 `core.hooksPath`、绕过正常提交流程修改引用，以及 Agent 在命令中设置 `GUARD_*`。提交声明、文件式提交信息和需要确认的 Git 操作沿用 `.opencode/opencode.jsonc` 的权限配置。插件或权限配置修改后，重启 OpenCode 生效。
 
-全量盘点使用 `bun script/guard/check.ts . --commit <sha> --inventory --json <report>`，
-报告带 `mode: inventory` 和原始 findings。
-它展示全部存量，用于抽样校准，Gate 不把它作为发布结果。
-Windows 验证需要可处理仓库路径的 Git Bash/GNU tar 工具环境。
+## 检查流程与职责
 
-本次检查器更新与基线清理在同一个提交交付。基线保留空的 `unneeded-guards` 初始化对象，
-满足父提交旧 C2 的字段存在约定；它提供零允许额度，全部失效计数仍然删除。
-当前检查器忽略该标记，`--write-baseline` 只输出架构数据。
+```mermaid
+flowchart TD
+  Entry["Hook · 插件 · CI"] --> Gate["gate.ts：调度"]
+  Gate --> Check["check.ts：静态检查"]
+  Check --> Inputs["core：检查范围、比较快照、候选快照"]
+  Inputs --> Analysis["analysis：源码、编译环境、关系图、代码事实"]
+  Analysis --> Rules["rules：各类规则"]
+  Policy["core/policy.ts：配置与阈值"] --> Rules
+  Rules --> Compare["core/compare.ts：存量与增量"]
+  Identity["core/identity.ts · baseline.json"] --> Compare
+  Policy --> Compare
+  Compare --> Report["report.ts：检查报告"]
+  Gate --> Tests["testing：选测与验证"]
+  Analysis --> Tests
+  Gate --> UI["ui.ts：任务进度与失败摘要"]
+```
 
-选测试先沿静态 import 图反向查找受影响的测试。覆盖率图只缩小已映射且未改动的测试范围。
-静态 full 不降级；静态选中的新增或修改测试，以及建图失败的测试，仍然执行。
-两种选测共用 `guardPlan`：根配置升级全部主线包，包内公共输入只升级所属包，依赖补丁按锁文件定位受影响的主线包。
+### 入口与输出
 
-单个测试文件失败、超时或缺少有效 LCOV 时，建图跳过该文件的覆盖记录，下次选测该包时仍运行它。整包无有效记录时保留上次发布的图。Playwright E2E 和性能套件不混入普通选测；schema、protocol 单独运行固定契约。
+| 文件 | 职责 |
+| --- | --- |
+| `gate.ts` | 编排 `commit`、`stop`、`push`、`suites`、`contracts`，调度可信检查、候选检查、测试和预检，汇总退出状态。 |
+| `check.ts` | 组织一次静态检查：加载输入、调用分析器与规则、提交差分裁决、输出结果。 |
+| `unneeded-guards.ts` | 完整包类型检查的隔离进程入口。目标文件列表可经标准输入传递。 |
+| `affected.ts`、`select-tests.ts` | 静态选测与覆盖率图的命令行入口，后者支持 `packages`、`map`、`select`。 |
+| `ci.ts`、`preflight.ts` | 前者处理 Actions 任务、提交范围和平台矩阵；后者管理远端预检的发起、查询、复用和等待。 |
+| `report.ts`、`ui.ts` | 前者生成终端报告、JSON、Markdown、CI 注释和看板数据；后者显示任务进度、失败摘要及日志位置。CI 计划与报告可在只安装 Bun 的环境运行。 |
 
-## 首次接入
+### 输入、分析与裁决
 
-### 1. 生成基线
+| 文件 | 职责 |
+| --- | --- |
+| `core/snapshot.ts` | 读取工作区、Git index、提交树、blob、diff 和包信息；管理临时快照、子模块及依赖链接。 |
+| `core/scope.ts` | 识别主线、生产、测试、生成和受保护文件，确定检查范围、受影响包、契约及预检平台。 |
+| `core/policy.ts` | 定义包依赖矩阵、允许入口、规则等级、修复提示、适用范围和阈值。 |
+| `analysis/source.ts` | 管理快照内的源码文本和语法树，统一脚本类型、语法诊断、行列、注释、Token 与节点定位。 |
+| `analysis/project.ts` | 管理 tsconfig、编译宿主、Program、TypeChecker、路径别名、包导出和文件系统查询缓存。 |
+| `analysis/graph.ts` | 建立模块依赖、反向消费者、运行时环边和函数调用关系，追踪方法、回调、Effect 引用与字段搬运。 |
+| `analysis/facts.ts` | 提取符号来源、声明、函数归属、分支、参数引用、状态读写、捕获和资源操作，供规则共享。 |
+| `core/identity.ts` | 生成声明、函数、表达式、诊断及依赖边身份，匹配移动的实现。 |
+| `core/compare.ts` | 校验和生成基线，比较存量、移动、新增副本及变化量，应用声明和额度，确定违规等级。 |
+
+`config.json` 声明 OpenCode 配置的 schema；规则参数集中在 `core/policy.ts`。相同源码在同一快照和解析模式下复用语法树。单文件绑定、跨文件结构分析和完整包类型检查使用各自的编译环境。模块解析和文件存在性缓存跟随建图过程，避免把另一个版本的解析结果带入当前检查。
+
+### 规则
+
+| 文件 | 检查内容 |
+| --- | --- |
+| `rules/boundary.ts` | 包登记和依赖方向、Core 入口、分层、跨包路径、进程隔离、生产依赖测试、运行时环、兼容入口、间接转导出、工作流。 |
+| `rules/capability.ts` | 定时器、进程、环境变量、同步阻塞、隐式上下文、Effect 执行、响应式回调、测试写法和禁用指令。 |
+| `rules/semantic.ts` | 多余判空与类型转换、重复解码、不可达分支、展示文本回流、配置默认值归属。 |
+| `rules/complexity.ts` | 圈复杂度、嵌套深度、循环等待和轮询、独占辅助函数、类与模块函数簇、无状态类和方法集合工厂。 |
+| `rules/state.ts` | 模块级状态、只写不读、观察前覆盖、派生标记、等价状态、重复状态源、重复更新和协调状态。 |
+| `rules/flow.ts` | 私有包装、纯转发链、字段搬运、控制参数透传、无消费者的可选参数、无效类型、吞错和替代成功。 |
+| `rules/size.ts` | 提交规模、单行长度、文档与补丁预算、过小模块，提供编辑时的规模判定。 |
+| `rules/lint.ts` | 在指定快照运行 Oxlint，把 UTF-8 字节范围换算为源码位置，返回带身份的诊断。 |
+
+函数圈复杂度上限为 10，嵌套深度上限为 3。单函数与累计复杂度使用相同的分支计数。拆分函数时还会沿调用图统计新增的独占实现，并检查同类或同模块的函数簇。`for await` 允许有序消费异步流，循环内的固定等待仍受 `poll-loop` 检查。
+
+协调状态按闭包捕获、类字段和嵌套对象统计。匹配作用域中新增至少 3 个且总数达到 4 个，或各作用域协调容器的正增长合计达到 4 个，触发 `coordination-state-excess`。具体条件见 `core/policy.ts` 中的 `LIMITS` 和对应规则。
+
+## 快照与基线
+
+- 工作区和暂存区默认与 HEAD 对比。`--commit <sha>` 默认与该提交的第一父提交对比，`--changed-since <base>` 指定比较起点。
+- `--staged` 导出完整 index，选中消费者读取同一快照的依赖定义。修改包清单、tsconfig 或 bunfig 等元数据时，依赖检查扩到完整图。正式检查按包分析类型，选区外的定义参与推断。
+- 本地 `commit`、`stop` 从 HEAD 加载可信规则，`push` 使用固定比较起点。PR 使用目标分支的规则。受保护改动按入口要求另跑候选检查，可信脚本和候选脚本分别执行。
+- `baseline.json` 的 `counts` 记录架构允许项，`structured` 固定 B10 静态运行时环边，`forwarders` 和 `forwarderTargets` 固定纯转发入口及允许目标。C2 禁止增加额度、移除转发约束或降低格式版本。传入 `--previous-baseline` 时，两份基线取更严的额度。
+- 写法、语义和 lint 规则按 Git 快照中的具体身份与出现次数比较。等量搬移可继承存量，复制会新增。`fallback`、`swallow` 按所属函数和出现序号匹配。复杂度按函数比较，完整实现搬移一对一继承。
+- `comment`：受检源码的注释总数不增即通过。总数增加时，逐个检查注释净增的文件。每个文件新增或改写的注释上限为本文件新增代码行数的 5%，向下取整，额度不跨文件共享。每条 `//` 或每块 `/* … */` 计一次。Markdown、空行和纯注释行不计入代码行数；禁用指令另查。
+
+`--write-baseline` 只写架构允许项和兼容入口，写法类违规仍取自 Git 快照。首次建立架构基线用 `bun script/guard/check.ts . --write-baseline`。日常业务改动保留已有基线。盘点指定提交用 `bun script/guard/check.ts . --commit <sha> --inventory --json guard.json`，报告包含原始 `findings`。
+
+## 提交规模与声明
+
+`.husky/commit-msg` 用 `gate.ts commit --message "$1"` 检查提交信息和暂存区。单独运行 `check.ts . --staged` 时，缺少提交信息会跳过规模检查。提交范围内逐个非合并提交计算预算，小模块按范围终点判断。
+
+| 规则 | 判定 |
+| --- | --- |
+| `change-size`、`change-churn`、`change-files` | 计入规模的生产源码单次净增最多 300 行，增删合计最多 650 行，有增删的文件最多 12 个。 |
+| `file-lines` | 文件超过 2000 行时，单次净增最多 100 行。 |
+| `patch-size`、`patch-new-file` | `patches/*.patch` 单次合计净增最多 150 行，禁止新增 `new file mode`。 |
+| `plan-size` | 每份 `docs/plans/*.md` 最多 1200 行、75000 个字符，换行符不计入字符数。 |
+| `added-line-max` | 生产源码新增行最多 200 字符，按规则排除注释、导入和长字面量等。 |
+| `added-line-length` | 按文件合并全部差异段。新增行均长上限为 `ceil(1.15 × max(项目基准, 修改前整文件均长, 删除行均长))`。TS 基准 40.51，TSX 基准 36.35。 |
+| `tiny-module` | 新文件少于 40 行有效代码且只有一个导入方时检查拆分。包入口、仅转出、生成注册表和目录聚合器按规则排除。 |
+
+`--files` 下提交规模只提示，`tiny-module` 仍可阻断。提交信息中的两种声明各占一行：
+
+- `Guard-Change: 理由`：修改、删除或重命名 `script/guard/`、`.opencode/plugins/guard.ts`、`.husky/` 或 `.github/workflows/guard*.yml` 时，在 commit-msg 阶段检查。推送范围不追溯历史声明。
+- `Guard-Allow-Large: 理由`：只适用于 `change-size`、`change-churn`、`change-files`、`file-lines` 和 `patch-size`。`--no-trailer` 忽略该声明，`--allow-large` 表示已有审批。其他规则独立执行。
+
+## 选测与推送
+
+`testing/affected.ts` 沿静态依赖图反向找测试。主线预算和冒烟用例始终入选。根配置影响全部主线包，包内公共输入影响所属包，依赖补丁按 `bun.lock` 追踪。单包选中超过一半测试时升级为全包。Guard 改动会选中 `test/` 自测，`schema`、`protocol` 有独立契约入口。
+
+`testing/coverage.ts` 建立、校验和合并行覆盖率图。静态全包计划保留；映射不完整时保留静态候选并补充命中的测试。测试新增、被修改或缺少有效覆盖记录时仍会入选。`httpapi.test.js` 是 HTTP API 的固定入口，`coverage`、`auth`、`effect` 各有独立的覆盖率身份。
+
+`testing/leak-preload.ts` 在测试结束后检查仍会阻止退出的计时器和子进程。`testing/budget.ts` 测量 SQL 次数、读取行数与字节数。各包沿用自己的测试命令和超时设置。
+
+`.husky/pre-push` 把实际推送的 SHA 交给 `gate.ts push`。默认有改动时交给 GitHub 预检。走本地测试路径时，全包测试、检出版本不匹配或测试输入含未提交改动等情况会转交预检。
 
 ```sh
-bun install
-bun script/guard/check.ts --write-baseline
-bun run --cwd script/guard test
-git add script/guard .opencode/plugins/guard.ts .github/workflows/guard*.yml
-git commit -m "chore(guard): 引入机械门禁与基线"
+bun script/guard/preflight.ts status --sha <head> --base <base>
+bun script/guard/preflight.ts wait --sha <head> --base <base>
+bun script/guard/preflight.ts start --sha <head> --base <base> --platforms linux,macos,windows
 ```
 
-依赖基线需要随 Guard 一起提交。写法规则的存量来自 Git 比较快照；尚未进入比较提交的代码仍算新增，重新生成基线无法给新增写法违规兑换额度。
-
-v3 基线将架构允许项写入 `counts`，只将 B10 成环边写入 `structured`，将兼容入口的目标写入 `forwarderTargets`。C2 限制这些允许项和转发目标，禁止提高数量、迁移架构例外、移除转发锁或降低版本。发生类规则直接比较 Git 快照身份；日常业务 PR 不重新生成基线。
-
-### 2. 接 git hook
-
-新建 `.husky/commit-msg`（如果之前在 pre-commit 里加过 `gate.ts commit`，删掉那一行）：
-
-```sh
-#!/bin/sh
-# guard：暂存区的规则检查 + 改动规模。放在 commit-msg 是因为要读提交信息里的放行标记
-bun script/guard/gate.ts commit --message "$1"
-```
-
-`.husky/pre-push` 在子模块校验之前（也就是最后的 `exit` 之前）加上：
-
-```sh
-# guard：待推送提交的规则检查（逐个提交判定改动规模）+ 选中测试 + 契约测试；平台敏感改动会启动跨平台 preflight
-bun script/guard/gate.ts push
-```
-
-### 3. 插件与权限
-
-`.opencode/plugins/guard.ts` 放好即可，OpenCode 会自动加载 `.opencode/plugins/*.ts`。它从不修改、还原或删除任何文件：
-
-- 工具执行前：拒绝没有正当用途的绕过手段：`commit -n`（提示改用 `--no-verify`，后者会走确认）、`HUSKY=0 git …`、`$env:HUSKY`、改 `core.hooksPath`、`update-ref`/`commit-tree` 这类直接改引用的命令，以及在命令里设置 `GUARD_*` 开关。
-- 工具执行后：刚改过的源码文件执行 `--syntax-only` 局部反馈；类型规则在回合结束、commit 和 push 执行。改到门禁声明路径时提示提交需要 Guard-Change 理由。
-- 回合结束（`session.idle`）：对本会话编辑工具碰过的 packages 文件跑 `gate.ts stop`，门禁文件留到提交检查。
-  规则违规和实际测试失败写回会话，**不触发回复**。检查器执行异常只通知用户。
-  `static` 只跑规则。默认模式下全量测试交给推送前的 Preflight，本地回合不因延期报错。
-
-本会话的改动只认编辑工具（edit、write、apply_patch 等）的参数，不看 bash，也不判断其他会话。多个会话改同一个文件时，检查的是文件当前内容。
-
-需要人来决定的操作交给 OpenCode 自己的权限确认。在 `.opencode/opencode.jsonc` 的 `permission` 里加上：
-
-```jsonc
-"permission": {
-  "bash": {
-    "git commit *Guard-Allow-Large*": "ask",
-    "git commit *Guard-Change*": "ask",
-    "git commit *-F*": "ask",
-    "git commit *--file*": "ask",
-    "git commit *--no-verify*": "ask",
-    "git push *--force*": "ask"
-  }
-}
-```
-
-`-F`/`--file` 那两条是为了不让提交信息绕开确认（写进文件再提交时，命令里看不到放行标记）。
-
-**Auto 模式下**，ask 会先交给你们的审批 reviewer 模型，由它根据对话判断你是否授权过，比如你说过“这个功能可以大提交”。如果希望只由你本人确认，把 `approvals_reviewer` 设为 `"user"`，不过这是全局设置，所有权限请求都会改成由你确认。
-
-`Guard-Change: 理由` 仅在 commit-msg 检查暂存的门禁变更，包含删除和重命名。声明路径为 `script/guard/`、`.opencode/plugins/guard.ts`、`.github/workflows/guard*.yml`、`.husky/`。push/CI 不追溯历史声明，普通 prompt/skill 不要求此声明。该声明沿用上述 ask/Auto 策略；`Guard-Allow-Large` 只影响规模规则。配置与插件调整后重启 OpenCode 生效。
-
-启动 OpenCode 时可设的环境变量（Agent 在命令里改不了）：
-
-| 变量             | 取值                                                |
-| ---------------- | --------------------------------------------------- |
-| `GUARD_IDLE`     | `full`（默认，静态 + 受影响测试）/ `static` / `off` |
-
-### 4. GitHub 设置
-
-1. **CODEOWNERS**（`.github/CODEOWNERS`，它本身也是受保护路径）：
-
-   ```
-   /script/guard/                @SMARK2022
-   /.opencode/plugins/guard.ts   @SMARK2022
-   /.opencode/policy/            @SMARK2022
-   /.github/workflows/           @SMARK2022
-   /.github/CODEOWNERS           @SMARK2022
-   /.husky/                      @SMARK2022
-   ```
-
-2. **Ruleset**（Settings → Rules → Rulesets → New branch ruleset，目标 `dev1-smark`）：
-   - Require a pull request before merging，勾选 Require review from Code Owners
-   - Require status checks to pass：`guard-required`，以及 test.yml 里你要求必过的任务。`guard-required` 始终执行，要求规则、所需性能基准或所选平台矩阵实际成功；必跑任务跳过、取消、缺失都会失败。
-   - PR 的大提交沿用 `Guard-Allow-Large: 理由`。
-   - Block force pushes
-   - Bypass list：Repository admin，模式选 Always。这样你本地直接 push 不受影响（本地 hook 是权威），PR 走 CI。
-   - **注意**：第三方 Agent 如果用你本人的 token，它也是 admin，也会绕过。给 Agent 用单独的机器人账号或 GitHub App（非 admin、只有写权限）。
-
-3. **看板**：先手动跑一次 `guard-nightly`（Actions → guard-nightly → Run workflow），它会创建 `bench-data` 分支。然后 Settings → Pages → Deploy from a branch → `bench-data` / `(root)`。地址是 `https://smark2022.github.io/opencode/`。私有仓库的 Pages 需要付费计划；没有的话，可以把 `bench-data` 拉到本地，用任意静态服务器打开。
-
-4. **覆盖率图**：同样由 `guard-nightly` 建好并发布到 release `guard-coverage-map`。本地 `gate.ts push` 会在图缺失或超过一天时用 `gh release download` 自动取，取不到就退回静态 import 图。
-
-## 日常怎么走
-
-### 本地直推（你和本地 Agent）
-
-| 时机                       | 检查什么                                                                    | 大约耗时         |
-| -------------------------- | --------------------------------------------------------------------------- | ---------------- |
-| Agent 每次编辑后           | 选中文件的语法反馈和局部依赖边界，跳过完整类型 Program | 取决于选中文件 |
-| Agent 回合结束             | 本会话 packages 改动文件：硬规则 + 小模块 + 受影响测试；改动规模只提示 | 取决于分析与测试 |
-| `git commit`（commit-msg） | 暂存区快照：可信规则、完整类型分析、改动规模和 Guard-Change | 取决于分析范围 |
-| `git push`                 | 对 Git 实际推送的每个提交：规则（含依赖环）、选中测试与契约并行执行          | 取决于测试       |
-
-### 改动规模与放行
-
-| 规则          | 管什么                                                              | 超出时                   |
-| ------------- | ------------------------------------------------------------------- | ------------------------ |
-| `change-size` | 单个提交里 `packages/*/src` 非测试代码净增 ≤ 300 行，新文件同样计入 | 拆小，或写放行标记       |
-| `file-lines`  | 超过 2000 行的文件，单个提交里最多净增 100 行                       | 抽模块，或写放行标记     |
-| `tiny-module` | 新文件少于 40 行有效代码且只有一个导入方                            | 合并回调用方（不能放行） |
-| `added-line-length` | 单个文件新增行平均长度不得超过下述上限 | 精简过密的表达式（不能放行） |
-
-`added-line-length` 在 commit-msg 比较 HEAD 与暂存区，在 Preflight 中逐个比较非合并提交与父提交。按文件汇总全部差异段，要求新增行均长 ≤ `ceil(1.15 × max(项目同类型基准, 修改前整份文件均长, 同文件删除行均长))`。只对最终上限向上取整。
-
-TS 基准为 40.51，TSX 为 36.35，新文件上限分别为 47、42。按 Unicode 码点计入缩进和注释，空行计入行数，换行符不计。覆盖测试和工程脚本，跳过 `.d.ts`、`generated/`、`generated-effect/`、`.gen.` 及没有新增行的文件。
-
-这几条只看“这一次改了什么”，不读基线，也不和上游比较。阈值来自本 fork 的历史：src 非测试代码单个提交净增的 p90 约 290 行；超过 2000 行的文件，上游只有 8 个。按 fork 自己的 511 个改到 src 的提交回测，大约 10% 会触发 `change-size`。
-
-`tiny-module` 不算拆碎的情况：唯一导入方只是转出它（`export * from`）；导入方是生成的注册表（如迁移清单）；导入方是按目录登记同类模块的聚合文件（`handlers.ts` ↔ `handlers/*`，或目录自己的 `index.ts`）；文件登记在 `package.json` 的 exports 里。`file-lines` 和 `tiny-module` 是互相牵制的：大文件不能无限往里堆，新拆出来的模块又必须有一定分量。
-
-**放行**：确属一个整体的大改动，在提交信息里写一行
-
-```
-Guard-Allow-Large: 理由
-```
-
-Agent 也可以这样写，但带这行的 `git commit` 会触发 OpenCode 的权限确认，由你决定。放行记录留在提交历史里，pre-push 和 CI 的报告会列出来。
-
-本地绿色缓存已删除；只有计划要求的检查完成并通过才放行。关闭执行或延期不会代替必需验证；同一提交、比较基准及平台的远端成功结果仍按原合同复用。
-
-**本地不跑全量测试。** 选测试的结果是全量时（比如改了 `package.json`、`bun.lock`），本地跳过这个包，把同一个提交与固定比较 base 交给 preflight 在线上跑，默认只跑 Linux（`GUARD_PREFLIGHT_FULL_PLATFORMS`）。确实想在本地跑全量时，设置 `GUARD_TESTS=full`。
-
-**工作区里有会被测试加载的未提交改动时，测试也交给 preflight。** 本地测试跑在工作区上；如果本次测试会加载的包（计划内的包、契约包和它们依赖的包）里有未提交的改动，本地结果就不能代表待推送的提交。只改了无关的包（比如 app、desktop）不受影响。preflight 在线上只跑选中的测试，额外开销主要是 checkout 与安装依赖，约 1–2 分钟。
-
-**线上环境问题自动重跑一次。** preflight 失败在门禁那一步之外（checkout、安装依赖、下载工具等）时，自动重跑失败的 job 一次；preflight 的 job 预先装好 ripgrep，测试不再各自从 GitHub 下载。
-
-终端里每个步骤一行，运行中原地刷新；测试步骤会显示进度条（用例数按测试文件里的 `test()`/`it()` 估算）和失败数：
-
-```
-[gate] ✓ 规则检查  origin/dev1-smark..527643cb · 31 个文件  17.3s
-[gate] ✓ 选测试  静态依赖图 · 31 个文件  6.3s
-[gate] ⠹ 测试  packages/core · 12 个文件 · 静态依赖图  ━━━━━━━━━━──────── 41/~90  ✗1  41.2s
-[gate] – 测试  packages/opencode · 全量  本地不跑全量，转交 preflight
-[gate] ◷ preflight  527643cb · linux · 全量测试（packages/opencode）  2.0s
-       ↳ 已启动：分支 preflight/527643cb2a1f · 平台 linux
-[gate] ◷ 等待 preflight  通过后再 push 一次即可，本地不用等
-```
-
-失败步骤先列 Bun 用例的报错摘要，再显示最多 8000 字符的原始输出。完整日志在 `.git/guard/logs/`，preflight 失败时按平台上传。nightly 建图日志在 `guard-coverage-logs`。CI、插件或重定向运行时，测试进度每 30 秒打印一次。
-
-**preflight 是异步的。** 第一次 push 平台敏感的改动（或需要全量测试的改动）时，`gate.ts push` 会把这个 SHA 推到临时分支 `preflight/<sha>`，触发 `guard.yml`，然后拒绝这次 push 并告诉你去忙别的。相同提交、比较 base 和请求平台的实际任务全部成功后，再 push 放行；更新的失败或取消结果会覆盖旧成功。临时分支在运行结束后自动删除。
-
-```sh
-bun script/guard/preflight.ts status --base <本次比较提交>
-bun script/guard/preflight.ts wait --base <本次比较提交>
-bun script/guard/preflight.ts start --base <本次比较提交> --platforms linux,macos,windows   # 手动指定平台
-```
-
-主线 push 和 PR 复用相同提交、基准和所需平台的成功 preflight，否则执行所需检查。test.yml 保持独立。
-
-### 第三方 Agent 的 PR
-
-这些 PR 不经过本地 hook，所以 PR 上的 CI 就是它们的 preflight：
-
-- **规则与契约**：用目标分支上的规则、基线和脚本检查 PR，违规以注释标在 diff 上。
-- **性能基准**：基准代码、主线源码、运行时依赖/锁文件及根或主线包配置触发 A/B。三种入口使用选定 policy 的采样器、预算与汇总器，采样后保持实际结论。
-- **原始日志**：Guard、nightly 和历史回测在同一次 Actions 运行里上传 `guard-raw-logs-<attempt>`，`jobs.tsv` 对应各任务的完整控制台日志（保留 14 天）。流式请求日志按时间标出创建会话、模型收发和 HTTP 返回的位置。
-- **PR 评论**：上面两项汇总成一条置顶评论，每次更新同一条。
-- 单元测试仍由 `test.yml` 负责，这里不重复跑。
-
-## 结果在哪里看
-
-| 位置                | 内容                                                                        |
-| ------------------- | --------------------------------------------------------------------------- |
-| 运行页的 Summary    | 违规表、修复方向、存量计数；基准概览表与全部指标                            |
-| PR 的 Files changed | `::error` 注释，直接标在出问题的行上                                        |
-| PR 置顶评论         | 规则 + 基准的汇总                                                           |
-| 看板（Pages）       | 性能趋势（可选场景和指标，红点是 A/B 判定的退化）、存量趋势、每个提交的结果 |
-
-## 对任意提交跑基准
-
-**在 CI 上（结果进看板）**：Actions → guard-bench-commits → Run workflow，或者：
-
-```sh
-gh workflow run guard-bench-commits.yml -f commits="v1.19.6..dev1-smark"      # 按第一父链展开，最多 20 个
-gh workflow run guard-bench-commits.yml -f commits="5c3a359f e93b66fd" -f scenarios=list,stream -f rounds=7
-gh workflow run guard-bench-commits.yml -f commits="a1b2c3d4 e5f6a7b8" -f base=v1.19.6   # 全部与同一个提交比较
-```
-
-每个提交默认与它的第一父提交比较，同时按**当前**规则记录该提交的存量，所以看板上的存量曲线用的是同一把尺子。基准脚本和预算也都用 `dev1-smark` 上的当前版本。旧 base 明确没有所需接口时，先验证 head，再将该场景记录为“无基准”；执行错误不视作缺少接口。
-
-**在本地**：
-
-```sh
-bun script/guard/bench/opencode.ts                                 # 工作区 对 merge-base
-bun script/guard/bench/opencode.ts --head <sha> --base <sha> --only list,stream --rounds 5
-```
-
-CI 为 base 和 head 各建一个缓存工作树（`$TMPDIR/opencode-bench-<角色>-<sha12>`），分别安装依赖；再次测同一提交和角色时复用其工作树。
-
-### 基准测什么
-
-| 指标                 | 含义                                                       |
-| -------------------- | ---------------------------------------------------------- |
-| 启动到就绪           | 进程启动到健康检查通过                                     |
-| 场景耗时、CPU 时间   | 场景本身的墙钟时间和进程 CPU 时间                          |
-| 最长阻塞             | 场景进行中，健康检查探针最长一次无响应的时间               |
-| 探针 p50/p95/p99     | 场景进行中健康检查的延迟分布（每 50 ms 一次）              |
-| 探针失败率、最长掉线 | 探针失败的比例和最长连续失败时长；失败会被计数，不会被吞掉 |
-| 峰值内存、内存增量   | RSS 峰值和场景前后的增长                                   |
-| 崩溃                 | head 任何一次崩溃直接判为退化                              |
-
-判定退化需要同时满足：中位数变差超过预算比例、超过绝对噪声下限，且单侧配对 Wilcoxon 检验 p < 0.05。预算在 `bench/budgets.ts`，它本身是受保护路径。
-
-CI 显式传入 `--head HEAD`，使两个版本都从各自的工作树启动。同一份种子数据分别由两个版本打开并完成迁移，两边各用自己的缓存。每个场景先各预热一轮，不计入结果，再交替测量正式轮。
-发送、长会话续写、工具链、手工压缩、撤回/恢复、无界面真实 TUI 都使用同一 A/B 入口。p99 保留展示；无崩溃时，任一预算指标退化（包括内存）都再测同样轮数，与原样本合并判一次；执行失败和崩溃不重试。
-
-上线前先在候选版本运行全场景 A/A，再在独立本地候选提交中给撤回路径加 100 ms、给活动消息帧加 5 ms，分别与未注入版本做 A/B。阈值有相对和绝对下限，若注入量尚未越过两条下限，应按实际基线加大注入量。确认目标指标有响应、无关场景未被连带判退化，再启用阻断。单次 A/A 通过不能估计长期误报率。
-
-没有运行时改动且不涉及主线依赖补丁时，只记录计时数据；被测进程崩溃仍判失败。显式将同一提交作为 head 和 base 时，保留原始判定供校准使用。
-
-## 环境变量速查
-
-| 变量                             | 作用                                                                                                            |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `GUARD_TESTS`                    | `off` 本地只跑规则，推送前必须补齐验证；`full` 本地也跑全量。CI 忽略此变量 |
-| `GUARD_PREFLIGHT`                | `auto`（默认）与 `required` 都要求必需验证完成；`off` 不 dispatch，未履行义务时不放行 |
-| `GUARD_PREFLIGHT_PLATFORMS`      | 平台敏感改动的 preflight 平台，默认 `macos,linux`                                                               |
-| `GUARD_PREFLIGHT_FULL_PLATFORMS` | 只因全量测试触发的 preflight 平台，默认 `linux`                                                                 |
-| `GUARD_MAP_SYNC=off`             | 不自动下载覆盖率图                                                                                              |
-| `GUARD_TYPESCRIPT`               | typescript 模块路径（默认从 node_modules 解析）                                                                 |
-| `GUARD_IDLE`                     | 见插件一节                                                                                                      |
-
-这些变量都由人在自己的终端里设置，插件会拒绝 Agent 在命令里修改它们。
-
-退出码：`check.ts` 和 `gate.ts` 返回 0 表示通过（只有提示也算通过），1 表示有错误或在等待 preflight，2 表示执行异常；`preflight.ts` 返回 3 表示 gh 不可用，10 表示在等待（已启动或运行中）；`bench/opencode.ts` 返回 1 表示有退化，2 表示没能跑完。
-
-## 修改规则
-
-1. 改 `rules.ts`，并在 `test/guard.test.ts` 里补用例，然后跑 `bun run --cwd script/guard test`。
-2. 放宽规则或提高基线时，单独开 PR。CI 用目标分支的基线检查，基线只能下降（C2）。
-
-## 已知局限
-
-- list / open / stream / abort 已用真实 OpenCode 服务和 mock LLM 验证最小规模场景。统计轮数限制为 5–50；完整性能判断仍运行既定规模的同机 A/B。
-- `workflow.test.ts` 读取实际 `guard-required` 脚本，执行必跑任务成功、缺失、跳过、失败和取消的反例。各平台运行结果由对应的 GitHub job 给出。
-- 覆盖率图按测试文件逐个跑覆盖率，耗时随测试数量增长，nightly 的上限设为 180 分钟。Bun 的覆盖率是行级的，所以选测试也是行级精度。
-- 看板上不同 runner 之间的绝对值只能作参考，退化以同机 A/B 的判定为准。
+预检按提交、比较起点和请求平台核对实际任务。`ensure` 在缺少匹配运行时启动预检，返回 `10` 表示等待，`3` 表示 `gh` 不可用或未登录。预检成功后再次推送。安装或检出等环境步骤失败时可自动重跑一次。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `GUARD_IDLE` | 插件回合检查：`full`（默认）、`static` 或 `off`。 |
+| `GUARD_TESTS` | `full` 允许本地执行全包，`off` 关闭本地测试。CI 忽略此变量。 |
+| `GUARD_PREFLIGHT` | `auto`（默认）、`required` 或 `off`。关闭调度时，尚未完成的必需检查仍会阻断推送。 |
+| `GUARD_PREFLIGHT_PLATFORMS` | 平台敏感改动的请求平台，默认 `macos,linux`。 |
+| `GUARD_PREFLIGHT_FULL_PLATFORMS` | 其他改动的请求平台，默认 `linux`。 |
+| `GUARD_MAP_SYNC` | `off` 关闭从 `guard-coverage-map` 自动下载覆盖率图。 |
+| `GUARD_TYPESCRIPT` | 指定 TypeScript 模块路径，默认从已安装依赖解析。 |
+
+## 报告、基准与维护
+
+`check.ts` 支持 `--json <file>`、`--markdown <file>`、`--annotate --diff-base <base>` 和 `--quiet`。本地失败摘要附完整日志路径，日志位于 Git 目录的 `guard/logs/`。CI 结果见 Actions Summary、PR 行内注释、汇总评论和日志附件。
+
+- `.github/workflows/guard.yml` 执行静态检查、契约、选测和所需基准，`guard-required` 核对必跑任务的实际结论。
+- `guard-nightly.yml` 发布 `guard-coverage-map` 和趋势数据。`site.sh` 发布到 `bench-data`，`dashboard/index.html` 展示性能和存量趋势。
+- `guard-bench-commits.yml` 支持提交列表或第一父链范围。`bench/opencode.ts` 编排场景，`bench/harness.ts` 负责采样和统计，`bench/budgets.ts` 定义预算。用 `bun script/guard/bench/opencode.ts --head <head> --base <base> --only list,stream --rounds 5` 做同机对照。
+
+维护规则时，先在 `test/` 固定正反例和存量对照。阈值与等级改 `core/policy.ts`，范围改 `core/scope.ts`，跨规则共用的事实补在 `analysis/`，具体判据放进对应规则文件。规则读取已有快照和分析结果，存量匹配与额度交给 `core/compare.ts`。`test/architecture.test.ts` 校验源码解析、编译、建图、Git 快照和 Oxlint 的职责归属。

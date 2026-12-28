@@ -3,7 +3,7 @@ import { YAML } from "bun"
 import path from "node:path"
 import os from "node:os"
 import { mkdtemp, rm } from "node:fs/promises"
-import { git } from "../lib"
+import { git } from "../core/snapshot"
 import { checkJobs } from "../ci"
 
 const bash =

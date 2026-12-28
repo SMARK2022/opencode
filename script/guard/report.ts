@@ -6,21 +6,73 @@
 import path from "node:path"
 import { METRICS, type Verdict } from "./bench/harness"
 import { SCENARIO_BUDGETS } from "./bench/budgets"
-import type { CheckResult } from "./check"
-import { BOUNDARY_RULES, SHAPE_RULES, OTHER_RULES, RATCHETS } from "./rules"
-
-// 不依赖 ./lib（它会加载 typescript）：评论与看板任务只装 bun，不装工作区依赖
-const flag = (args: string[], name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
+import type { CheckResult, Violation } from "./core/compare"
+import { ruleInfo } from "./core/policy"
+import { flag, addedLines } from "./core/snapshot"
 
 // 复杂度类规则记录的是超额量，不是"处数"，不计入存量总数
 export const SIZE_RULES = new Set(["cc-excess", "depth-excess"])
 // 改动规模类规则：位置就是 key（提交或文件），不带行号
-export const SIZE_KEYS = new Set(["change-size", "file-lines", "tiny-module", "added-line-length"])
-const ruleInfo = (rule: string) =>
-  BOUNDARY_RULES[rule] ??
-  SHAPE_RULES[rule] ??
-  OTHER_RULES[rule] ??
-  RATCHETS.find((r) => r.id === rule) ?? { level: "error", fix: "" }
+export const SIZE_KEYS = new Set([
+  "change-size",
+  "change-churn",
+  "change-files",
+  "file-lines",
+  "tiny-module",
+  "added-line-length",
+  "added-line-max",
+  "plan-size",
+  "patch-new-file",
+  "patch-size",
+])
+
+// 改动规模类规则的 key 已经说明位置（提交或文件），不带行号
+function where(v: Violation) {
+  return SIZE_KEYS.has(v.rule) ? v.key : `${v.key}:${v.lines[0]}`
+}
+function printConsole(r: CheckResult) {
+  for (const n of r.notes) console.log(`ℹ ${n}`)
+  const groups = Map.groupBy(r.violations, (v) => v.rule)
+  for (const [rule, list] of groups) {
+    const lv = list[0].level
+    console.log(
+      `\n${lv === "error" ? "✗" : "△"} ${rule}  (${list.length})${lv === "warn" ? "  [提示，不阻断]" : ""}\n  修复方向：${list[0].fix}`,
+    )
+    for (const v of list.slice(0, 12)) console.log(`  ${where(v)}  ${v.count} > 允许 ${v.allowed}`)
+    if (list.length > 12) console.log(`  … 另有 ${list.length - 12} 处`)
+  }
+  const errors = r.violations.filter((v) => v.level === "error").length
+  const warns = r.violations.length - errors
+  console.log(`\n[guard] ${r.mode} · ${r.files} 个文件 · ${errors} 个错误 · ${warns} 个提示`)
+}
+
+function printAnnotations(r: CheckResult, repo: string, args: string[]) {
+  const diffBase = flag(args, "--diff-base")
+  const added = diffBase ? addedLines(repo, diffBase) : undefined
+  for (const v of r.violations) {
+    const onAdded = added?.get(v.file) ? v.lines.filter((l) => added.get(v.file)!.has(l)) : []
+    const pick = onAdded.length ? onAdded.slice(0, 3) : [v.lines.at(-1) ?? 1]
+    const msg =
+      `${v.key.includes(" -> ") ? v.key.split(" -> ")[1] + "：" : ""}${v.fix}（${v.count} > 允许 ${v.allowed}）`.replace(
+        /\r?\n/g,
+        " ",
+      )
+    for (const line of pick)
+      console.log(`::${v.level === "error" ? "error" : "warning"} file=${v.file},line=${line},title=${v.rule}::${msg}`)
+  }
+}
+
+export async function reportCheck(r: CheckResult, repo: string, args: string[]) {
+  if (!args.includes("--quiet")) printConsole(r)
+  if (args.includes("--annotate")) printAnnotations(r, repo, args)
+  const json = flag(args, "--json")
+  if (json) await Bun.write(json, JSON.stringify(r, null, 1))
+  const md = flag(args, "--markdown")
+  if (md) {
+    const prev = (await Bun.file(md).exists()) ? await Bun.file(md).text() : ""
+    await Bun.write(md, prev + renderMarkdown(r))
+  }
+}
 
 // ── 规则检查报告 ──
 export function renderMarkdown(r: CheckResult) {
@@ -35,7 +87,7 @@ export function renderMarkdown(r: CheckResult) {
   if (r.violations.length) {
     out.push(`\n| 级别 | 规则 | 位置 | 计数 / 允许 |\n|---|---|---|---|`)
     for (const v of [...errors, ...warns].slice(0, 60)) {
-      const location = SIZE_KEYS.has(v.rule) ? v.key : `${v.key}:${v.lines[0]}`
+      const location = where(v)
       out.push(
         `| ${v.level === "error" ? "错误" : "提示"} | \`${v.rule}\` | \`${location.replaceAll("|", "\\|")}\` | ${v.count} / ${v.allowed} |`,
       )
@@ -73,7 +125,13 @@ export type BenchResult = {
   unavailable?: Record<string, string>
   scenarios: Record<
     string,
-    { pairs?: number; verdict: Verdict[]; headMedians: Record<string, number>; baseMedians: Record<string, number>; errors: string[] }
+    {
+      pairs?: number
+      verdict: Verdict[]
+      headMedians: Record<string, number>
+      baseMedians: Record<string, number>
+      errors: string[]
+    }
   >
   regressed: boolean
   error?: string
@@ -136,7 +194,8 @@ export function renderBenchMarkdown(r: BenchResult, status?: string) {
   )
   if (error) out.push(`\n> 基准未完成：${error}`)
   if (r.note) out.push(`\n> ${r.note}`)
-  for (const [name, reason] of Object.entries(r.unavailable ?? {})) out.push(`
+  for (const [name, reason] of Object.entries(r.unavailable ?? {}))
+    out.push(`
 > ${name}：无基准（${reason}）`)
   const names = Object.keys(r.scenarios)
   if (names.length) {
@@ -159,7 +218,9 @@ export function renderBenchMarkdown(r: BenchResult, status?: string) {
     }
     out.push(`\n<details><summary>全部指标（中位数，base → head，单侧检验 p 值）</summary>\n`)
     for (const n of names) {
-      out.push(`\n**${n}**（${r.scenarios[n].pairs ?? r.rounds} 对样本）\n\n| 指标 | base | head | 比例 | p | |\n|---|--:|--:|--:|--:|---|`)
+      out.push(
+        `\n**${n}**（${r.scenarios[n].pairs ?? r.rounds} 对样本）\n\n| 指标 | base | head | 比例 | p | |\n|---|--:|--:|--:|--:|---|`,
+      )
       for (const v of r.scenarios[n].verdict) {
         const [label, unit] = METRIC_LABEL[v.metric] ?? [v.metric, ""]
         out.push(
@@ -168,7 +229,9 @@ export function renderBenchMarkdown(r: BenchResult, status?: string) {
       }
       for (const [key, value] of Object.entries(r.scenarios[n].headMedians)) {
         if (r.scenarios[n].verdict.some((v) => v.metric === key)) continue
-        out.push(`| ${METRIC_LABEL[key]?.[0] ?? key} | ${fmt(key, r.scenarios[n].baseMedians[key])} | ${fmt(key, value)} | — | — | 仅展示 |`)
+        out.push(
+          `| ${METRIC_LABEL[key]?.[0] ?? key} | ${fmt(key, r.scenarios[n].baseMedians[key])} | ${fmt(key, value)} | — | — | 仅展示 |`,
+        )
       }
       if (r.scenarios[n].errors.length) out.push(`\n错误：${r.scenarios[n].errors.map((e) => `\`${e}\``).join("；")}`)
     }
@@ -186,10 +249,7 @@ async function comment() {
   const parts = [COMMENT_MARKER]
   const guard = flag(process.argv, "--guard")
   if (guard && (await Bun.file(guard).exists())) parts.push(renderMarkdown(await Bun.file(guard).json()))
-  else if (guard)
-    parts.push(
-      "## 🔴 Guard 规则检查\n\n没有产出结果（检查在开始前就失败了），请看本次运行日志。\n",
-    )
+  else if (guard) parts.push("## 🔴 Guard 规则检查\n\n没有产出结果（检查在开始前就失败了），请看本次运行日志。\n")
   const bench = flag(process.argv, "--bench")
   const status = flag(process.argv, "--bench-status")
   if (bench && (await Bun.file(bench).exists())) parts.push(renderBenchMarkdown(await Bun.file(bench).json(), status))
@@ -239,29 +299,27 @@ export function isCompleteBench(value: unknown) {
         (key !== "crashed" || metric === 0)
       )
     })
-  return (
-    required.every((name) => {
-      const reason: unknown = missing && typeof missing === "object" && Object.hasOwn(missing, name)
-        ? Reflect.get(missing, name) : undefined
-      if (!Object.hasOwn(entries, name)) return typeof reason === "string" && reason.trim().length > 0
-      if (reason !== undefined) return false
-      const scenario: unknown = Reflect.get(entries, name)
-      if (
-        !scenario ||
-        typeof scenario !== "object" ||
-        !("head" in scenario) ||
-        !("base" in scenario) ||
-        !("regressed" in scenario)
-      )
-        return false
-      return (
-        metrics(scenario.head, name) &&
-        metrics(scenario.base, name) &&
-        Array.isArray(scenario.regressed) &&
-        !scenario.regressed.includes("crashed")
-      )
-    })
-  )
+  return required.every((name) => {
+    const reason: unknown =
+      missing && typeof missing === "object" && Object.hasOwn(missing, name) ? Reflect.get(missing, name) : undefined
+    if (!Object.hasOwn(entries, name)) return typeof reason === "string" && reason.trim().length > 0
+    if (reason !== undefined) return false
+    const scenario: unknown = Reflect.get(entries, name)
+    if (
+      !scenario ||
+      typeof scenario !== "object" ||
+      !("head" in scenario) ||
+      !("base" in scenario) ||
+      !("regressed" in scenario)
+    )
+      return false
+    return (
+      metrics(scenario.head, name) &&
+      metrics(scenario.base, name) &&
+      Array.isArray(scenario.regressed) &&
+      !scenario.regressed.includes("crashed")
+    )
+  })
 }
 
 async function publish() {
@@ -304,20 +362,16 @@ async function publish() {
   if (guard && (await Bun.file(guard).exists())) {
     const sha = flag(process.argv, "--sha")
     if (!sha) throw new Error("--guard 需要同时给出 --sha")
-    const g = await Bun.file(guard).json()
+    const g: CheckResult = await Bun.file(guard).json()
     const info = Bun.spawnSync(["git", "show", "-s", "--format=%cI%x00%s", sha]).stdout.toString().trim().split("\0")
     const c = (data.commits[sha] ??= { sha, date: info[0] ?? "", subject: info[1] ?? "", bench: [] })
-    c.debt = Object.fromEntries(
-      Object.entries(g.totals as Record<string, { current: number }>).map(([k, v]) => [k, v.current]),
-    )
+    c.debt = Object.fromEntries(Object.entries(g.totals).map(([k, v]) => [k, v.current]))
     c.debtTotal = Object.entries(c.debt).reduce(
       (s, [k, n]) => (SIZE_RULES.has(k) || ruleInfo(k).level !== "error" ? s : s + n),
       0,
     )
     // 没有基线的旧提交（引入 guard 之前）每处存量都会算成错误，没有意义，只记存量
-    c.guardErrors = g.baselineFound
-      ? (g.violations as { level: string }[]).filter((v) => v.level === "error").length
-      : undefined
+    c.guardErrors = g.baselineFound ? g.violations.filter((v) => v.level === "error").length : undefined
   }
   data.updatedAt = new Date().toISOString()
   data.repository = process.env.GITHUB_REPOSITORY ?? data.repository
@@ -328,12 +382,18 @@ async function publish() {
 }
 
 export async function merge(files: string[], head: string, base: string) {
-  const parts = await Promise.all(files.map(async (file) => await Bun.file(file).json() as BenchResult))
+  const parts: BenchResult[] = await Promise.all(files.map((file) => Bun.file(file).json()))
   const first = parts[0]
   const merged: BenchResult = { ...first, scenarios: {}, unavailable: {}, regressed: false }
   const names = new Set<string>()
   for (const part of parts) {
-    if (part.kind !== "bench" || part.head.sha !== head || part.base.sha !== base || part.rounds !== first.rounds || part.runner.os !== first.runner.os)
+    if (
+      part.kind !== "bench" ||
+      part.head.sha !== head ||
+      part.base.sha !== base ||
+      part.rounds !== first.rounds ||
+      part.runner.os !== first.runner.os
+    )
       throw new Error("分组结果不属于同一次比较")
     if (part.error) throw new Error(part.error)
     for (const name of [...Object.keys(part.scenarios), ...Object.keys(part.unavailable ?? {})]) {
@@ -370,8 +430,7 @@ if (import.meta.main) {
     await Bun.write("bench.json", JSON.stringify(merged))
     console.log(renderBenchMarkdown(merged))
     process.exitCode = merged.regressed ? 1 : 0
-  }
-  else {
+  } else {
     console.error("用法：report.ts comment|publish|merge …")
     process.exit(2)
   }

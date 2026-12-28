@@ -2,9 +2,49 @@ import { describe, expect, test } from "bun:test"
 import path from "node:path"
 import os from "node:os"
 import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises"
-import { syntax } from "../syntax"
+import { bind } from "../analysis/project"
+import { sourceFiles } from "../analysis/source"
+import { listFiles } from "../core/snapshot"
+import { syntax } from "../rules/capability"
 
 const CHECK = path.join(import.meta.dir, "..", "check.ts")
+
+test("相同快照复用语法树和绑定，不同快照独立", () => {
+  const file = "packages/core/src/a.ts"
+  const old = sourceFiles(new Map([[file, "const x = 0"]]))
+  const current = sourceFiles(new Map([[file, "const x = 1"]]))
+  const source = current.source(file)
+  expect(current.source(file, true)).toBe(source)
+  expect(bind(source)).toBe(bind(current.source(file)))
+  expect(old.source(file)).not.toBe(source)
+  expect(old.source(file).text).toBe("const x = 0")
+})
+
+test("Guard 解析、编译、建图及外部 lint 各自只有一个入口", async () => {
+  const root = path.resolve(import.meta.dir, "..")
+  const owners = [
+    ["analysis/source.ts", /\b(?:createSourceFile|createScanner)\s*\(/],
+    [
+      "analysis/project.ts",
+      /\b(?:createProgram|createCompilerHost|resolveModuleName|parseJsonConfigFileContent|getParsedCommandLineOfConfigFile)\s*\(/,
+    ],
+    ["analysis/graph.ts", /\bnew Bun\.Transpiler\b/],
+    ["rules/lint.ts", /oxlint\/package\.json/],
+    ["core/snapshot.ts", /["'](?:cat-file["'],\s*["']--batch|checkout-index|ls-tree|archive)["']/],
+  ] as const
+  const found = new Set<string>()
+  for (const name of await listFiles(root, "**/*.ts")) {
+    if (name.startsWith("test/") || name.startsWith("bench/")) continue
+    const text = await Bun.file(path.join(root, name)).text()
+    for (const [owner, operation] of owners) {
+      if (!operation.test(text)) continue
+      expect(name, operation.source).toBe(owner)
+      found.add(owner)
+    }
+    if (name.startsWith("rules/")) expect(text, name).not.toMatch(/\b(?:git|readFileSync|Bun\.file)\s*\(/)
+  }
+  expect(found.size).toBe(owners.length)
+})
 
 async function fixture(files: Record<string, string>) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "guard-architecture-"))
@@ -87,15 +127,15 @@ describe("能力规则按绑定和语法结构判定", () => {
       ["sync-blocking", 'const wait = Atomics["wait"]; wait(buffer, 0, 1)'],
       ["module-state", "const value = 1, cache = new Map(); export let ready = false, mode = 0"],
     ]) {
-      const hits = syntax(new Map([["a.ts", source]]))("a.ts")
+      const hits = syntax(sourceFiles(new Map([["a.ts", source]])))("a.ts")
       expect(hits.get(rule), source).toHaveLength(rule === "module-state" ? 3 : 1)
     }
     const twice = new Map([["a.ts", "const { spawn } = Bun; spawn([]); spawn([])"]])
-    const hits = syntax(twice)("a.ts")
+    const hits = syntax(sourceFiles(twice))("a.ts")
     expect(hits.get("raw-process")).toHaveLength(2)
     const source =
       'import type { forkDetach } from "effect/Effect"; forkDetach(task); const api = { readFileSync() {}, spawn() {} }; api.readFileSync(); api.spawn(); function local(process, Worker, Map) { let x = 0; const cache = new Map(); process.kill(1); new Worker() }; const env = "pid"; const { [env]: pid } = process; export const value = pid'
-    expect(syntax(new Map([["a.ts", source]]))("a.ts").size).toBe(0)
+    expect(syntax(sourceFiles(new Map([["a.ts", source]])))("a.ts").size).toBe(0)
   })
 
   test("Effect 恢复的别名、转发和具名回调不能隐藏替代成功", async () => {
@@ -117,7 +157,7 @@ describe("能力规则按绑定和语法结构判定", () => {
       "Effect.catchDefect(Effect.succeed)",
       "Effect.catch(Effect.fail)",
     ]
-    const hits = syntax(new Map([["a.ts", handlers.join("\n")]]))("a.ts")
+    const hits = syntax(sourceFiles(new Map([["a.ts", handlers.join("\n")]])))("a.ts")
     expect(hits.get("fallback")?.map((hit) => hit.line)).toEqual([2, 3])
     for (const [expression, expected] of [
       ...[
@@ -148,7 +188,7 @@ describe("能力规则按绑定和语法结构判定", () => {
       ["Effect.die(1).pipe(Effect.flip)", false],
     ] as const) {
       const source = `import { Effect } from "effect"; Effect.catch(task, () => ${expression})`
-      const hits = syntax(new Map([["a.ts", source]]))("a.ts")
+      const hits = syntax(sourceFiles(new Map([["a.ts", source]])))("a.ts")
       expect(hits.has("fallback"), expression).toBe(expected)
     }
   })
@@ -224,7 +264,7 @@ describe("能力规则按绑定和语法结构判定", () => {
   test("字符串、注释和局部同名参数不持有受限能力", async () => {
     await using fx = await fixture({
       "packages/core/src/tool/a.ts":
-        'import { Effect } from "effect"; export const imported = Effect; export function explain(Effect: { catchCause: () => number }) { return Effect.catchCause() }\nexport const text = "setTimeout(() => {}, 1); Effect.catchCause(work)"',
+        'import { Effect } from "effect"; export const imported = { Effect }; export function explain(Effect: { catchCause: () => number }) { return Effect.catchCause() }\nexport const text = "setTimeout(() => {}, 1); Effect.catchCause(work)"',
     })
     expect((await fx.run()).code).toBe(0)
   })
@@ -276,7 +316,7 @@ describe("能力规则按绑定和语法结构判定", () => {
 
   test("工具通过本地转发和别名取得 catchCause 仍失败", async () => {
     await using fx = await fixture({
-      "packages/core/src/bridge.ts":
+      "packages/core/src/bridge/index.ts":
         'export { catchCause as absorb } from "effect/Effect"; export { readFileSync as read } from "node:fs"',
       "packages/core/src/public.ts":
         'import { absorb } from "./bridge"; export const recover = absorb; export { read } from "./bridge"',
@@ -425,7 +465,7 @@ test("提交快照复用已安装的外部 tsconfig，源码仍取自提交", as
   await using fx = await fixture({
     ".gitignore": "node_modules\n",
     "packages/core/tsconfig.json": JSON.stringify({ extends: "@tsconfig/bun/tsconfig.json" }),
-    "packages/core/src/a.ts": 'import { value } from "./b"; export const result = value',
+    "packages/core/src/a.ts": 'import { value } from "./b"; export const result = value + 1',
     "packages/core/src/b.ts": "export const value = 1",
   })
   await fx.write("node_modules/@tsconfig/bun/package.json", JSON.stringify({ name: "@tsconfig/bun" }))
