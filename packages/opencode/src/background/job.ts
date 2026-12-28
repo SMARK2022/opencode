@@ -21,6 +21,8 @@ const layer = Layer.effect(
     const state = yield* InstanceState.make(() => CoreBackgroundJob.make)
     return CoreBackgroundJob.Service.of({
       list: () => InstanceState.useEffect(state, (jobs) => jobs.list()),
+      running: () =>
+        InstanceState.useEffect(state, (jobs) => jobs.running()),
       get: (id) => InstanceState.useEffect(state, (jobs) => jobs.get(id)),
       start: (input) => InstanceState.useEffect(state, (jobs) => jobs.start(input)),
       extend: (input) => InstanceState.useEffect(state, (jobs) => jobs.extend(input)),
