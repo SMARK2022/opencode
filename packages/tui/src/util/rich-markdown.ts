@@ -1,6 +1,12 @@
 import {
+  BoxRenderable,
+  MarkdownRenderable,
+  type Renderable,
+  TextBufferRenderable,
   TextBuffer,
   TextRenderable,
+  TextTableRenderable,
+  stringToStyledText,
   type WidthMethod,
   type ColorInput,
   type MarkdownOptions,
@@ -53,9 +59,83 @@ import {
  * OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+// 只携带实测间距和可回绕文字；相同缩进的段落共用一次原生排版。
+type WrapLayout = { fixed: number; runs: [indent: number, content: string | string[][]][] }
+export type Projections = WeakMap<Renderable, WrapLayout | string | undefined>
+
+export function wrapLayout(root: Renderable, width: number, projections: Projections): WrapLayout | undefined {
+  let fixed = root.getLayoutNode().getComputedHeight()
+  const groups = new Map<number, string[]>()
+  const runs: WrapLayout["runs"] = []
+  for (const item of blocks(root, projections)) {
+    const node = item.getLayoutNode()
+    const indent = width - node.getComputedWidth()
+    fixed -= node.getComputedHeight()
+    if (projections.has(item)) {
+      const part = projections.get(item)
+      if (typeof part !== "object") return undefined
+      fixed += part.fixed
+      runs.push(...part.runs)
+      continue
+    }
+    if (item instanceof TextTableRenderable) {
+      const cells = item.content.map((row) => row.map((cell) => cell?.map((chunk) => chunk.text).join("") ?? ""))
+      runs.push([indent, cells])
+      continue
+    }
+    if (!(item instanceof TextBufferRenderable) || item.wrapMode !== "word") return undefined
+    if (item instanceof TextRenderable && item.parent instanceof MarkdownRenderable) return undefined
+    const texts = groups.get(indent) ?? []
+    texts.push(item.plainText)
+    groups.set(indent, texts)
+  }
+  groups.forEach((lines, indent) => runs.push([indent, lines.join("\n")]))
+  return { fixed, runs }
+}
+
+function* blocks(root: Renderable, projections: Projections) {
+  const stack = root.getChildren().filter((child) => child.visible)
+  for (let item = stack.pop(); item; item = stack.pop()) {
+    if (projections.has(item)) {
+      yield item
+      continue
+    }
+    if (item instanceof BoxRenderable || item instanceof MarkdownRenderable) stack.push(...item.getChildren())
+    else if (item.parent?.primaryAxis !== "row") yield item
+  }
+}
+
+export function wrappedHeight(
+  layout: WrapLayout,
+  width: number,
+  rows: (text: string, width: number) => number,
+  ctx: RenderContext,
+) {
+  let height = layout.fixed
+  for (const [indent, value] of layout.runs) {
+    const columns = width - indent
+    if (columns < 1) return undefined
+    if (typeof value === "string") {
+      height += rows(value, columns)
+      continue
+    }
+    const content = value.map((row) => row.map((text) => stringToStyledText(text).chunks))
+    const table = new TextTableRenderable(ctx, { content, width: columns })
+    try {
+      const node = table.getLayoutNode()
+      node.calculateLayout(columns)
+      height += node.getComputedHeight()
+    } finally {
+      table.destroyRecursively()
+    }
+  }
+  return height
+}
+
 export function richMarkdown(
   ctx: RenderContext,
   fg: () => ColorInput,
+  columns: () => number = () => ctx.width,
 ) {
   let last = ""
   const syntax: MarkdownSyntax = {
@@ -151,7 +231,7 @@ export function richMarkdown(
   const renderNode: MarkdownOptions["renderNode"] = (token) => {
     if (token.type === "mathBlock") {
       const text = token.pending ? undefined : renderMath(token.text, true)
-      return fitText(ctx, fg(), token.raw, text)
+      return fitText(ctx, fg(), token.raw, text, columns)
     }
     if (token.type !== "code") return undefined
     const lang = token.lang
@@ -161,7 +241,7 @@ export function richMarkdown(
     if (lang !== "mermaid") return undefined
     const source = token.text
     const draw = source.length > 20_000 ? undefined : (width: number) => renderMermaid(source, width, ctx.widthMethod)
-    return fitText(ctx, fg(), source, draw)
+    return fitText(ctx, fg(), source, draw, columns)
   }
   return { syntax, renderNode }
 }
@@ -171,11 +251,13 @@ function fitText(
   fg: ColorInput,
   raw: string,
   text: string | undefined | ((width: number) => ReturnType<typeof renderMermaid>),
+  available: () => number,
 ) {
   const node = new TextRenderable(ctx, {
     content: raw,
     fg,
     width: "100%",
+    marginTop: 0,
     wrapMode: "word",
     flexShrink: 0,
   })
@@ -202,16 +284,21 @@ function fitText(
     })
     return node
   }
-  const columns = Math.max(...text.split("\n")
-    .map((line) => Bun.stringWidth(line)))
-  let fitted = false
-  node.on("line-info-change", () => {
-    const fits = node.width >= columns
-    if (fits === fitted) return
-    fitted = fits
+  const columns = Math.max(...text.split("\n").map((line) => Bun.stringWidth(line)))
+  // 屏外节点的 width 可能尚未刷新，初测与绘制都用当前消息列宽。
+  const fit = () => {
+    const fits = available() >= columns
+    const content = fits ? text : raw
+    if (node.plainText === content) return
     node.wrapMode = fits ? "none" : "word"
-    node.content = fits ? text : raw
-  })
+    node.content = content
+  }
+  fit()
+  const update = node.onLifecyclePass
+  node.onLifecyclePass = () => {
+    fit()
+    update()
+  }
   return node
 }
 

@@ -422,6 +422,7 @@ describe("TUI inline tool wrapping", () => {
       useRoute: () => ({ navigate }),
       use: () => ({
         sessionID: "ses_render", showTimestamps: () => false, width: 72,
+        layouts: new WeakMap(),
         messageView: () => "auto",
         markMessageDirty: () => {},
         interaction: {

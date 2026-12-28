@@ -600,7 +600,7 @@ test.each(["inline", "reference"].flatMap((kind) => [
   const prefix = kind === "reference" ? `[fix]: ${url}\n\n` : ""
   const link = kind === "reference" ? "[Fix][fix]" : `[Fix](${url})`
   const options = rich
-    ? richMarkdown(setup.renderer, () => "#ffffff")
+    ? richMarkdown(setup.renderer, () => "#ffffff", () => 100)
     : undefined
   const md = new MarkdownRenderable(setup.renderer, {
     content: prefix + "| Version | Verdict |\n|---|---|\n| A | " + link,
@@ -1200,6 +1200,72 @@ test.each([0, 1, 3])("Session follows streamed text from a %i-row bottom gap", a
   })
 })
 
+test("first paint matches the fully read scroll range and prompt markers on a narrow screen", async () => {
+  const { messages, parts } = windowFixture("markers")
+  messages.length = 24
+  const samples = [
+    "长消息还有折叠行\n".repeat(32),
+    "中文与 `code`\n\n\\[\\frac{1}{2}\\]\n\nend",
+    "short prompt",
+    "Diagram\n\n```mermaid\nflowchart LR\nA[Start] --> B[Finish]\n```\n\nend",
+    "table",
+    "| Key | Value |\n|---|---|\n| Answer | " + "wrap ".repeat(20) + "|",
+  ]
+  samples.forEach((text, i) => {
+    const id = messages[i].id
+    parts[id] = [textPart(`part_${i}`, id, text)]
+  })
+  const id = messages[7].id
+  const path = "/tmp/" + "long nested path/".repeat(12)
+  parts[id] = [
+    completedToolPart("part_read_1", id, "read", { filePath: path }),
+    completedToolPart("part_read_2", id, "read", { filePath: path }),
+    completedToolPart("part_glob", id, "glob", { pattern: "*.ts" }),
+  ]
+  await withRenderedSession(messages, parts, async (app, _emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("markers assistant 11"))
+    const scroll = sessionScrollBox(app, messages[0].id)
+    const track = scroll.verticalScrollBar.slider
+    const geometry = () => ({
+      height: scroll.scrollHeight,
+      offsets: messages.map(({ id }) => messageRoot(app, id).y - scroll.content.y),
+      markers: app.captureCharFrame().split("\n")
+        .slice(track.screenY, track.screenY + track.height)
+        .map((line) => line[track.screenX]).join(""),
+    })
+    const first = geometry()
+    app.resize(32, 30)
+    await stableHeight(app, scroll)
+    app.resize(48, 30)
+    await stableHeight(app, scroll)
+    await measureTranscript(app, scroll, messages)
+    ctx.keymap.dispatchCommand("session.last")
+    await stableHeight(app, scroll)
+    expect(geometry()).toEqual(first)
+  }, { width: 48, height: 30 })
+})
+
+test("offscreen reasoning settles its disclosure before the first visit", async () => {
+  const { messages, parts } = windowFixture("thought")
+  const id = messages[1].id
+  parts[id] = [{
+    id: "part_thought", messageID: id, sessionID: sid, type: "reasoning",
+    text: "one\ntwo\nthree\nfour\nfive\nsix", time: { start: 1, end: 2 },
+  }, textPart("part_reply", id, "done")]
+  await withRenderedSession(messages, parts, async (app, _emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("thought assistant 23"))
+    await withFakeNow(async (advance) => {
+      advance(AGE)
+      await waitForFrame(app, () => released(app, id))
+    })
+    const root = messageRoot(app, id)
+    const height = root.height
+    ctx.keymap.dispatchCommand("session.first")
+    await waitForFrame(app, (frame) => frame.includes("展开查看完整推理"))
+    expect(root.height).toBe(height)
+  })
+})
+
 test("late usage reflows unvisited footers without rereading the ledger on scroll or resize", async () => {
   const { messages, parts } = windowFixture("ledger")
   messages.length = 24
@@ -1229,6 +1295,19 @@ test("late usage reflows unvisited footers without rereading the ledger on scrol
     requests.push(url.pathname)
     await page.promise
     return json(url.pathname.endsWith("/request_usage") ? rows : rows.find((row) => url.pathname.endsWith(row.requestID)))
+  })
+})
+
+test("initial transcript shells offscreen messages and paints both roles on the first navigation frame", async () => {
+  const fixture = windowFixture("initial")
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("initial assistant 23"))
+    expect(released(app, fixture.messages[0].id)).toBe(true)
+    ctx.keymap.dispatchCommand("session.first")
+    await app.renderOnce()
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("initial user 00")
+    expect(frame).toContain("initial assistant 00")
   })
 })
 
@@ -1291,6 +1370,50 @@ test("durable update remeasures only the offscreen frozen message exactly", asyn
     expect(messageRoot(app, target).height).toBe(height + 3)
     scroll.scrollBy(messageRoot(app, target).y - scroll.y)
     await waitForFrame(app, (frame) => frame.includes("fourth added line"))
+  })
+})
+
+test.each(["move", "release", "review", "pending"])("copying a selection across a jump includes intervening messages: %s", async (mode) => {
+  const page = Promise.withResolvers<void>()
+  const fixture = windowFixture("jump")
+  const middle = fixture.messages[21].id
+  const text = "**intervening text**\n\n```ts\nconst selected = 1 // &amp;lt;\n```\n\n- last item"
+  fixture.parts[middle] = [textPart("part_copy", middle, text)]
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("jump assistant 23"))
+    ctx.keymap.dispatchCommand("session.first")
+    const first = (await waitForFrame(app, (frame) => frame.includes("jump user 00"))).split("\n")
+    const y = first.findIndex((line) => line.includes("jump user 00"))
+    const x = first[y].indexOf("jump user 00")
+    await app.mockMouse.pressDown(x, y)
+    await app.mockMouse.moveTo(x + 6, y)
+    if (mode !== "move") await app.mockMouse.moveTo(x + 5, y + 12)
+    ctx.keymap.dispatchCommand("session.last")
+    const last = (await waitForFrame(app, (frame) => frame.includes("jump assistant 23"))).split("\n")
+    const row = last.findIndex((line) => line.includes("jump user 23"))
+    const column = last[row].indexOf("jump user 23") + "jump user 23".length
+    let copied = ""
+    app.renderer.once("selection", (selection) => {
+      copied = selection.getSelectedText()
+    })
+    const end = mode === "release" ? { x: x + 5, y: y + 12 } : { x: column, y: row }
+    if (mode !== "release") await app.mockMouse.moveTo(end.x, end.y)
+    await app.mockMouse.release(end.x, end.y)
+    if (mode === "review") {
+      const scroll = sessionScrollBox(app, middle)
+      scroll.scrollBy(messageRoot(app, middle).y - scroll.viewport.y)
+      await waitForFrame(app, (frame) => frame.includes("intervening text"))
+      copied = app.renderer.getSelection()?.getSelectedText() ?? ""
+    }
+    page.resolve()
+    expect(copied).toContain("intervening text\nconst selected = 1 // &lt;\n- last item")
+    expect(Array.from(copied.matchAll(/jump user \d+/g), (match) => match[0])).toEqual(
+      Array.from({ length: 24 }, (_, i) => "jump user " + String(i).padStart(2, "0")),
+    )
+  }, undefined, async (url) => {
+    if (mode !== "pending" || !url.pathname.includes("/request_usage")) return undefined
+    await page.promise
+    return json({}, { status: 404 })
   })
 })
 
@@ -1358,6 +1481,46 @@ test("appended transcript content is measured at its displayed column width", as
   }, undefined, undefined, true)
 })
 
+test("reopening a session releases unvisited bodies and only refreshes the live page on reconnect", async () => {
+  const { messages, parts } = windowFixture("return")
+  const other = "ses_short"
+  const page = Promise.withResolvers<void>()
+  const middle = messages[21].id
+  let pending = false
+  const pages: string[] = []
+  await withRenderedSession(messages, parts, async (app, emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("return assistant 23"))
+    ctx.route.navigate({ type: "session", sessionID: other })
+    await waitForFrame(app, (frame) => frame.includes("other session"))
+    pending = true
+    ctx.route.navigate({ type: "session", sessionID: sid })
+    await pumpFrames(app, 3)
+    page.resolve()
+    await waitForFrame(app, (frame) => frame.includes("return assistant 23"))
+    const unvisited = released(app, middle)
+    ctx.keymap.dispatchCommand("session.first")
+    await waitForFrame(app, (frame) => frame.includes("return user 00"))
+    // 重连只刷新当前会话。已离开的页面不能再排队触发强制同步。
+    pages.length = 0
+    emit({ directory: "global", payload: { id: "evt_reopen", type: "server.connected", properties: {} } })
+    await waitForFrame(app, () => pages.length > 0)
+    await pumpFrames(app, 4)
+    expect({ unvisited, pages }).toEqual({ unvisited: true, pages: [`/session/${sid}/message`] })
+  }, undefined, async (url) => {
+    if (url.pathname.endsWith("/message")) pages.push(url.pathname)
+    if (url.pathname === `/session/${sid}/message` && pending) await page.promise
+    if (url.pathname === `/session/${other}`) return json({
+      id: other, directory, projectID: "proj_test", slug: other, version: "1", title: other, time: { created: 1, updated: 1 },
+    })
+    if (url.pathname === `/session/${other}/children`) return json([])
+    if (url.pathname === `/session/${other}/message`) return json([{
+      info: { ...user("msg_other", 1), sessionID: other },
+      parts: [{ ...textPart("prt_other", "msg_other", "other session"), sessionID: other }],
+    }])
+    return undefined
+  }, true)
+})
+
 test("resize naturally reflows mounted content and remeasures shelled roots", async () => {
   const fixture = windowFixture("resize")
   await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
@@ -1423,6 +1586,34 @@ test("scrolling within the residency budget performs zero content remounts", asy
     expect(contentNode(app, "msg_window_assistant_01")).toBe(second)
   })
 })
+
+test.each(["paragraphs", "cells"])("many short Markdown %s consume the residency budget before the reuse window ends", async (kind) => {
+  const { messages, parts } = windowFixture("blocks")
+  const rows = Array.from({ length: 140 }, (_, i) => `Paragraph ${i}`)
+  const blocks = kind === "paragraphs" ? rows.join("\n\n")
+    : ["| Key | Value |", "|---|---|", ...rows.map((row) => `| ${row} | value |`)].join("\n")
+  for (const message of messages) {
+    if (message.role !== "assistant") continue
+    parts[message.id] = [textPart(`part_${message.id}`, message.id, blocks)]
+  }
+  await withRenderedSession(messages, parts, async (app, _emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("Paragraph 139"))
+    const scroll = sessionScrollBox(app, messages[0].id)
+    const height = scroll.scrollHeight
+    await withFakeNow(async () => {
+      ctx.keymap.dispatchCommand("session.first")
+      await waitForFrame(app, (frame) => frame.includes("blocks user 00"))
+      expect(released(app, messages[1].id)).toBe(false)
+      await measureTranscript(app, scroll, messages)
+      await pumpFrames(app, 5)
+      expect(released(app, messages[0].id)).toBe(true)
+      expect(scroll.scrollHeight).toBe(height)
+      ctx.keymap.dispatchCommand("session.first")
+      await waitForFrame(app, (frame) => frame.includes("Paragraph 0") && frame.includes("blocks user 00"))
+      expect(scroll.scrollHeight).toBe(height)
+    })
+  })
+}, 15_000)
 
 test("content beyond the byte budget is evicted least-recently-rendered first", async () => {
   const fixture = windowFixture("budget")

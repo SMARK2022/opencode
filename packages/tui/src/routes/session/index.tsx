@@ -16,7 +16,7 @@ import {
 } from "solid-js"
 import { createMutable, createStore, reconcile, unwrap } from "solid-js/store"
 import { messageHeight, sessionMessageContentWidth, viewportStuckToBottom, visibleRows, type MessageView } from "./layout"
-import { descendants, intersects, measureContent, selectionRange } from "./selection"
+import { descendants, intersects, measureContent, selectContent, selectionRange, type Middle } from "./selection"
 import { goalContinuation } from "./goal-continuation"
 import { createRequestUsage, requestTotals } from "./request-usage"
 
@@ -56,8 +56,11 @@ import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useThe
 import {
   BoxRenderable,
   CodeRenderable,
+  MarkdownRenderable,
+  type Selection,
   TextBufferRenderable,
   TextTableRenderable,
+  TextRenderable,
   ScrollBoxRenderable,
   addDefaultParsers,
   TextAttributes,
@@ -100,12 +103,10 @@ import type {
 } from "@opencode-ai/sdk/v2"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
-import {
-  richMarkdown,
-} from "../../util/rich-markdown"
+import { richMarkdown, wrapLayout, wrappedHeight, type Projections } from "../../util/rich-markdown"
 import { withinMarkdownBudget } from "../../util/text-budget"
 import { toolDisplayMetadata, webSearchProviderLabel } from "../../util/tool-display"
-import { Dynamic, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
+import { Dynamic, setProp, spread, useRenderer, useSelectionHandler, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useSDK } from "../../context/sdk"
 import { useEditorContext } from "../../context/editor"
 import { openEditor } from "../../editor"
@@ -232,6 +233,8 @@ export const context = createContext<{
   providers: () => ReadonlyMap<string, Provider>
   sync: ReturnType<typeof useSync>
   tui: ReturnType<typeof useTuiConfig>
+  projections: Projections
+  layouts: WeakMap<Renderable, () => MessageLayout | undefined>
   messageView: (id: string) => MessageView
   requestUsage: ReturnType<typeof createRequestUsage>
   markMessageDirty: (id: string) => void
@@ -570,11 +573,23 @@ export function Session() {
     onCleanup(() => renderer.off("frame", syncMessageResidency))
   })
 
-  type Resident = { height: "auto"; time: number; bytes?: number; stable?: number }
-  type Frozen = { height?: number; previous?: { width: number; height: number } }
-  const views = createMutable<Record<string, Resident | Frozen>>({})
+  type Resident = { height: "auto"; time: number; bytes?: number; stable?: number; changed?: boolean }
+  type Frozen = { height?: number; wrap?: MessageLayout; previous?: { width: number; height: number } }
+  const views = createMutable<Record<string, Resident | Frozen | { height: "selection" }>>({})
   // 访问时间和字节数只用于逐帧记账，切换正文或高度时才通知 Solid。
   const records = unwrap(views)
+  const projections: Projections = new WeakMap()
+  const layouts = new WeakMap<Renderable, () => MessageLayout | undefined>()
+  const middle = new WeakMap<Selection, Middle>()
+  // 松开后只交接确实选中的轻量正文，保留原生起止字符和后来追加的段落边界。
+  useSelectionHandler((selection) => {
+    const hosts: Middle = new Map()
+    selection.selectedRenderables.forEach((body) => {
+      const source = projections.get(body)
+      if (body.parent && typeof source === "string") hosts.set(body.parent, { body, source })
+    })
+    middle.set(selection, hosts)
+  })
   const requestUsage = createRequestUsage({
     messages,
     mounted: (id) => typeof views[id]?.height !== "number" && messagesByID().has(id),
@@ -595,6 +610,11 @@ export function Session() {
     if (current?.height === "auto") {
       current.stable = undefined
       current.bytes = undefined
+      current.changed = true
+      return
+    }
+    if (current?.height === "selection") {
+      views[id] = { height: "auto", time: Date.now(), changed: true }
       return
     }
     delete views[id]
@@ -637,12 +657,12 @@ export function Session() {
     const viewport = scroll.viewport
     const anchor = rows.find((child) => child.visible && child.screenY + child.height > viewport.screenY)
     const offset = anchor ? anchor.screenY - viewport.screenY : 0
-    const range = selectionRange(renderer, scroll)
+    const range = selectionRange(renderer, scroll, middle, projections)
     const cull = !range && viewportCulling() && rows.every((row) =>
       !messagesByID().has(row.id) || records[row.id]?.height !== undefined,
     )
     if (scroll.viewportCulling !== cull) scroll.viewportCulling = cull
-    if (range) range.crossed.forEach((row) => mountMessage(row.id))
+    if (range) range.crossed.forEach((row) => selectMiddle(row, range.dragging))
 
     // 按 ScrollBox 的阅读锚点预挂正文，不写回滚动位置。
     for (;;) {
@@ -660,6 +680,20 @@ export function Session() {
     }
   }
 
+  function selectMiddle(row: Renderable, dragging: boolean) {
+    const id = row.id
+    const view = records[id]
+    if (view?.height === "selection") return
+    if (!dragging && view?.height === "auto" && view.changed) return
+    const message = messagesByID().get(id)
+    if (!message) return
+    if (message.role === "assistant" && !message.time.completed) {
+      mountMessage(id)
+      return
+    }
+    views[id] = { height: "selection" }
+  }
+
   let previousTop = 0
   function syncMessageResidency() {
     if (!scroll || scroll.isDestroyed) return
@@ -667,7 +701,7 @@ export function Session() {
     const moved = previousTop !== scroll.scrollTop
     previousTop = scroll.scrollTop
     if (moved && renderer.getSelection()?.isDragging) renderer.requestSelectionUpdate()
-    const range = selectionRange(renderer, scroll)
+    const range = selectionRange(renderer, scroll, middle, projections)
     const rows = scroll.getChildren()
     const top = scroll.scrollTop - viewport.height
     const near = new Set(visibleRows(rows, top, top + 3 * viewport.height))
@@ -719,7 +753,8 @@ export function Session() {
     if (subtreeHasPendingHighlight(child)) return false
     const height = child.getLayoutNode().getComputedHeight()
     const current = records[child.id]
-    views[child.id] = { height, previous: current && "previous" in current ? current.previous : undefined }
+    const wrap = layouts.get(child)?.()
+    views[child.id] = { height, wrap, previous: current && "previous" in current ? current.previous : undefined }
     return true
   }
 
@@ -740,16 +775,19 @@ export function Session() {
         const width = next[0]
         if (!previous) return
         const reset = next.some((value, i) => i > 0 && value !== previous[i])
-        for (const [id, layout] of Object.entries(records)) {
-          if (typeof layout.height !== "number") continue
-          if (reset) {
-            delete views[id]
-            continue
+        withToolRows(width, renderer.widthMethod, (rows) => {
+          for (const [id, layout] of Object.entries(records)) {
+            if (typeof layout.height !== "number") continue
+            if (reset) {
+              delete views[id]
+              continue
+            }
+            const cached = layout.previous
+            const wrap = layout.wrap
+            const height = cached?.width === width ? cached.height : wrap?.(width, rows)
+            views[id] = { height, wrap, previous: { width: previous[0], height: layout.height } }
           }
-          const cached = layout.previous
-          const height = cached?.width === width ? cached.height : undefined
-          views[id] = { height, previous: { width: previous[0], height: layout.height } }
-        }
+        })
       },
     ),
   )
@@ -1617,6 +1655,8 @@ export function Session() {
           providers,
           sync,
           tui: tuiConfig,
+          projections,
+          layouts,
           messageView: (id) => views[id]?.height,
           requestUsage,
           markMessageDirty,
@@ -1857,6 +1897,8 @@ export function Session() {
   )
 }
 
+type MessageLayout = (width: number, rows: (text: string, columns: number) => number) => number | undefined
+
 // 用户卡片少一列左内距。跨过折叠阈值后让卡片计算提示行和展开状态。
 function needsPreview(lines: number) {
   return lines > 17
@@ -1926,11 +1968,35 @@ function UserMessage(props: {
       <Show when={content()}>
         <box
           id={props.message.id}
-          ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+          ref={(el: BoxRenderable) => {
+            alwaysSeparate.add(el)
+            ctx.layouts.set(el, () => {
+              if (goal() || files().length || metadataVisible() || foldable()) return undefined
+              const body = el.getChildren()[0]?.getChildren()[0]
+              if (!(body instanceof TextRenderable) || body.plainText !== content()) return undefined
+              const fixed = el.getLayoutNode().getComputedHeight() - body.getLayoutNode().getComputedHeight()
+              const prompt = body.plainText
+              return (width, rows) => {
+                const count = rows(prompt, width + 1)
+                return needsPreview(count) ? undefined : fixed + count
+              }
+            })
+          }}
           border={["left"]}
           borderColor={color()}
           customBorderChars={SplitBorder.customBorderChars}
           marginTop={props.index === 0 ? 0 : 1}
+          onMouseOver={() => {
+            setHover(true)
+          }}
+          onMouseOut={() => {
+            setHover(false)
+          }}
+          paddingTop={1}
+          paddingBottom={1}
+          paddingLeft={2}
+          backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
+          flexShrink={0}
           height={fixedHeight()}
           onMouseUp={(evt: MouseEvent) => {
             if (renderer.getSelection()?.getSelectedText()) return
@@ -1938,30 +2004,15 @@ function UserMessage(props: {
             if (isMouseButton(evt, MouseButton.LEFT) && foldable()) setExpanded((value) => !value)
           }}
         >
-          <box
-            onMouseOver={() => {
-              setHover(true)
-            }}
-            onMouseOut={() => {
-              setHover(false)
-            }}
-            paddingTop={1}
-            paddingBottom={1}
-            paddingLeft={2}
-            backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
-            flexShrink={0}
-          >
-            <Show when={mounted()}>
-              <box maxHeight={previewHeight()} overflow="hidden">
-                <text flexShrink={0} fg={theme.text}>{content()}</text>
-              </box>
-              <Show when={foldable()}>
-                <text marginTop={1} fg={theme.textMuted}>{hint()}</text>
-              </Show>
+          <Show when={mounted()}>
+            <box maxHeight={previewHeight()} overflow="hidden">
+              <text flexShrink={0} fg={theme.text}>{content()}</text>
+            </box>
+            <Show when={foldable()}>
+              <text marginTop={1} fg={theme.textMuted}>{hint()}</text>
             </Show>
-            <Show when={mounted() && goal()}>
+            <Show when={goal()}>
               {(item) => (
-                // #520：gap={1} 是两个独立 badge 之间的可见列，不依赖文本尾部空格碰巧分隔。
                 <box flexDirection="row" paddingTop={1} gap={1}>
                   {/* GOAL badge 与左边框共享 Agent 身份色；mode badge 保持中性，不能伪造新角色。 */}
                   <text fg={theme.text}>
@@ -1975,7 +2026,7 @@ function UserMessage(props: {
                 </box>
               )}
             </Show>
-            <Show when={mounted() && files().length}>
+            <Show when={files().length}>
               <box flexDirection="row" paddingBottom={metadataVisible() ? 1 : 0} paddingTop={1} gap={1} flexWrap="wrap">
                 <For each={files()}>
                   {(file) => {
@@ -1993,9 +2044,9 @@ function UserMessage(props: {
               </box>
             </Show>
             <Show
-              when={mounted() && queued()}
+              when={queued()}
               fallback={
-                <Show when={mounted() && ctx.showTimestamps()}>
+                <Show when={ctx.showTimestamps()}>
                   <text fg={theme.textMuted}>
                     <span style={{ fg: theme.textMuted }}>
                       {Locale.todayTimeOrDateTime(props.message.time.created)}
@@ -2008,7 +2059,7 @@ function UserMessage(props: {
                 <span style={{ bg: color(), fg: queuedFg(), bold: true }}> QUEUED </span>
               </text>
             </Show>
-          </box>
+          </Show>
         </box>
       </Show>
       <Show when={compaction()}>
@@ -2068,6 +2119,7 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
   const local = useLocal()
   const { theme } = useTheme()
   const sync = useSync()
+  const renderer = useRenderer()
   const messages = createMemo(() => sync.data.message[props.message.sessionID] ?? [])
   const model = createMemo(() => Model.name(ctx.providers(), props.message.providerID, props.message.modelID))
   const fixedHeight = createMemo(() => messageHeight(ctx.messageView(props.message.id)))
@@ -2171,6 +2223,12 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
   // 保留直接子节点 ID 与冻结高度，正文释放和导航继续沿用现有 owner。
   return (
     <box id={props.message.id} flexShrink={0} border={["left"]} customBorderChars={SplitBorder.customBorderChars}
+      ref={(el: BoxRenderable) => ctx.layouts.set(el, () => {
+        if (!props.message.time.completed || props.message.error) return undefined
+        if (props.parts.some((part) => part.type === "tool" || part.type === "reasoning")) return undefined
+        const wrap = wrapLayout(el, ctx.width, ctx.projections)
+        return wrap && ((width, rows) => wrappedHeight(wrap, width, rows, renderer))
+      })}
       onMouseUp={(evt: MouseEvent) => {
         if (isMouseButton(evt, MouseButton.RIGHT)) props.onRightClick()
       }}
@@ -2403,41 +2461,74 @@ function ReasoningHeader(props: {
 function TextPart(props: { last: boolean; part: TextPart; message: AssistantMessage; topMargin?: boolean }) {
   const ctx = use()
   const { theme, syntax } = useTheme()
-  const rich = richMarkdown(
-    useRenderer(),
-    () => theme.markdownText,
-  )
-  // #135：assistant 未完成则流式渲染
-  const streaming = createMemo(() => !props.message.time?.completed)
-  // [local-smark] 渲染熔断：超预算内容在构造 parser-backed Markdown 前降级纯文本；
-  // streaming 与完成态共用同一确定性判定，分类不依赖完成状态，避免同一内容在流式中改变投影。
+  const renderer = useRenderer()
+  const rich = richMarkdown(renderer, () => theme.markdownText, () => ctx.width)
   const content = createMemo(() => props.part.text.trim())
-  // 超预算内容改走纯 text renderable：32KiB/1000 行由 text-budget 模块固定，
-  // per-Part 判定与完成态无关（streaming 与 settled 共用同一分类）。
-  const overBudget = createMemo(() => !withinMarkdownBudget(content()))
+  const options = {
+    get syntaxStyle() { return syntax() },
+    markdown: rich.syntax,
+    renderNode: rich.renderNode,
+    internalBlockMode: "top-level" as const,
+    tableOptions: { style: "grid" as const },
+    get conceal() { return ctx.conceal() },
+    get fg() { return theme.markdownText },
+    get bg() { return theme.background },
+  }
+  const body = {
+    get content() { return content() },
+    get streaming() { return !props.message.time.completed },
+  }
+
+  // 用显示正文的同一种排版和列宽逐条测量，及时归还原生文本缓冲区。
+  function measure() {
+    const node = new MarkdownRenderable(renderer, { ...options, streaming: body.streaming })
+    try {
+      // 与 JSX 一样先解码 HTML 实体，保证排版与跨屏复制都只解码一次。
+      setProp(node, "content", content())
+      const layout = node.getLayoutNode()
+      layout.calculateLayout(ctx.width)
+      const height = layout.getComputedHeight()
+      if (ctx.messageView(props.message.id) !== "selection") {
+        const wrap = wrapLayout(node, ctx.width, ctx.projections)
+        return <box height={height} ref={(box: BoxRenderable) => ctx.projections.set(box, wrap)} />
+      }
+
+      const text = selectContent(node).getSelectedText()
+      return <text height={height} wrapMode="none" ref={(el: TextRenderable) => {
+        el.content = text
+        ctx.projections.set(el, node.content)
+      }} />
+    } finally {
+      node.destroyRecursively()
+    }
+  }
+
   return (
     <Show when={content()}>
-      <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3} marginTop={props.topMargin ? 1 : 0} flexShrink={0}>
-        <Show
-          when={overBudget()}
-          fallback={
-            <markdown
-              syntaxStyle={syntax()}
-              markdown={rich.syntax}
-              renderNode={rich.renderNode}
-              content={content()}
-              streaming={streaming()}
-              internalBlockMode="top-level"
-              tableOptions={{ style: "grid" }}
-              conceal={ctx.conceal()}
-              fg={theme.markdownText}
-              bg={theme.background}
-            />
-          }
-        >
-          {/* 超预算纯文本投影：构造前分类，非 parser 失败 fallback。 */}
-          <text fg={theme.markdownText}>{content()}</text>
-        </Show>
+      <box
+        ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+        paddingLeft={3}
+        marginTop={props.topMargin ? 1 : 0}
+        flexShrink={0}
+      >
+        <Switch fallback={
+          <markdown
+            {...options}
+            ref={(node: MarkdownRenderable) => onMount(() => {
+              // 在空节点上提交样式，避免绘制首帧时销毁已排好的正文。
+              node.refreshStyles()
+              spread(node, body, true)
+            })}
+          />
+        }>
+          {/* 超过正文预算时，测量和显示都直接走纯文本。 */}
+          <Match when={!withinMarkdownBudget(content())}>
+            <text fg={theme.markdownText}>{content()}</text>
+          </Match>
+          <Match when={ctx.messageView(props.message.id) !== "auto"}>
+            {measure()}
+          </Match>
+        </Switch>
       </box>
     </Show>
   )

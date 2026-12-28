@@ -26,7 +26,11 @@ export const sessionMessageContentWidth = (input: {
   )
 }
 
-export type MessageView = number | "auto" | undefined
+export type MessageView =
+  | number
+  | "auto"
+  | "selection"
+  | undefined
 
 export function messageHeight(view: MessageView) {
   return typeof view === "number" ? view : "auto"

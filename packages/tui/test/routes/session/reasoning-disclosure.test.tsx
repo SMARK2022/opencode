@@ -50,8 +50,9 @@ function Harness(props: { showThinking: () => boolean; parts: ReasoningPart[]; s
     providers: () => new Map(),
     sync: {} as never,
     tui: {} as never,
+    layouts: new WeakMap(),
+    projections: new WeakMap(),
     messageView: () => undefined,
-    pinnedMessages: () => new Set<string>(),
     requestUsage: () => new Map(),
     markMessageDirty: () => {},
     interaction: {
