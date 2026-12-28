@@ -1,3 +1,5 @@
+import type { Renderable, ScrollBoxRenderable } from "@opentui/core"
+
 // #184：常量按 tip Session 主列/滚动条实测 chrome 校准
 // #184：会话消息可读宽度的唯一公式，避免终端估值漂移
 export const SESSION_SIDEBAR_WIDTH = 42
@@ -22,4 +24,30 @@ export const sessionMessageContentWidth = (input: {
     1,
     input.terminalWidth - sidebar - SESSION_MAIN_HORIZONTAL_PADDING - SESSION_MESSAGE_LEFT_CHROME - scroll,
   )
+}
+
+export type MessageView = number | "auto" | undefined
+
+export function messageHeight(view: MessageView) {
+  return typeof view === "number" ? view : "auto"
+}
+
+// 只有内容增高或打开会话补滚时才使用贴底容差。
+export function viewportStuckToBottom(scroll: ScrollBoxRenderable, maximum = Infinity) {
+  const previous = Math.max(0, scroll.scrollHeight - scroll.viewport.height)
+  return scroll.scrollTop >= previous - (maximum > previous ? scroll.stickyScrollTolerance : 0)
+}
+
+// 消息按 Yoga 纵坐标排序。绘制前补齐本屏，提交后按同一坐标保留上下各一屏。
+export function visibleRows(rows: Renderable[], top: number, bottom: number) {
+  let start = 0
+  let end = rows.length
+  while (start < end) {
+    const mid = (start + end) >>> 1
+    const node = rows[mid].getLayoutNode()
+    if (node.getComputedTop() + node.getComputedHeight() <= top) start = mid + 1
+    else end = mid
+  }
+  while (end < rows.length && rows[end].getLayoutNode().getComputedTop() < bottom) end++
+  return rows.slice(start, end)
 }

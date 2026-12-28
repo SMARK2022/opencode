@@ -89,7 +89,7 @@ describe("auto review deep link wiring contract", () => {
     // 594：入口按调用者意图参数化——补滚（路径 A）传 true 尊重用户滚离位置（INV-05），
     // 贴底统一过 pinAllowed 守卫，锚点 scrollBy 不受守卫（导航锚定语义不变）。
     expect(source).toContain("function applySessionOpenScroll(respectUserScroll = false)")
-    expect(source).toContain("const pinAllowed = () => !respectUserScroll || untrack(viewportStuckToBottom)")
+    expect(source).toContain("const pinAllowed = () => !respectUserScroll || viewportStuckToBottom(scroll)")
     expect(source).toContain("function scheduleSessionOpenScroll(respectUserScroll = false)")
     expect(source).toContain("applySessionOpenScroll(respectUserScroll)")
     expect(source).toContain("scrollBy(child.y - scroll.y - 1)")
