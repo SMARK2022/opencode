@@ -1,10 +1,8 @@
 import { EOL } from "os"
 import { Effect } from "effect"
 import { Catalog } from "@opencode-ai/core/catalog"
-import { LocationServiceMap, locationServiceMapLayer } from "@opencode-ai/core/location-services"
-import { Location } from "@opencode-ai/core/location"
-import { AbsolutePath } from "@opencode-ai/core/schema"
 import { effectCmd } from "../../effect-cmd"
+import { provideLocation } from "./location"
 
 export const V2Command = effectCmd({
   command: "v2",
@@ -30,13 +28,6 @@ export const V2Command = effectCmd({
       process.stdout.write(JSON.stringify(result, null, 2) + EOL)
     }).pipe(
       Effect.withSpan("Cli.debug.v2"),
-      Effect.provide(
-        LocationServiceMap.Service.get(
-          Location.Ref.make({
-            directory: AbsolutePath.make(process.cwd()),
-          }),
-        ),
-      ),
-      Effect.provide(locationServiceMapLayer),
+      provideLocation,
     ),
 })
