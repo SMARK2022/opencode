@@ -243,6 +243,16 @@ async function stableHeight(app: App, scroll: ScrollBoxRenderable) {
   await waitForFrame(app, () => { const current = scroll.scrollHeight; stable = current === last ? stable + 1 : 0; last = current; return stable >= 2 })
   return last
 }
+async function measureTranscript(app: App, scroll: ScrollBoxRenderable, messages: Array<UserMessage | AssistantMessage>) {
+  // 逐条滚到真实正文，比较首次布局与完整浏览后的几何。
+  const remaining = messages.values()
+  await waitForFrame(app, () => {
+    const next = remaining.next()
+    if (next.done) return true
+    scroll.scrollBy(messageRoot(app, next.value.id).y - scroll.y)
+    return false
+  })
+}
 async function click(app: App, text: string) {
   const frame = await waitForFrame(app, (value) => value.includes(text))
   const row = frame.split("\n").findIndex((line) => line.includes(text))
@@ -1114,6 +1124,38 @@ test("tool card collapse and expand 100 times keeps identical frames and release
   }, { width: 80, height: 40 })
 }, 0)
 
+test("late usage reflows unvisited footers without rereading the ledger on scroll or resize", async () => {
+  const { messages, parts } = windowFixture("ledger")
+  messages.length = 24
+  const page = Promise.withResolvers<void>()
+  const rows = messages.filter((message) => message.role === "user").map((row) => ({
+    sessionID: sid, requestID: row.id, status: "completed", cost: 12525.56,
+    tokens: { input: 223141, output: 191232, reasoning: 23451, cache: { read: 0, write: 0 } },
+  }))
+  const requests: string[] = []
+  await withRenderedSession(messages, parts, async (app, _emit, ctx) => {
+    const scroll = sessionScrollBox(app, messages[0].id)
+    await waitForFrame(app, (frame) => frame.includes("usage pending"))
+    page.resolve()
+    await waitForFrame(app, (frame) => frame.includes("↑ 223.1K"))
+    await measureTranscript(app, scroll, messages)
+    await withFakeNow(async (advance) => {
+      advance(AGE)
+      await waitForFrame(app, () => released(app, messages[1].id))
+      app.resize(55, 24)
+      await pumpFrames(app, 4)
+      ctx.keymap.dispatchCommand("session.first")
+      await waitForFrame(app, (frame) => frame.includes("ledger user 00") && frame.includes("↑ 223.1K"))
+    })
+    expect(requests).toEqual([`/session/${sid}/request_usage`])
+  }, { width: 71, height: 30 }, async (url) => {
+    if (!url.pathname.includes("/request_usage")) return undefined
+    requests.push(url.pathname)
+    await page.promise
+    return json(url.pathname.endsWith("/request_usage") ? rows : rows.find((row) => url.pathname.endsWith(row.requestID)))
+  })
+})
+
 test("offscreen messages release content after aging while roots geometry and expanded state stay exact", async () => {
   const fixture = windowFixture("window")
   fixture.parts[fixture.messages[1].id] = [toolPart("part_window_tool_00", fixture.messages[1].id, Array.from({ length: 30 }, (_, index) => `window expanded line ${index}`).join("\n"))]
@@ -1312,24 +1354,108 @@ function partUpdatedEvent(id: string, part: Part): GlobalEvent {
   return { directory, project: "proj_test", payload: { id, type: "message.part.updated", properties: { sessionID: part.sessionID, part, time: Date.now() } } }
 }
 
-test("task card acquires the child session when its id arrives after mount", async () => {
+test("task card acquires a late child once and tracks progress while offscreen", async () => {
   const childID = "ses_task_late_child"
-  const info = assistant("msg_task_late", 1)
+  const fixture = windowFixture("progress")
+  const info = fixture.messages[1]
+  let reads = 0
   const task = { id: "part_task_late", sessionID: sid, messageID: info.id, type: "tool", callID: "call_task", tool: "task",
     state: { status: "running", input: { description: "late child" }, metadata: {}, time: { start: 1 } } } satisfies Part
   const childUser = { ...user("msg_task_late_child_user", 1), sessionID: childID }
   const childBase = toolPart("part_task_late_child_tool", childUser.id, "hi")
   const childTool = { ...childBase, sessionID: childID, state: { ...childBase.state, title: "child work" } }
-  await withRenderedSession([info], { [info.id]: [task] }, async (app, emit) => {
+  fixture.parts[info.id] = [task]
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("progress assistant 23"))
+    ctx.keymap.dispatchCommand("session.first")
     await waitForFrame(app, (frame) => frame.includes("late child"))
     expect(app.captureCharFrame().includes("child work")).toBe(false)
     // 不主动sync或导航：迟到ID必须由Task自身取得正文使用权。
     emit(partUpdatedEvent("evt_task_late_id", { ...task, state: { ...task.state, metadata: { sessionId: childID } } }))
     await waitForFrame(app, (frame) => frame.includes("child work"))
+    await withFakeNow(async (advance) => {
+      ctx.keymap.dispatchCommand("session.last")
+      await waitForFrame(app, (frame) => frame.includes("progress assistant 23"))
+      advance(AGE)
+      await waitForFrame(app, () => released(app, info.id))
+      app.resize(62, 24)
+      emit(partUpdatedEvent("evt_task_progress", {
+        ...childTool, state: { ...childTool.state, title: "new progress" },
+      }))
+      await pumpFrames(app, 5)
+      ctx.keymap.dispatchCommand("session.first")
+      await waitForFrame(app, (frame) => frame.includes("new progress"))
+    })
+    expect(reads).toBe(1)
   }, undefined, (url) => {
     if (url.pathname === `/session/${childID}`) return json({ id: childID, parentID: sid, directory, projectID: "proj_test", slug: childID, version: "1", title: childID, time: { created: 1, updated: 1 } })
-    if (url.pathname === `/session/${childID}/message`) return json([{ info: childUser, parts: [childTool] }])
+    if (url.pathname === `/session/${childID}/message`) {
+      reads++
+      return json([{ info: childUser, parts: [childTool] }])
+    }
     return undefined
+  })
+})
+
+test.each(["child", "root"])("completed task cards show totals without retaining or rereading bodies (%s)", async (target) => {
+  const fixture = windowFixture("tasks")
+  const id = fixture.messages[1].id
+  const child = "ses_task_done"
+  fixture.parts[id] = [completedToolPart("part_task", id, "task", { description: "inspect child" }, { sessionId: child })]
+  const prompt = { ...user("msg_child_prompt", 1), sessionID: child }
+  const reply = { ...assistant("msg_child_reply", 500, prompt.id), sessionID: child }
+  const parts = [{ ...toolPart("part_child", reply.id, "child output"), sessionID: child }]
+  const calls: string[] = []
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("tasks assistant 23"))
+    ctx.keymap.dispatchCommand("session.first")
+    await waitForFrame(app, (frame) => frame.includes("1 toolcall · 500ms"))
+    await pumpFrames(app, 3)
+    const held = Boolean(ctx.sync.data.part[reply.id]?.length)
+    calls.length = 0
+    await withFakeNow(async (advance) => {
+      ctx.keymap.dispatchCommand("session.last")
+      await waitForFrame(app, (frame) => frame.includes("tasks assistant 23"))
+      advance(AGE)
+      await waitForFrame(app, () => released(app, id))
+      app.resize(72, 24)
+      await pumpFrames(app, 6)
+      ctx.keymap.dispatchCommand("session.first")
+      await waitForFrame(app, (frame) => frame.includes("1 toolcall · 500ms"))
+    })
+    expect({ held, calls }).toEqual({ held: false, calls: [] })
+  }, undefined, (url) => {
+    if (!url.pathname.startsWith(`/session/${child}`)) return undefined
+    calls.push(url.pathname)
+    if (url.pathname.endsWith("/message")) return json([{ info: prompt, parts: [] }, { info: reply, parts }])
+    if (url.pathname.endsWith(child)) return json({
+      id: child, parentID: target === "child" ? sid : undefined, directory, projectID: "proj_test", slug: child, version: "1", title: child,
+      time: { created: 1, updated: 1 },
+    })
+    return undefined
+  })
+})
+
+test("expanded inline tool errors survive leaving and returning to the message", async () => {
+  const fixture = windowFixture("inline")
+  const messageID = fixture.messages[1].id
+  fixture.parts[messageID] = [{
+    id: "part_failed_shell", messageID, sessionID: sid, type: "tool", callID: "call_failed_shell", tool: "bash",
+    state: { status: "error", input: { command: "fixturecmd" }, error: "specific failure", time: { start: 1, end: 2 } },
+  }]
+  await withRenderedSession(fixture.messages, fixture.parts, async (app, _emit, ctx) => {
+    await waitForFrame(app, (frame) => frame.includes("inline assistant 23"))
+    ctx.keymap.dispatchCommand("session.first")
+    await click(app, "fixturecmd")
+    await waitForFrame(app, (frame) => frame.includes("specific failure"))
+    ctx.keymap.dispatchCommand("session.last")
+    await withFakeNow(async (advance) => {
+      advance(31_000)
+      await waitForFrame(app, () => released(app, messageID))
+    })
+    ctx.keymap.dispatchCommand("session.first")
+    const frame = await waitForFrame(app, (value) => value.includes("fixturecmd"))
+    expect(frame).toContain("specific failure")
   })
 })
 

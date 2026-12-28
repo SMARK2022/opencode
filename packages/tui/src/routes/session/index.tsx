@@ -17,7 +17,7 @@ import {
 import { createStore, produce } from "solid-js/store"
 import { sessionMessageContentWidth } from "./layout"
 import { goalContinuation } from "./goal-continuation"
-import { createRequestUsage } from "./request-usage"
+import { createRequestUsage, requestTotals } from "./request-usage"
 
 // #185：可见 part 判定（空 text / 隐藏 completed tool 不占首距）
 export const isVisibleAssistantPart = (
@@ -295,6 +295,11 @@ export function Session() {
       .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   })
   const messages = createMemo(() => sync.data.message[route.sessionID] ?? [])
+  // 重新打开时元数据可能先到。只为已有正文的消息分配视口并查询用量。
+  const messagesByID = createMemo(() => {
+    const ready = sync.data.pageReady[route.sessionID]
+    return new Map(messages().filter((m) => ready || sync.data.part[m.id]?.length).map((m) => [m.id, m]))
+  })
   // 保留粘底信号供既有跟随逻辑使用，离底浏览不再关闭视口裁剪。
   const [viewportStuckToBottom, setViewportStuckToBottom] = createSignal(true)
   // [0624] 测量阶段必须关闭 viewport culling：Diff/Markdown 的宽度相关更新在渲染裁剪下
@@ -525,12 +530,12 @@ export function Session() {
 
   let lastSwitch: string | undefined = undefined
   // #132：重连强制刷新当前会话
-  event.on("server.connected", () => {
+  onCleanup(event.on("server.connected", () => {
     // 重连分别刷新 question 与正文；任一慢请求都不应阻塞另一类状态恢复。
     refreshQuestions(route.sessionID)
     void sync.session.sync(route.sessionID, { force: true })
-  })
-  event.on("message.part.updated", (evt) => {
+  }))
+  onCleanup(event.on("message.part.updated", (evt) => {
     const part = evt.properties.part
     if (part.type !== "tool") return
     // #553：plan transition 是 visible Tool 语义，hidden completion 不得切换当前 Agent。
@@ -546,7 +551,7 @@ export function Session() {
       local.agent.set("plan")
       lastSwitch = part.id
     }
-  })
+  }))
 
   let seeded = false
   let scroll: ScrollBoxRenderable
@@ -586,15 +591,17 @@ export function Session() {
   // ∪ selection/导航 pin，且受 RESIDENCY_MAX_BYTES 估算正文容量约束（超限按最久未
   // 渲染先驱逐）。预算内不驱逐、不重挂载——普通滚动与基线同构、零重挂载（R1 固定
   // 窗口被实测证伪：scroll p95 劣化 12–14×，证据见 plan §20 R1 实测记录）。
-  const [messageView, setMessageView] = createStore<Record<string, { mounted: boolean; height: number | "auto" }>>({})
+  const [messageView, setMessageView] = createStore<Record<string, { mounted: boolean; height: number | "auto" } | undefined>>({})
   const [renderPins, setRenderPins] = createSignal<ReadonlySet<string>>(new Set<string>())
   const requestUsage = createRequestUsage({
     messages,
-    mounted: id => messageView[id]?.mounted !== false || renderPins().has(id),
+    mounted: (id) =>
+      messagesByID().has(id) && (messageView[id]?.mounted !== false || renderPins().has(id)),
+    list: async (sessionID, limit) =>
+      (await sdk.client.session.requestUsage.list({ sessionID, limit: String(limit) })).data,
     get: async (sessionID, requestID) => (await sdk.client.session.requestUsage.get({ sessionID, requestID })).data,
   })
-  // 轻量交互状态（工具展开、Shell 上下文输出、reasoning 展开）决定重建后的实测高度，
-  // 必须活在可销毁的内容 owner 之外，否则屏外重建会把用户展开状态重置回折叠。
+  // 轻量交互状态与消息一起存活，重建正文时沿用用户的展开选择。
   const [interaction, setInteraction] = createStore<Record<string, boolean>>({})
   // 冻结只允许在“高度连续两帧不变”后发生：异步高亮/conceal 会在首帧后继续改变
   // 真实行数，过早冻结会把错误高度钉在已销毁的正文上，scrollbar 随之失真。
@@ -947,7 +954,7 @@ export function Session() {
     ),
   )
 
-  event.on("session.status", (evt) => {
+  onCleanup(event.on("session.status", (evt) => {
     if (evt.properties.sessionID !== route.sessionID) return
     if (evt.properties.status.type !== "retry") return
     if (!evt.properties.status.action) return
@@ -965,23 +972,18 @@ export function Session() {
       if (dontShowAgain) kv.set(keys.dontShow, true)
       kv.set(keys.lastSeenAt, Date.now())
     })
-  })
+  }))
 
   // Helper: Find next visible message boundary in direction
   const findNextVisibleMessage = (direction: "next" | "prev"): string | null => {
     const children = scroll.getChildren()
-    const messagesList = messages()
     const scrollTop = scroll.y
 
     // Get visible messages sorted by position, filtering for valid non-synthetic, non-ignored content
     const visibleMessages = children
       .filter((c) => {
-        if (!c.id) return false
-        const message = messagesList.find((m) => m.id === c.id)
-        if (!message) return false
-
-        // Check if message has valid non-synthetic, non-ignored text parts
-        const parts = sync.data.part[message.id]
+        if (!messagesByID().has(c.id)) return false
+        const parts = sync.data.part[c.id]
         if (!parts || !Array.isArray(parts)) return false
 
         return parts.some((part) => part && part.type === "text" && !part.synthetic && !part.ignored)
@@ -995,7 +997,7 @@ export function Session() {
       return visibleMessages.find((c) => c.y > scrollTop + 10)?.id ?? null
     }
     // Find last message above current position
-    return [...visibleMessages].reverse().find((c) => c.y < scrollTop - 10)?.id ?? null
+    return visibleMessages.findLast((c) => c.y < scrollTop - 10)?.id ?? null
   }
 
   // Helper: Scroll to message in direction or fallback to page scroll
@@ -1963,13 +1965,15 @@ export function Session() {
                         </Match>
                         <Match when={message.role === "assistant" && message}>
                           {(assistant) => (
-                            <AssistantMessage
-                              index={index()}
-                              last={lastAssistant()?.id === message.id}
-                              onRightClick={() => showMessageActions(index(), assistant())}
-                              message={assistant()}
-                              parts={sync.data.part[message.id] ?? []}
-                            />
+                            <Show when={assistant().error || messagesByID().has(message.id)}>
+                              <AssistantMessage
+                                index={index()}
+                                last={lastAssistant()?.id === message.id}
+                                onRightClick={() => showMessageActions(index(), assistant())}
+                                message={assistant()}
+                                parts={sync.data.part[message.id] ?? []}
+                              />
+                            </Show>
                           )}
                         </Match>
                       </Switch>
@@ -2271,7 +2275,13 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
   const sync = useSync()
   const messages = createMemo(() => sync.data.message[props.message.sessionID] ?? [])
   const model = createMemo(() => Model.name(ctx.providers(), props.message.providerID, props.message.modelID))
-  const renderItems = createMemo(() => projectMessageParts(props.message.id, props.parts))
+  const view = createMemo(() => ctx.messageView(props.message.id))
+  const mounted = createMemo(() => (view()?.mounted ?? true) || ctx.pinnedMessages().has(props.message.id))
+  // 驻留时 auto 跟随流式高度；只有已释放的根使用冻结的实测高度。
+  const fixedHeight = createMemo(() => (mounted() ? ("auto" as const) : (view()?.height ?? "auto")))
+  const tasks = createMemo(() => props.parts.filter((part): part is ToolPart => part.type === "tool" && part.tool === "task"))
+  // 保留 Task 的原始 key，让子会话订阅跟随任务，只有界面随正文挂卸。
+  const renderItems = createMemo(() => projectMessageParts(props.message.id, mounted() ? props.parts : tasks()))
   const itemByKey = createMemo(() => new Map(renderItems().map((item) => [item.key, item])))
   const renderItemKeys = createMemo(() => renderItems().map((item) => item.key))
 
@@ -2309,49 +2319,30 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
 
   const duration = createMemo(() => {
     // final() 在 assistant completed 后为真；未完成时 footer 不显示耗时
-    if (!final()) return 0
+    if (!mounted() || !final()) return 0
     // #243：消息 footer 是完成态的权威展示，耗时必须和运行中 footer 共用
     // parent user -> assistant completed 的 transcript 口径，避免两套算法漂移。
     // final() 已保证 completed 存在；此处仅做口径统一，不重算起点
     return assistantTurnDuration(messages(), props.message)
   })
+  const request = createMemo(() => ctx.requestUsage().get(props.message.parentID))
   const turnUsage = createMemo(() => {
-    if (!footerVisible()) return ""
+    if (!mounted() || !footerVisible()) return ""
     // 多个助手共享同一请求的权威累计，历史分页和其他请求的更新不改变其统计口径。
-    const turnRequest = ctx.requestUsage().get(props.message.parentID)
+    const turnRequest = request()
     if (!turnRequest) return ""
     // 失败不退回不完整窗口；状态文本保留可见性，避免把缺证据伪装成零费用。
     if (turnRequest.error) return "usage unavailable"
     const usage = turnRequest()
     if (!usage) return turnRequest.loading ? "usage pending" : "usage unavailable"
-    // SDK允许特殊数值的wire字符串，不能把它们当成已确认的数字相加。
-    if (typeof usage.tokens.input !== "number" || typeof usage.tokens.output !== "number" || typeof usage.tokens.reasoning !== "number" || typeof usage.cost !== "number" || typeof usage.tokens.cache.read !== "number" || typeof usage.tokens.cache.write !== "number") return "usage unavailable"
-    // 先取本次用户请求已确认的累计，再补尚未报告用量的估算；费用只取原来记录的真实费用。
-    const value = sync.session.accounting(props.message.sessionID, undefined, props.message.parentID, {
-      input: usage.tokens.input + usage.tokens.cache.read + usage.tokens.cache.write,
-      inputPure: usage.tokens.input,
-      output: usage.tokens.output + usage.tokens.reasoning,
-      cost: usage.cost,
-    }).request
+    const totals = requestTotals(usage)
+    if (!totals) return "usage unavailable"
+    const value = sync.session.accounting(props.message.sessionID, undefined, props.message.parentID, totals).request
     // 上传统一显示非命中输入；压缩额外在括号内展示本次总输入。
     return formatUsageStats({ input: value.totalInputPure, output: value.totalOutput, cost: value.cost },
       props.message.summary ? value.totalInput : undefined)
   })
 
-  const childShortcut = useCommandShortcut("session.child.first")
-  const backgroundShortcut = useCommandShortcut("session.background")
-
-  // [0624] 与 UserMessage 同一份渲染窗口视图：根保留 id/边框/实测高度，正文 owner 按
-  // 驻留窗口与 pin 决定存亡；pin 覆盖释放，保证导航目标在滚动同帧挂载。
-  const view = createMemo(() => ctx.messageView(props.message.id))
-  const mounted = createMemo(() => (view()?.mounted ?? true) || ctx.pinnedMessages().has(props.message.id))
-  // 驻留时 auto 跟随流式高度；只有已释放的根使用冻结的实测高度。
-  const fixedHeight = createMemo(() => (mounted() ? ("auto" as const) : (view()?.height ?? "auto")))
-  // 已释放后收到 durable Part 更新 → 标脏，由 Session 统一重测这一条的真实高度。
-  // Sync store 用 reconcile 原位合并，Part/Message 对象身份不变，因此监听影响行高的
-  // 属性级内容签名：text/reasoning 正文、tool 的 status/output/title/error，以及
-  // Message 级 footer/error 的可见性来源。文件徽标等只影响同行内容的字段不改变行数，
-  // 不在签名内；遗漏字段的代价是重建时读到新数据但冻结高度保持旧值，属已知边界。
   const contentVersion = createMemo(
     () =>
       [
@@ -2366,9 +2357,7 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
               "output" in part.state ? part.state.output : undefined,
               "title" in part.state ? part.state.title : undefined,
               "error" in part.state ? part.state.error : undefined,
-              // [0625] Shell 等工具的流式 progress 经 metadata.output 落地，状态字段不变；
-              // 壳化后缺这个签名会让冻结高度与 scrollbar 落后于持续增长的真实正文。
-              // pending 的 schema 没有 metadata 字段，in 守卫是类型与行为的双重边界。
+              // Shell 进度只改变 metadata.output，状态不变时也会影响行高。
               "metadata" in part.state ? part.state.metadata?.output : undefined,
             ]
           return part.type
@@ -2393,7 +2382,6 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
         if (isMouseButton(evt, MouseButton.RIGHT)) props.onRightClick()
       }}
       borderColor={theme.backgroundElement} marginTop={props.index === 0 ? 0 : 1} height={fixedHeight()}>
-      <Show when={mounted()}>
       <For each={renderItemKeys()}>
         {(key, index) => {
           // For保留primitive key对应的root，普通正文delta不重挂run。
@@ -2417,30 +2405,25 @@ function AssistantMessage(props: { index: number; message: AssistantMessage; par
           )
         }}
       </For>
-      </Show>
-      <Show when={mounted() && props.parts.some((x) => x.type === "tool" && x.tool === "task")}>
-        <box paddingTop={1} paddingLeft={3}>
-          <text fg={theme.text}>
-            {childShortcut()}
-            <span style={{ fg: theme.textMuted }}> view subagents</span>
-            <Show
-              when={
-                sync.data.capabilities.experimentalBackgroundSubagents &&
-                props.parts.some(
-                  (x) =>
-                    x.type === "tool" &&
-                    x.tool === "task" &&
-                    x.state.status === "running" &&
-                    x.state.metadata?.background !== true,
-                )
-              }
-            >
-              <span style={{ fg: theme.textMuted }}> · </span>
-              {backgroundShortcut()}
-              <span style={{ fg: theme.textMuted }}> background</span>
-            </Show>
-          </text>
-        </box>
+      <Show when={mounted() && tasks().length > 0 && tasks()}>
+        {(current) => {
+          const childShortcut = useCommandShortcut("session.child.first")
+          const backgroundShortcut = useCommandShortcut("session.background")
+          return (
+            <box paddingTop={1} paddingLeft={3}>
+              <text fg={theme.text}>
+                {childShortcut()}
+                <span style={{ fg: theme.textMuted }}> view subagents</span>
+                <Show when={sync.data.capabilities.experimentalBackgroundSubagents &&
+                  current().some((task) => task.state.status === "running" && task.state.metadata?.background !== true)}>
+                  <span style={{ fg: theme.textMuted }}> · </span>
+                  {backgroundShortcut()}
+                  <span style={{ fg: theme.textMuted }}> background</span>
+                </Show>
+              </text>
+            </box>
+          )
+        }}
       </Show>
       <Show when={mounted() && props.message.error && props.message.error.name !== "MessageAbortedError"}>
         <box
@@ -3185,7 +3168,7 @@ function InlineTool(props: {
   const { navigate } = useRoute()
   const review = useContext(ToolAutoReview)
   const [hover, setHover] = createSignal(false)
-  const [errorExpanded, setErrorExpanded] = createSignal(false)
+  const [errorExpanded, setErrorExpanded] = useInteraction(() => `error:${props.part.id}`)
 
   const permission = createMemo(() => {
     const callID = sync.data.permission[ctx.sessionID]?.at(0)?.tool?.callID
@@ -3830,28 +3813,36 @@ function Task(props: ToolProps) {
   const { navigate } = useRoute()
   const sync = useSync()
   const dialog = useDialog()
+  const ctx = use()
+  const sessionID = createMemo(() => stringValue(props.metadata.sessionId))
+  const status = createMemo(() => sync.data.session_status[sessionID() ?? ""])
+  const count = createMemo(() => sync.session.taskToolCount(sessionID() ?? ""))
+  const busy = createMemo(() => {
+    const value = status()
+    return value !== undefined && value.type !== "idle"
+  })
 
-  // [0625] 可见 Task 卡片持有子会话正文使用权；卡片销毁即释放，正文不再长期驻留。
-  // 子 Session ID 在工具执行后才写入 metadata（pending 阶段不存在），acquisition 必须
-  // 跟随 metadata 响应式出现而不是只在 mount 取样一次；ID 变化先释放旧消费者。
-  // 同步触发交给 acquireParts 内部的 fullSynced 去重，与 message[].length 无关。
+  const messages = createMemo(() => sync.data.message[sessionID() ?? ""] ?? [])
+  const settled = createMemo(() => messages().every((item) => item.role === "user" || item.time.completed !== undefined))
+
+  // 租约随任务存活。改宽、收起屏外正文时仍需接收进度，完成后只保留计数。
   createEffect(() => {
-    const child = stringValue(props.metadata.sessionId)
-    if (!child) return
+    const child = sessionID()
+    if (!child || (props.part.state.status === "error" && !busy())) return
+    const done = props.part.state.status === "completed" && !busy() && settled()
+    if (done && count() !== undefined) return
     let release: (() => void) | undefined
     let released = false
-    void sync.session
-      .acquireParts(child)
+    void sync.session.acquireParts(child)
       .then((handle) => {
-        if (released) {
+        if (released || done) {
           handle.release()
           return
         }
         release = handle.release
       })
-      .catch(() => {
-        // [0625] 子 Session 删除竞态或守护进程失败：计数已在 acquireParts 内回滚，
-        // 卡片没有正文可展示时保持现状，不重试不合成。
+      .catch((error) => {
+        if (!released) console.error("Failed to load task details", errorMessage(error))
       })
     onCleanup(() => {
       released = true
@@ -3859,29 +3850,18 @@ function Task(props: ToolProps) {
     })
   })
 
-  const sessionID = createMemo(() => stringValue(props.metadata.sessionId))
-  const messages = createMemo(() => sync.data.message[sessionID() ?? ""] ?? [])
-
   const tools = createMemo(() => {
-    return messages().flatMap((msg) =>
-      (sync.data.part[msg.id] ?? [])
-        .filter((part): part is ToolPart => part.type === "tool")
-        .map((part) => ({ tool: part.tool, state: part.state })),
-    )
+    if (count() !== undefined) return []
+    return messages().flatMap((msg) => (sync.data.part[msg.id] ?? []).filter((part) => part.type === "tool"))
   })
 
-  const current = createMemo(() =>
-    tools().findLast((x) => (x.state.status === "running" || x.state.status === "completed") && x.state.title),
-  )
-
-  const status = createMemo(() => sync.data.session_status[sessionID() ?? ""])
-  const isRunning = createMemo(() => {
-    const value = status()
-    return (
-      props.part.state.status === "running" ||
-      (props.metadata.background === true && value !== undefined && value.type !== "idle")
-    )
+  const current = createMemo(() => {
+    const tool = tools().findLast((item) => "title" in item.state && item.state.title)
+    if (!tool || !("title" in tool.state)) return undefined
+    return `${Locale.titlecase(tool.tool)} ${tool.state.title}`
   })
+
+  const isRunning = createMemo(() => props.part.state.status === "running" || (props.metadata.background === true && busy()))
   const retry = createMemo(() => {
     const value = status()
     if (value?.type !== "retry") return
@@ -3898,54 +3878,46 @@ function Task(props: ToolProps) {
   const content = createMemo(() => {
     const description = stringValue(props.input.description)
     if (!description) return ""
-    let content = [
-      formatSubagentTitle(
-        Locale.titlecase(stringValue(props.input.subagent_type) ?? "General"),
-        description,
-        props.metadata.background === true,
-      ),
-    ]
-
-    const retrying = retry()
-    if (isRunning() && retrying) {
-      content.push(`↳ ${formatSubagentRetry(retrying.attempt, Locale.truncate(retrying.message, 80))}`)
-    } else if (isRunning() && tools().length > 0) {
-      if (current()) {
-        const state = current()!.state
-        const title = state.status === "running" || state.status === "completed" ? state.title : undefined
-        content.push(`↳ ${Locale.titlecase(current()!.tool)} ${title}`)
-      } else content.push(`↳ ${formatSubagentToolcalls(tools().length)}`)
+    const title = formatSubagentTitle(
+      Locale.titlecase(stringValue(props.input.subagent_type) ?? "General"),
+      description,
+      props.metadata.background === true,
+    )
+    if (!isRunning()) {
+      if (props.part.state.status !== "completed") return title
+      const total = count() ?? tools().length
+      return `${title}\n↳ ${formatCompletedSubagentDetail(total, Locale.duration(duration()))}`
     }
-
-    if (!isRunning() && props.part.state.status === "completed") {
-      content.push(`↳ ${formatCompletedSubagentDetail(tools().length, Locale.duration(duration()))}`)
-    }
-
-    return content.join("\n")
+    const status = retry()
+    if (status) return `${title}\n↳ ${formatSubagentRetry(status.attempt, Locale.truncate(status.message, 80))}`
+    if (!tools().length) return title
+    return `${title}\n↳ ${current() ?? formatSubagentToolcalls(tools().length)}`
   })
+  createEffect(on(content, () => ctx.markMessageDirty(props.part.messageID), { defer: true }))
 
   return (
-    <InlineTool
-      icon={props.part.state.status === "completed" ? "✓" : "│"}
-      color={retry() ? theme.error : undefined}
-      spinner={isRunning()}
-      complete={stringValue(props.input.description)}
-      pending="Delegating…"
-      part={props.part}
-      onClick={() => {
-        if (sessionID()) {
-          // #213：Task metadata 在子会话创建时即写入，但其消息可能尚未到达
-          // #213：先前的 prefetch 可能标记子会话为已同步而实际为空；显式导航时强制刷新
-          // #213：点击 task 始终打开实时 agent 视图，而非可能为空的缓存快照
-          void sync.session.sync(sessionID()!, { force: true })
-          navigate({ type: "session", sessionID: sessionID()! })
-        }
-        const status = retry()
-        if (status) void DialogAlert.show(dialog, "Retry Error", status.message)
-      }}
-    >
-      {content()}
-    </InlineTool>
+    <Show when={ctx.messageView(props.part.messageID)?.mounted !== false || ctx.pinnedMessages().has(props.part.messageID)}>
+      <InlineTool
+        icon={props.part.state.status === "completed" ? "✓" : "│"}
+        color={retry() ? theme.error : undefined}
+        spinner={isRunning()}
+        complete={stringValue(props.input.description)}
+        pending="Delegating…"
+        part={props.part}
+        onClick={() => {
+          const child = sessionID()
+          if (child) {
+            // 任务创建时的预取可能为空，显式打开时刷新完整会话。
+            void sync.session.sync(child, { force: true })
+            navigate({ type: "session", sessionID: child })
+          }
+          const status = retry()
+          if (status) void DialogAlert.show(dialog, "Retry Error", status.message)
+        }}
+      >
+        {content()}
+      </InlineTool>
+    </Show>
   )
 }
 
