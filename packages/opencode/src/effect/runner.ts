@@ -1,4 +1,4 @@
-import { Cause, Deferred, Effect, Exit, Fiber, Latch, Schema, Scope, SynchronizedRef } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Schema, Scope, SynchronizedRef } from "effect"
 
 export interface Runner<A, E = never> {
   readonly state: State<A, E>
@@ -12,6 +12,8 @@ export interface Runner<A, E = never> {
   ) => Effect.Effect<A, E | Busy>
   readonly cancel: Effect.Effect<void>
 }
+
+export const CancellationNotified = Context.Reference("Runner.CancellationNotified", { defaultValue: () => false })
 
 export class Cancelled extends Schema.TaggedErrorClass<Cancelled>()("RunnerCancelled", {}) {}
 export class Busy extends Schema.TaggedErrorClass<Busy>()("RunnerBusy", {}) {}
@@ -45,6 +47,7 @@ export const make = <A, E = never>(
   scope: Scope.Scope,
   opts?: {
     onIdle?: Effect.Effect<void>
+    onCancel?: Effect.Effect<void>
     onBusy?: Effect.Effect<void>
     onInterrupt?: Effect.Effect<A, E>
   },
@@ -52,7 +55,7 @@ export const make = <A, E = never>(
   const ref = SynchronizedRef.makeUnsafe<State<A, E>>({ _tag: "Idle" })
   const idle = opts?.onIdle ?? Effect.void
   const onBusy = opts?.onBusy ?? Effect.void
-  const onInterrupt = opts?.onInterrupt
+  const { onInterrupt, onCancel } = opts ?? {}
   let ids = 0
 
   const state = () => SynchronizedRef.getUnsafe(ref)
@@ -69,8 +72,12 @@ export const make = <A, E = never>(
   const awaitDone = (done: Deferred.Deferred<A, E | Cancelled>) =>
     Deferred.await(done).pipe(Effect.catchTag("RunnerCancelled", (e) => onInterrupt ?? Effect.die(e)))
 
+  const notify = onCancel
+    ? Effect.andThen(onCancel, idle).pipe(Effect.as(Context.make(CancellationNotified, true)))
+    : Effect.as(idle, undefined)
+  const skip = Effect.succeed(undefined)
   const idleIfCurrent = () =>
-    SynchronizedRef.modify(ref, (st) => [st._tag === "Idle" ? idle : Effect.void, st] as const).pipe(Effect.flatten)
+    SynchronizedRef.modify(ref, (st) => [st._tag === "Idle" ? notify : skip, st] as const).pipe(Effect.flatten)
 
   const finishRun = (id: number, done: Deferred.Deferred<A, E | Cancelled>, exit: Exit.Exit<A, E>) =>
     SynchronizedRef.modify(
@@ -112,11 +119,12 @@ export const make = <A, E = never>(
 
   const stopShell = (shell: ShellHandle<A, E>) =>
     Effect.gen(function* () {
+      const notice = yield* idleIfCurrent()
       if (shell.ready) yield* shell.ready.await.pipe(Effect.exit, Effect.asVoid)
       yield* Deferred.succeed(shell.cancelled, undefined).pipe(Effect.asVoid)
       // 取消通知先发出，再等原 shell 保存输出与工具终态，queued loop 不能读到运行中的旧快照。
       // 中断等待在 ref 的串行更新之外，replacement work 可进入；终态发布仍跳过普通阻塞 listener。
-      yield* Fiber.interrupt(shell.fiber).pipe(Effect.exit, Effect.asVoid)
+      yield* Fiber.interruptAs(shell.fiber, yield* Effect.fiberId, notice).pipe(Effect.exit, Effect.asVoid)
     })
 
   const ensureRunning = (work: Effect.Effect<A, E>) =>
@@ -192,8 +200,8 @@ export const make = <A, E = never>(
         return [
           Effect.gen(function* () {
             // #153：先触发 onIdle 再中断，取消路径的 idle 通知不得晚于收尾
-            yield* idleIfCurrent()
-            yield* Fiber.interrupt(st.run.fiber).pipe(Effect.exit, Effect.asVoid)
+            const notice = yield* idleIfCurrent()
+            yield* Fiber.interruptAs(st.run.fiber, yield* Effect.fiberId, notice).pipe(Effect.exit, Effect.asVoid)
             yield* Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.exit, Effect.asVoid)
           }),
           { _tag: "Idle" } as const,
@@ -202,16 +210,14 @@ export const make = <A, E = never>(
         return [
           Effect.gen(function* () {
             // #153：idle 通知先于 shell 收尾，stopShell 的退出事件不得抢先到达订阅方
-            yield* idleIfCurrent()
             yield* stopShell(st.shell)
           }),
           { _tag: "Idle" } as const,
         ] as const
-      case "ShellThenRun":
+      default:
         return [
           Effect.gen(function* () {
             // #153：idle 先于收尾，等待方恢复调度时不依赖 shell 完成事件
-            yield* idleIfCurrent()
             yield* stopShell(st.shell)
             yield* Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.asVoid)
           }),

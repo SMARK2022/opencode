@@ -8,6 +8,7 @@ import { Session } from "./session"
 import { SessionID } from "./schema"
 import { SessionActivity } from "@/session/activity"
 import { SessionStatus } from "./status"
+import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceRef, WorkspaceRef } from "@/effect/instance-ref"
 
 export interface Interface {
@@ -47,6 +48,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const background = yield* BackgroundJob.Service
     const status = yield* SessionStatus.Service
+    const events = yield* EventV2Bridge.Service
     // 按Session而非目录共享运行、撤回和维护登记，跨工作区不能绕过同一把锁。
     const runners = new Map<SessionID, Runner.Runner<SessionV1.WithParts>>()
     const reverting = new Set<SessionID>()
@@ -81,6 +83,7 @@ const layer = Layer.effect(
       const data = yield* InstanceState.get(state)
       const existing = data.runners.get(sessionID)
       if (existing) return existing
+      const error = new SessionV1.AbortedError({ message: "Aborted" }).toObject()
       const next = Runner.make<SessionV1.WithParts>(data.scope, {
         onIdle: Effect.gen(function* () {
           // 迟到idle既不能删除replacement，也不能把新运行的状态发布为空闲。
@@ -89,6 +92,7 @@ const layer = Layer.effect(
           data.runners.delete(sessionID)
           yield* status.set(sessionID, { type: "idle" })
         }),
+        onCancel: events.publish(Session.Event.Error, { sessionID, error }).pipe(Effect.asVoid),
         onBusy: status.set(sessionID, { type: "busy" }),
         onInterrupt,
       })
@@ -272,6 +276,10 @@ function busyError(sessionID: SessionID) {
   return new Session.BusyError({ sessionID })
 }
 
-export const node = LayerNode.make({ service: Service, layer: layer, deps: [BackgroundJob.node, SessionStatus.node] })
+export const node = LayerNode.make({
+  service: Service,
+  layer,
+  deps: [BackgroundJob.node, SessionStatus.node, EventV2Bridge.node],
+})
 
 export * as SessionRunState from "./run-state"

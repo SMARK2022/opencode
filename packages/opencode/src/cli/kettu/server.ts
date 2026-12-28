@@ -4,8 +4,8 @@ import { parseGoalSlashInput } from "@opencode-ai/tui/util/parse-goal-slash"
 import { timingSafeEqual } from "node:crypto"
 import { z } from "zod"
 import { MessageID } from "@/session/schema"
-import { Events } from "./events"
-import { history, message, sessionTitle } from "./view"
+import { Events, page, executionResult } from "./events"
+import { isExecution, history, message, sessionTitle } from "./view"
 
 // 接口版本用于客户端握手，和已安装 daemon 的版本独立。
 export const adapterVersion = "2.3.2+kettu"
@@ -26,6 +26,7 @@ const json = (data: unknown) => Response.json({ data })
 const failure = (status: number, _tag: string, message: string) => Response.json({ _tag, message }, { status })
 type Location = { directory: string; sessionID: string }
 type Options = z.infer<typeof selection>
+type Choice = { value: Options; model: number; agent: number }
 
 function info(session: Session, options?: Options) {
   const { id, parentID, directory, time, agent, model, tokens, cost, revert } = session
@@ -57,28 +58,32 @@ async function list(sdk: OpencodeClient, query: URLSearchParams) {
   return Response.json({ data: rows.slice(offset, offset + limit).map((s) => info(s)), cursor: { next } })
 }
 
+const cursorSchema = z.union([
+  z.object({ id: z.string(), time: z.number() }),
+  z.object({ id: z.string().startsWith("msg"), order: z.literal("desc"), direction: z.literal("next") }),
+])
+
 async function messages(sdk: OpencodeClient, target: Location, query: URLSearchParams, revert: Session["revert"]) {
   // 原生驱动会读尽升序分页，因此只限制首次窗口，不截断后台历史。
   const asc = query.get("order") === "asc"
   const cursor = query.get("cursor")
   const limit = asc
-    ? 600
+    ? 1200
     : z.coerce
         .number()
         .int()
         .min(1)
-        .max(300)
-        .parse(query.get("limit") ?? 40)
-  // daemon 在下一条消息到来前仍保留回退边界。
-  const boundary =
-    !cursor && revert && (await sdk.session.message({ ...target, messageID: revert.messageID }, viewer)).data.info
-  const before =
-    cursor ??
-    (boundary
-      ? Buffer.from(JSON.stringify({ id: boundary.id, time: boundary.time.created })).toString("base64url")
-      : undefined)
-  const { data, response } = await sdk.session.messages({ ...target, limit, before }, viewer)
-  const rows = history(data)
+        .max(1200)
+        .transform((n) => (cursor === null && n === 100 ? 160 : n))
+        .parse(query.get("limit") ?? 120)
+  const hint = cursor ? { ...decodeCursor(cursor, cursorSchema), cursor } : undefined
+  const { data, response } = await page(sdk, target, limit, revert, hint)
+  const last = !asc && !cursor ? data.findLast(isExecution) : undefined
+  const rows: object[] = history(data)
+  if (last) {
+    const result = await executionResult(sdk, target, last.info)
+    if (result) rows.push({ id: `idle:${last.info.id}`, type: "idle", ...result })
+  }
   const next = asc ? null : response.headers.get("x-next-cursor")
   return Response.json({ data: asc ? rows : rows.reverse(), cursor: { next } })
 }
@@ -211,7 +216,8 @@ async function answer(sdk: OpencodeClient, target: Location, requestID: string, 
 }
 
 export function handler(sdk: OpencodeClient, authorization: string) {
-  const choices = new Map<string, Options>()
+  const choices = new Map<string, Choice>()
+  let order = 0
   const instructions = new Map<string, { key: string; value: string }>()
   const api = sdk.session
   const feed = new Events(sdk)
@@ -224,15 +230,23 @@ export function handler(sdk: OpencodeClient, authorization: string) {
       feed.forget(sessionID)
       return json(true)
     }
+    const current: Choice = choices.get(sessionID) ?? { value: {}, model: 0, agent: 0 }
+    choices.set(sessionID, current)
+    const write = ++order
+    const used = { ...current }
     const row = (await api.get({ sessionID }, viewer)).data
     const target = { directory: row.directory, sessionID }
-    feed.track(target)
+    feed.track(target, row.parentID, req.method === "POST" && resource === "prompt")
     if (req.method === "GET" && resource) feed.rename(row)
-    const chosen = { model: row.model, agent: row.agent, ...choices.get(sessionID) }
+    const chosen = { model: row.model, agent: row.agent, ...used.value }
     const choose = async () => {
-      const next = { ...choices.get(sessionID), ...selection.parse(await req.json()) }
-      choices.set(sessionID, next)
-      return json(info(row, next))
+      const input = selection.parse(await req.json())
+      for (const key of ["model", "agent"] as const) {
+        if (input[key] === undefined || current[key] >= write) continue
+        current[key] = write
+        current.value = { ...current.value, [key]: input[key] }
+      }
+      return json(info(row, current.value))
     }
     const routes: Record<string, () => Promise<Response> | Response> = {
       "GET ": () => {
@@ -262,17 +276,14 @@ export function handler(sdk: OpencodeClient, authorization: string) {
       "POST model": choose,
       "POST agent": choose,
       "POST prompt": async () => {
-        const result = await feed.submit(target, async () =>
-          send(sdk, target, chosen, await req.json(), instructions.get(sessionID)?.value),
-        )
-        choices.delete(sessionID)
+        const body = await req.json()
+        const result = await send(sdk, target, chosen, body, instructions.get(sessionID)?.value)
+        if (used.model === current.model) delete current.value.model
+        if (used.agent === current.agent) delete current.value.agent
         return result
       },
       "POST command": async () => runCommand(sdk, target, chosen, await req.json()),
-      "POST interrupt": async () => {
-        feed.interrupt(sessionID)
-        return json((await api.abort(target, strict)).data)
-      },
+      "POST interrupt": async () => json((await api.abort(target, strict)).data),
       "POST move": async () => {
         const destination = directorySchema.parse(await req.json())
         await sdk.experimental.controlPlane.moveSession({ sessionID, destination, moveChanges: false }, strict)

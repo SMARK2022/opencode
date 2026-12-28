@@ -25,6 +25,7 @@ import { SessionRequestUsage } from "@opencode-ai/core/session/request-usage"
 import type { Provider } from "@/provider/provider"
 import { Question } from "@/question"
 import { EffectBridge } from "@/effect/bridge"
+import { Runner } from "@/effect/runner"
 import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -1129,7 +1130,7 @@ const layer = Layer.effect(
       const finishOverflow = Effect.fnUntraced(function* (error: NonNullable<SessionV1.Assistant["error"]>) {
         ctx.assistantMessage.error = error
         ctx.assistantMessage.finish = "error"
-        yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+        if (!input.background) yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
       })
 
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown) {
@@ -1151,10 +1152,11 @@ const layer = Layer.effect(
             return
           }
           ctx.needsCompaction = true
-          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+          if (!input.background) yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
           return
         }
         ctx.assistantMessage.error = error
+        if (input.background) return
         yield* events.publish(Session.Event.Error, {
           sessionID: ctx.assistantMessage.sessionID,
           error: ctx.assistantMessage.error,
@@ -1328,12 +1330,16 @@ const layer = Layer.effect(
               },
             }),
             // 同一个取消 owner 覆盖消费、工具等待和退避，先停工具再发布中止。
-            Effect.onInterrupt(() => Effect.gen(function* () {
+            Effect.onErrorIf(Cause.hasInterrupts, (cause) => Effect.gen(function* () {
               aborted = true
               toolAbort.abort()
               // Execute 自己收齐 child 清理及完整回执，再由通用 cleanup 收尾其余工具。
               yield* Effect.promise(() => Promise.allSettled(executeJobs))
-              if (!ctx.assistantMessage.error) yield* halt(new DOMException("Aborted", "AbortError"))
+              if (ctx.assistantMessage.error) return
+              const error = new DOMException("Aborted", "AbortError")
+              const notified = Context.get(Cause.annotations(cause), Runner.CancellationNotified)
+              if (notified) ctx.assistantMessage.error = parse(error)
+              else yield* halt(error)
             })),
             // 末端分别记录普通错误和收尾 defect，纯中断仍原样传播。
             Effect.catch(halt),

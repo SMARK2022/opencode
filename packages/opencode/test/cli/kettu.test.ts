@@ -4,9 +4,11 @@ import { HttpServer } from "effect/unstable/http"
 import {
   createOpencodeClient,
   type AssistantMessage,
+  type Part,
   type Event,
   type PermissionRequest,
   type QuestionRequest,
+  type SessionMessageResponse,
 } from "@opencode-ai/sdk/v2"
 import { z } from "zod"
 import { errorResponse, handler } from "@/cli/kettu/server"
@@ -31,6 +33,7 @@ async function controlled() {
   const gates = new Map<string, Promise<void>>()
   const routes = new Map<string, (request: Request) => Response | Promise<Response>>()
   const bodies = new Map<string, unknown>()
+  const stored = new Map<string, SessionMessageResponse>()
   const encode = (type: string, properties: object) =>
     new TextEncoder().encode(`data: ${JSON.stringify({ directory, payload: { type, properties } })}\n\n`)
   const sdk = createOpencodeClient({
@@ -68,6 +71,10 @@ async function controlled() {
         }
         if (path === "/session/status") return Response.json({ [sessionID]: { type: "busy" } })
         if (path.endsWith("/message")) return Response.json([])
+        if (path.includes("/message/")) {
+          const row = stored.get(path.split("/").at(-1) ?? "")
+          return row ? Response.json(row) : Response.json({ name: "NotFoundError" }, { status: 404 })
+        }
         if (path === "/permission") return Response.json(permissions)
         if (path === "/question") return Response.json(questions)
         return Response.json({ id: sessionID, directory, time: {} })
@@ -88,15 +95,27 @@ async function controlled() {
   expect((await connection.stream.next()).value?.type).toBe("server.connected")
   await call(`session/${sessionID}`)
   const push = (event: Event) => {
+    if (event.type === "message.updated") {
+      const info = event.properties.info
+      stored.set(info.id, { info, parts: stored.get(info.id)?.parts ?? [] })
+    }
+    if (event.type === "message.part.updated") {
+      const part = event.properties.part
+      const row = stored.get(part.messageID)
+      if (row)
+        row.parts = [...row.parts.filter((p) => p.id !== part.id), part].sort((a, b) =>
+          a.id < b.id ? -1 : a.id === b.id ? 0 : 1,
+        )
+    }
     for (const controller of wire) controller.enqueue(encode(event.type, event.properties))
   }
-  const read = async () => {
+  const read = async (until = "server.heartbeat") => {
     for (const controller of wire) controller.enqueue(encode("server.heartbeat", {}))
     const events: z.infer<typeof frame>[] = []
     for (;;) {
       const next = await connection.stream.next()
       if (next.done) throw new Error("event stream closed")
-      if (next.value.type === "server.heartbeat") return events
+      if (next.value.type === until) return until === "server.heartbeat" ? events : [...events, next.value]
       events.push(next.value)
     }
   }
@@ -109,6 +128,37 @@ async function controlled() {
     gates,
     routes,
     bodies,
+    permission: (id: string): PermissionRequest => ({
+      id,
+      sessionID,
+      permission: "edit",
+      patterns: ["file"],
+      always: [],
+      metadata: {},
+    }),
+    status(type: "busy" | "idle") {
+      push({ id: "evt_" + type, type: "session.status", properties: { sessionID, status: { type } } })
+    },
+    update(info: SessionMessageResponse["info"]) {
+      push({ id: info.id, type: "message.updated", properties: { sessionID, info } })
+    },
+    part(part: Part) {
+      push({ id: part.id, type: "message.part.updated", properties: { sessionID, part, time: 1 } })
+    },
+    assistant: (id: string): AssistantMessage => ({
+      id,
+      sessionID,
+      parentID: "msg_user",
+      role: "assistant",
+      agent: "build",
+      mode: "primary",
+      modelID: "model",
+      providerID: "test",
+      path: { cwd: directory, root: directory },
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 1 },
+    }),
     call,
     push,
     read,
@@ -138,6 +188,7 @@ test("Kettu sends only two SSE comments per quiet period and resets on real traf
     const next = async () => new TextDecoder().decode((await reader.read()).value)
     try {
       expect(await next()).toContain("server.connected")
+      expect(await next()).toContain("session.execution.started")
       jest.advanceTimersByTime(29_999)
       await c.read()
       expect(await next()).toContain("server.heartbeat")
@@ -162,14 +213,7 @@ test("Kettu has one pending card when a snapshot races the first live request", 
   await using c = await controlled()
   c.push({ id: "evt_busy", type: "session.status", properties: { sessionID: c.sessionID, status: { type: "busy" } } })
   await c.read()
-  const pending: PermissionRequest = {
-    id: "per_sync",
-    sessionID: c.sessionID,
-    permission: "edit",
-    patterns: ["file"],
-    always: [],
-    metadata: {},
-  }
+  const pending = c.permission("per_sync")
   c.permissions.push(pending)
   const response = await c.call(`session/${c.sessionID}/permission`)
   const initial = z.object({ data: z.array(z.object({ id: z.string() })) }).parse(await response.json())
@@ -180,23 +224,18 @@ test("Kettu has one pending card when a snapshot races the first live request", 
   expect(total).toBe(1)
   for (const event of events) if (event.type === "permission.asked") shown.add(String(event.data.id))
   expect([...shown]).toEqual([pending.id])
+  await c.call(`session/${c.sessionID}/permission`)
+  await c.call(`session/${c.sessionID}/permission`)
+  const repeated = await c.read()
+  expect(repeated.filter((event) => event.type === "permission.asked" || event.type === "permission.replied")).toEqual(
+    [],
+  )
 })
 
 test("Kettu withdraws a disappeared permission while the session keeps running", async () => {
   await using c = await controlled()
   c.push({ id: "evt_busy", type: "session.status", properties: { sessionID: c.sessionID, status: { type: "busy" } } })
-  c.push({
-    id: "evt_wait",
-    type: "permission.asked",
-    properties: {
-      id: "per_removed",
-      sessionID: c.sessionID,
-      permission: "edit",
-      patterns: ["file"],
-      always: [],
-      metadata: {},
-    },
-  })
+  c.push({ id: "evt_wait", type: "permission.asked", properties: c.permission("per_removed") })
   await c.read()
   await c.call(`session/${c.sessionID}/permission`)
   expect(await c.read()).toContainEqual({
@@ -261,23 +300,32 @@ test("Kettu reads daemon activity before restoring waits on a fresh connection",
   expect(await (await c.call("session/active")).json()).toEqual({ data: { [c.sessionID]: { type: "running" } } })
 })
 
+test("Kettu coalesces active reads and rejects a busy snapshot overtaken by idle", async () => {
+  await using c = await controlled()
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  c.routes.set("/session/status", async () => {
+    entered.resolve()
+    await release.promise
+    return Response.json({ [c.sessionID]: { type: "busy" } })
+  })
+  const reads = Array.from({ length: 6 }, () => c.call("session/active"))
+  await entered.promise
+  c.push({ id: "idle", type: "session.status", properties: { sessionID: c.sessionID, status: { type: "idle" } } })
+  await c.read()
+  release.resolve()
+  expect(await Promise.all(reads.map(async (read) => (await read).json()))).toEqual(
+    Array.from({ length: 6 }, () => ({ data: {} })),
+  )
+  expect(c.requests.filter((request) => request.startsWith("GET /session/status"))).toHaveLength(1)
+})
+
 for (const kind of ["permission", "form"] as const) {
-  test(`Kettu recovers a lost ${kind} withdrawal without ending or approving the turn`, async () => {
+  test(`Kettu closes a ${kind} once without replaying it after reconnect`, async () => {
     await using c = await controlled()
     c.push({ id: "evt_busy", type: "session.status", properties: { sessionID: c.sessionID, status: { type: "busy" } } })
     if (kind === "permission")
-      c.push({
-        id: "evt_wait",
-        type: "permission.asked",
-        properties: {
-          id: "wait_lost",
-          sessionID: c.sessionID,
-          permission: "edit",
-          patterns: ["file"],
-          always: [],
-          metadata: {},
-        },
-      })
+      c.push({ id: "evt_wait", type: "permission.asked", properties: c.permission("wait_lost") })
     if (kind === "form")
       c.push({
         id: "evt_wait",
@@ -301,14 +349,13 @@ for (const kind of ["permission", "form"] as const) {
         type: "question.rejected",
         properties: { sessionID: c.sessionID, requestID: "wait_lost" },
       })
-    await c.read()
-    const restored = await c.reconnect()
-    expect(restored).toContainEqual(
-      kind === "permission"
-        ? { type: "permission.replied", data: { sessionID: c.sessionID, requestID: "wait_lost", reply: "cancelled" } }
-        : { type: "form.cancelled", data: { sessionID: c.sessionID, id: "wait_lost" } },
+    const closed = (await c.read()).filter(
+      (e) => e.type === (kind === "permission" ? "permission.replied" : "form.cancelled"),
     )
-    expect(restored.some((e) => e.type.startsWith("session.execution."))).toBe(false)
+    expect(closed).toHaveLength(1)
+    const restored = [...(await c.reconnect()), ...(await c.read("session.execution.started"))]
+    expect(restored.filter((e) => /^(permission|form)\./.test(e.type))).toEqual([])
+    expect(restored.some((e) => /execution\.(succeeded|failed|interrupted)/.test(e.type))).toBe(false)
     expect(await (await c.call("session/active")).json()).toEqual({ data: { [c.sessionID]: { type: "running" } } })
     expect(c.requests.every((x) => x.startsWith("GET "))).toBe(true)
   })
@@ -317,20 +364,9 @@ for (const kind of ["permission", "form"] as const) {
 test("Kettu reconciles a disappeared wait on reconnect even when busy resumes before another GET", async () => {
   await using c = await controlled()
   c.push({ id: "evt_busy", type: "session.status", properties: { sessionID: c.sessionID, status: { type: "busy" } } })
-  c.push({
-    id: "evt_wait",
-    type: "permission.asked",
-    properties: {
-      id: "per_offline",
-      sessionID: c.sessionID,
-      permission: "edit",
-      patterns: ["file"],
-      always: [],
-      metadata: {},
-    },
-  })
+  c.push({ id: "evt_wait", type: "permission.asked", properties: c.permission("per_offline") })
   await c.read()
-  const restored = await c.reconnect()
+  const restored = [...(await c.reconnect()), ...(await c.read("session.execution.started"))]
   expect(restored).toContainEqual({
     type: "permission.replied",
     data: { sessionID: c.sessionID, requestID: "per_offline", reply: "cancelled" },
@@ -342,6 +378,77 @@ test("Kettu reconciles a disappeared wait on reconnect even when busy resumes be
   })
   expect((await c.read()).some((e) => e.type === "session.execution.started")).toBe(false)
   expect(c.requests.every((x) => x.startsWith("GET "))).toBe(true)
+})
+
+test("Kettu keeps offline pending waits after repeated server.connected on one stream", async () => {
+  await using c = await controlled()
+  const pending = c.permission("per_repeat_connect")
+  c.permissions.push(pending)
+  c.status("busy")
+  await c.call(`session/${c.sessionID}/permission`)
+  await c.read()
+  c.push({ id: "evt_connected_2", type: "server.connected", properties: {} })
+  await c.read()
+  c.permissions.length = 0
+  const restored = [...(await c.reconnect()), ...(await c.read("session.execution.started"))]
+  expect(restored).toContainEqual({
+    type: "permission.replied",
+    data: { sessionID: c.sessionID, requestID: pending.id, reply: "cancelled" },
+  })
+})
+
+test("Kettu numbers text and reasoning independently for each assistant", async () => {
+  await using c = await controlled()
+  c.status("busy")
+  for (const messageID of ["msg_first", "msg_second"]) {
+    c.update(c.assistant(messageID))
+    for (const type of ["reasoning", "text"] as const) {
+      c.part({
+        id: messageID + type,
+        messageID,
+        sessionID: c.sessionID,
+        type,
+        text: "value",
+        time: { start: 1, end: 2 },
+      })
+    }
+  }
+  const frames = await c.read()
+  expect(
+    frames
+      .filter((event) => event.type === "session.text.ended" || event.type === "session.reasoning.ended")
+      .map((event) => [event.data.assistantMessageID, event.type, event.data.ordinal]),
+  ).toEqual([
+    ["msg_first", "session.reasoning.ended", 0],
+    ["msg_first", "session.text.ended", 0],
+    ["msg_second", "session.reasoning.ended", 0],
+    ["msg_second", "session.text.ended", 0],
+  ])
+})
+
+test("Kettu seeds missing part predecessors once and renumbers after removal", async () => {
+  await using c = await controlled()
+  const info = c.assistant("msg_parts")
+  const parts = ["prt_a", "prt_b"].map((id) => ({
+    id,
+    sessionID: c.sessionID,
+    messageID: info.id,
+    type: "reasoning",
+    text: "",
+    time: { start: 1 },
+  }))
+  c.routes.set(`/session/${c.sessionID}/message/${info.id}`, () => Response.json({ info, parts }))
+  const delta = { sessionID: c.sessionID, messageID: info.id, partID: "prt_b", field: "text", delta: "more" }
+  c.push({ id: "delta", type: "message.part.delta", properties: delta })
+  expect((await c.read()).find((e) => e.type === "session.reasoning.delta")?.data.ordinal).toBe(1)
+  c.push({
+    id: "removed",
+    type: "message.part.removed",
+    properties: { sessionID: c.sessionID, messageID: info.id, partID: "prt_a" },
+  })
+  c.push({ id: "delta2", type: "message.part.delta", properties: delta })
+  expect((await c.read()).find((e) => e.type === "session.reasoning.delta")?.data.ordinal).toBe(0)
+  expect(c.requests.filter((request) => request.includes(`/message/${info.id}`))).toHaveLength(1)
 })
 
 test("Kettu settles a submitted prompt that fails before busy exactly once", async () => {
@@ -360,17 +467,170 @@ test("Kettu settles a submitted prompt that fails before busy exactly once", asy
   expect((await c.read()).some((e) => e.type === "session.execution.failed")).toBe(false)
 })
 
+test("Kettu retains text and errors received before the first busy frame", async () => {
+  await using c = await controlled()
+  const info = c.assistant("msg_early")
+  c.update(info)
+  c.part({
+    id: "prt_early",
+    sessionID: c.sessionID,
+    messageID: info.id,
+    type: "text",
+    text: "kept",
+    time: { start: 1, end: 2 },
+  })
+  c.push({
+    id: "error",
+    type: "session.error",
+    properties: { sessionID: c.sessionID, error: { name: "UnknownError", data: { message: "failed" } } },
+  })
+  c.push({ id: "idle", type: "session.status", properties: { sessionID: c.sessionID, status: { type: "idle" } } })
+  const events = await c.read()
+  expect(events.filter((event) => event.type === "session.text.ended")).toMatchObject([{ data: { text: "kept" } }])
+  expect(events.filter((event) => event.type === "session.execution.failed")).toHaveLength(1)
+  expect(events.some((event) => event.type === "session.execution.succeeded")).toBe(false)
+})
+
+for (const failed of [false, true]) {
+  test(`Kettu waits for the assistant after early idle (${failed ? "error" : "success"})`, async () => {
+    await using c = await controlled()
+    const info = c.assistant("msg_closing")
+    c.status("busy")
+    c.update(info)
+    c.status("idle")
+    expect((await c.read()).some((e) => /execution\.(succeeded|failed)/.test(e.type))).toBe(false)
+    const error = failed ? { name: "UnknownError" as const, data: { message: "real failure" } } : undefined
+    c.update({ ...info, time: { created: 1, completed: 2 }, error })
+    expect(
+      (await c.read()).filter((e) => e.type === `session.execution.${failed ? "failed" : "succeeded"}`),
+    ).toHaveLength(1)
+  })
+}
+
+for (const [status, expected] of [
+  ["aborted", "interrupted"],
+  ["error", "failed"],
+] as const) {
+  test(`Kettu shows the daemon's ${status} outcome for a request without a reply`, async () => {
+    await using c = await controlled()
+    const route = `session/${c.sessionID}`
+    const {
+      data: { id },
+    } = envelope.parse(await (await c.call(`${route}/prompt`, { text: "start" })).json())
+    c.routes.set(`/${route}/request_usage/${id}`, () =>
+      Response.json({ status, error: status === "error" ? "real error" : undefined }),
+    )
+    const info = { id, sessionID: c.sessionID, role: "user", time: { created: 1 } }
+    const parts = [{ id: "prt_user", messageID: id, type: "text", text: "start" }]
+    c.routes.set("/" + route + "/message", () => Response.json([{ info, parts }]))
+    const latest = await (await c.call(route + "/message?limit=100")).json()
+    expect(latest.data.filter((row: { type: string }) => row.type === "idle")).toEqual([
+      expect.objectContaining({ id: "idle:" + id, outcome: expected }),
+    ])
+  })
+}
+
+test("Kettu keeps a completed reply successful when a late stop finds no running work", async () => {
+  await using c = await controlled()
+  c.status("busy")
+  c.update({ ...c.assistant("msg_done"), time: { created: 1, completed: 2 }, finish: "stop" })
+  await c.read()
+  c.routes.set(`/session/${c.sessionID}/abort`, () => Response.json(true))
+  await c.call(`session/${c.sessionID}/interrupt`, {})
+  c.status("idle")
+  expect((await c.read()).filter((row) => row.type.startsWith("session.execution."))).toMatchObject([
+    { type: "session.execution.succeeded" },
+  ])
+})
+
+test("Kettu waits for a late manual compaction cancellation", async () => {
+  await using c = await controlled()
+  const sessionID = c.sessionID
+  const info = { ...c.assistant("msg_summary"), summary: true }
+  c.routes.set(`/session/${sessionID}/message`, () =>
+    Response.json([
+      { info: { id: info.parentID, role: "user", time: { created: 0 } }, parts: [{ type: "compaction", auto: false }] },
+      { info, parts: [] },
+    ]),
+  )
+  await c.call(`session/${sessionID}/form`)
+  c.status("idle")
+  const events = await c.read()
+  c.update({
+    ...info,
+    time: { created: 1, completed: 2 },
+    error: { name: "MessageAbortedError", data: { message: "cancelled" } },
+  })
+  expect(
+    [...events, ...(await c.read())]
+      .filter((e) => /execution\.(succeeded|interrupted)/.test(e.type))
+      .map((e) => e.type),
+  ).toEqual(["session.execution.interrupted"])
+})
+
+test("Kettu preserves and delivers every report in a batched background result", async () => {
+  await using c = await controlled()
+  const info = {
+    id: "msg_reports",
+    sessionID: c.sessionID,
+    role: "user" as const,
+    agent: "build",
+    model: { providerID: "test", modelID: "model" },
+    time: { created: 1 },
+  }
+  const parts = [
+    { source: "subagent", childID: "ses_one", state: "completed" },
+    { source: "shell", shellID: "shell_two", state: "completed" },
+    { source: "subagent", childID: "ses_three", state: "error" },
+  ].map((metadata, i) => ({
+    id: `prt_report_${i}`,
+    sessionID: c.sessionID,
+    messageID: info.id,
+    type: "text" as const,
+    synthetic: true,
+    text: `report ${i}`,
+    metadata,
+  }))
+  expect(message({ info, parts })).toMatchObject({
+    id: info.id,
+    type: "synthetic",
+    text: "report 0\n\nreport 1\n\nreport 2",
+    metadata: { source: "subagent", childID: "ses_one", reports: parts.map((p) => p.metadata) },
+  })
+  c.update(info)
+  for (const part of parts) c.part(part)
+  const delivered = (await c.read()).filter((e) => e.type.startsWith("session.inbox."))
+  expect(delivered.map((e) => e.type)).toEqual(
+    parts.flatMap(() => ["session.inbox.enqueued", "session.inbox.delivered"]),
+  )
+  expect(delivered.map((e) => e.data.inboxID)).toEqual(parts.flatMap((p) => [p.id, p.id]))
+  c.part(parts[0])
+  expect((await c.read()).filter((e) => e.type.startsWith("session.inbox."))).toEqual([])
+})
+
+test("Kettu restores an active descendant through its idle real parent", async () => {
+  await using c = await controlled()
+  c.routes.set("/session/status", () => Response.json({ ses_leaf: { type: "busy" } }))
+  c.routes.set("/session/ses_middle", () =>
+    Response.json({ id: "ses_middle", parentID: c.sessionID, directory: c.directory, title: "Middle" }),
+  )
+  c.routes.set("/session/ses_leaf", () =>
+    Response.json({ id: "ses_leaf", parentID: "ses_middle", directory: c.directory, title: "Leaf" }),
+  )
+  await c.call(`session/${c.sessionID}/form`)
+  const events = await c.read()
+  expect(events.filter((e) => e.type === "session.created")).toContainEqual({
+    type: "session.created",
+    data: { sessionID: "ses_leaf", parentID: "ses_middle", title: "Leaf", location: { directory: c.directory } },
+  })
+  expect(events.some((e) => e.type === "session.execution.started" && e.data.sessionID === "ses_leaf")).toBe(true)
+  expect(events.some((e) => e.type.startsWith("session.execution.") && e.data.sessionID === "ses_middle")).toBe(false)
+})
+
 for (const consumed of [false, true]) {
   test(`Kettu restores a real wait after reconnect when its old creation was ${consumed ? "consumed" : "lost"}`, async () => {
     await using c = await controlled()
-    const pending: PermissionRequest = {
-      id: "per_restore",
-      sessionID: c.sessionID,
-      permission: "edit",
-      patterns: ["file"],
-      always: [],
-      metadata: {},
-    }
+    const pending = c.permission("per_restore")
     c.permissions.push(pending)
     const controllers = new Map<string, AbortController>()
     const cards: AbortController[] = []
@@ -412,14 +672,7 @@ test("Kettu keeps new in-flight requests and does not recreate a request answere
   await using c = await controlled()
   c.push({ id: "evt_busy", type: "session.status", properties: { sessionID: c.sessionID, status: { type: "busy" } } })
   await c.read()
-  const pending: PermissionRequest = {
-    id: "per_race",
-    sessionID: c.sessionID,
-    permission: "edit",
-    patterns: ["file"],
-    always: [],
-    metadata: {},
-  }
+  const pending = c.permission("per_race")
   const started = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   c.routes.set("/permission", async () => {
@@ -445,14 +698,7 @@ test("Kettu keeps new in-flight requests and does not recreate a request answere
 
 test("Kettu still shows a real permission when the concurrent form query fails", async () => {
   await using c = await controlled()
-  c.permissions.push({
-    id: "per_live",
-    sessionID: c.sessionID,
-    permission: "edit",
-    patterns: ["file"],
-    always: [],
-    metadata: {},
-  })
+  c.permissions.push(c.permission("per_live"))
   c.routes.set("/question", () => Response.json({ message: "unavailable" }, { status: 500 }))
   const results = await Promise.allSettled([
     c.call(`session/${c.sessionID}/permission`),
@@ -495,14 +741,7 @@ test("Kettu settles an early submission failure after reconnect missed the previ
 test("Kettu uses one online card path even when a permission query begins before busy", async () => {
   await using c = await controlled()
   c.routes.set("/session/status", () => Response.json({}))
-  const pending: PermissionRequest = {
-    id: "per_from_idle",
-    sessionID: c.sessionID,
-    permission: "edit",
-    patterns: ["file"],
-    always: [],
-    metadata: {},
-  }
+  const pending = c.permission("per_from_idle")
   c.permissions.push(pending)
   expect(await (await c.call(`session/${c.sessionID}/permission`)).json()).toEqual({ data: [] })
   c.push({
@@ -531,70 +770,30 @@ test("Kettu restores the title on resume and stream catch-up even when the sessi
   expect(await c.read()).toEqual([{ type: "session.renamed", data: { sessionID: row.id, title: row.title } }])
 })
 
-test("Kettu preserves a rejected compact when an automatic compaction is already running", async () => {
-  await using c = await controlled()
-  const sessionID = c.sessionID
-  const route = `session/${sessionID}`
-  await c.call(`${route}/model`, { model: { providerID: "test", id: "model" } })
-  c.routes.set(`/${route}/summarize`, async () => {
-    c.push({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
-    c.push({
-      id: "evt_auto",
-      type: "message.part.updated",
-      properties: {
-        sessionID,
-        time: 1,
-        part: { id: "prt_auto", sessionID, messageID: "msg_auto", type: "compaction", auto: true },
-      },
+for (const [auto, status, name] of [
+  [true, 409, "SessionBusyError"],
+  [false, 500, "ServerError"],
+] as const) {
+  test(`Kettu preserves a rejected compact (${name}) with another marker`, async () => {
+    await using c = await controlled()
+    const route = `session/${c.sessionID}`
+    await c.call(route + "/model", { model: { providerID: "test", id: "model" } })
+    c.routes.set("/" + route + "/summarize", async () => {
+      c.status("busy")
+      c.part({ id: "prt_marker", sessionID: c.sessionID, messageID: "msg_marker", type: "compaction", auto })
+      await c.read()
+      return Response.json({ name }, { status })
     })
-    await c.read()
-    return Response.json({ name: "SessionBusyError" }, { status: 409 })
+    expect((await c.call(route + "/compact", {}).catch(errorResponse)).status).toBe(status)
   })
-  expect((await c.call(`${route}/compact`, {}).catch(errorResponse)).status).toBe(409)
-})
-
-test("Kettu preserves a failed compact request despite another manual marker", async () => {
-  await using c = await controlled()
-  const sessionID = c.sessionID
-  const route = `session/${sessionID}`
-  await c.call(`${route}/model`, { model: { providerID: "test", id: "model" } })
-  c.routes.set(`/${route}/summarize`, async () => {
-    c.push({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
-    c.push({
-      id: "evt_manual",
-      type: "message.part.updated",
-      properties: {
-        sessionID,
-        time: 1,
-        part: { id: "prt_manual", sessionID, messageID: "msg_manual", type: "compaction", auto: false },
-      },
-    })
-    await c.read()
-    return Response.json({ name: "ServerError" }, { status: 500 })
-  })
-  expect((await c.call(`${route}/compact`, {}).catch(errorResponse)).status).toBe(500)
-})
+}
 
 for (const snapshotKind of ["pending", "committed", "previous"] as const) {
   const committed = snapshotKind === "committed"
   test(`Kettu merges live summary parts with a ${snapshotKind} snapshot`, async () => {
     await using c = await controlled()
     const sessionID = c.sessionID
-    const info: AssistantMessage = {
-      id: "msg_summary",
-      sessionID,
-      parentID: "msg_parent",
-      role: "assistant",
-      summary: true,
-      agent: "build",
-      mode: "compaction",
-      providerID: "test",
-      modelID: "model",
-      path: { cwd: c.directory, root: c.directory },
-      cost: 0,
-      tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
-      time: { created: 1 },
-    }
+    const info = { ...c.assistant("msg_summary"), summary: true, mode: "compaction", parentID: "msg_parent" }
     const body = { id: "prt_body", sessionID, messageID: info.id, type: "text" as const, text: "Full summary" }
     const evidence = { ...body, id: "prt_evidence", text: "## Evidence Handoff", synthetic: true }
     const entered = Promise.withResolvers<void>()
@@ -648,25 +847,63 @@ for (const snapshotKind of ["pending", "committed", "previous"] as const) {
   })
 }
 
-for (const phase of ["pending", "committed", "idle"] as const) {
+test("Kettu restores an idle compaction without a waiting request", async () => {
+  await using c = await controlled()
+  const info = { ...c.assistant("msg_idle_summary"), summary: true }
+  c.push({ id: "open", type: "message.updated", properties: { sessionID: c.sessionID, info } })
+  await c.read()
+  c.routes.set("/session/status", () => Response.json({}))
+  c.routes.set(`/session/${c.sessionID}/message`, () =>
+    Response.json([
+      {
+        info: { ...info, time: { created: 1, completed: 2 } },
+        parts: [
+          {
+            id: "prt_summary",
+            messageID: info.id,
+            type: "text",
+            text: "Recovered\n\n## Evidence Handoff",
+            synthetic: true,
+          },
+        ],
+      },
+    ]),
+  )
+  await c.reconnect()
+  await c.call("session/active")
+  expect((await c.read("session.compaction.ended")).at(-1)?.data.text).toBe("Recovered\n\n## Evidence Handoff")
+  expect(c.requests.some((request) => request.startsWith(`GET /session/${c.sessionID}/message?`))).toBe(true)
+})
+
+test("Kettu keeps completed compactions in history instead of replaying them on attachment", async () => {
+  await using c = await controlled()
+  const route = `session/${c.sessionID}`
+  const info = { id: "msg_summary", role: "assistant", summary: true, time: { created: 1, completed: 2 } }
+  c.routes.set(`/${route}/message`, () =>
+    Response.json([
+      { info, parts: [{ id: "prt_old", messageID: info.id, type: "text", text: "Old summary" }] },
+      { info: { id: "msg_later", role: "user", time: { created: 3 } }, parts: [] },
+    ]),
+  )
+  expect(await (await c.call(`${route}/message?order=asc`)).json()).toMatchObject({
+    data: [{ type: "compaction", status: "completed", summary: "Old summary" }, { id: "msg_later" }],
+  })
+  await c.call(`${route}/form`)
+  const events = await c.read()
+  expect(events.some((row) => row.type === "session.execution.started")).toBe(true)
+  expect(events.filter((row) => row.type.startsWith("session.compaction."))).toEqual([])
+
+  c.routes.set("/session/status", () => Response.json({}))
+  await c.reconnect()
+  await c.call(`${route}/permission`)
+  expect((await c.read()).filter((row) => row.type.startsWith("session.compaction."))).toEqual([])
+})
+
+for (const phase of ["pending", "committed", "idle", "outside"] as const) {
   test(`Kettu restores the complete compaction after reconnect while ${phase}`, async () => {
     await using c = await controlled()
     const sessionID = c.sessionID
-    const info: AssistantMessage = {
-      id: "msg_summary",
-      sessionID,
-      parentID: "msg_parent",
-      role: "assistant",
-      summary: true,
-      agent: "build",
-      mode: "compaction",
-      providerID: "test",
-      modelID: "model",
-      path: { cwd: c.directory, root: c.directory },
-      cost: 0,
-      tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
-      time: { created: 1 },
-    }
+    const info = { ...c.assistant("msg_summary"), summary: true, mode: "compaction", parentID: "msg_parent" }
     const body = { id: "prt_body", sessionID, messageID: info.id, type: "text" as const, text: "Summary" }
     const evidence = { ...body, id: "prt_evidence", text: "## Evidence Handoff", synthetic: true }
     c.push({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
@@ -678,11 +915,19 @@ for (const phase of ["pending", "committed", "idle"] as const) {
     c.routes.set(`/session/${sessionID}/message`, (request) => {
       const rows = [
         { info, parts: phase === "pending" ? [body] : [body, evidence] },
-        { info: { id: "msg_later", sessionID, role: "user", time: { created: 3 } }, parts: [] },
+        ...Array.from({ length: phase === "outside" ? 600 : 599 }, (_, i) => ({
+          info: { id: `msg_later_${i}`, sessionID, role: "user", time: { created: 3 + i } },
+          parts: [],
+        })),
       ]
-      return Response.json(rows.slice(-Number(new URL(request.url).searchParams.get("limit") ?? 300)))
+      const limit = Number(new URL(request.url).searchParams.get("limit"))
+      expect(limit).toBe(600)
+      return Response.json(rows.slice(-limit))
     })
+    c.routes.set(`/session/${sessionID}/message/${info.id}`, () => Response.json({ info, parts: [body, evidence] }))
     await c.reconnect()
+    const second = frames(await c.call("event"))
+    expect((await second.next()).value?.type).toBe("server.connected")
     await c.call(`session/${sessionID}/form`)
     const restored = await c.read()
     expect(restored.filter((row) => row.type === "session.compaction.started")).toMatchObject([
@@ -693,7 +938,7 @@ for (const phase of ["pending", "committed", "idle"] as const) {
       expect(restored.some((row) => row.type === "session.compaction.ended")).toBe(false)
       const history = z
         .object({ data: z.array(z.record(z.string(), z.unknown())) })
-        .parse(await (await c.call(`session/${sessionID}/message`)).json())
+        .parse(await (await c.call(`session/${sessionID}/message?limit=600`)).json())
       expect(history.data.find((row) => row.type === "compaction")?.status).toBe("running")
       c.push({ id: "evt_evidence", type: "message.part.updated", properties: { sessionID, part: evidence, time: 4 } })
       c.push({ id: "evt_commit", type: "session.compacted", properties: { sessionID } })
@@ -704,6 +949,16 @@ for (const phase of ["pending", "committed", "idle"] as const) {
       { data: { text: "Summary\n\n## Evidence Handoff" } },
     ])
     expect(finished.some((row) => row.type === "session.compaction.failed")).toBe(false)
+    if (phase === "pending") info.time.completed = 5
+    await c.reconnect()
+    await c.call(`session/${sessionID}/form`)
+    expect((await c.read()).filter((row) => row.type.startsWith("session.compaction."))).toEqual([])
+    const replay = []
+    for await (const row of second) {
+      if (row.type === "server.heartbeat") break
+      if (row.type.startsWith("session.compaction.")) replay.push(row)
+    }
+    expect(replay).toEqual(restored.filter((row) => row.type.startsWith("session.compaction.")))
   })
 }
 
@@ -792,6 +1047,7 @@ test("Kettu synchronizes first attachment even if busy advances during both pend
   release.resolve()
   await attaching
   const events = [...duringRead, ...(await c.read())]
+  expect(c.requests.filter((request) => request.startsWith(`GET /session/${c.sessionID}/message?`))).toHaveLength(1)
   expect(events.filter((e) => e.type === "session.execution.started")).toEqual([
     { type: "session.execution.started", data: { sessionID: c.sessionID } },
   ])
@@ -835,14 +1091,7 @@ test("Kettu forgets only its binding and can attach to an existing TUI permissio
   await c.call(`session/${c.sessionID}`, undefined, "DELETE")
   expect(await (await c.call("session/active")).json()).toEqual({ data: {} })
   expect(await c.reconnect()).toEqual([])
-  const pending: PermissionRequest = {
-    id: "per_tui",
-    sessionID: c.sessionID,
-    permission: "edit",
-    patterns: ["file"],
-    always: [],
-    metadata: {},
-  }
+  const pending = c.permission("per_tui")
   c.permissions.push(pending)
   c.push({ id: "evt_unbound", type: "permission.asked", properties: pending })
   expect((await c.read()).some((e) => e.type === "permission.asked")).toBe(false)
@@ -856,31 +1105,95 @@ test("Kettu forgets only its binding and can attach to an existing TUI permissio
 
 test("Kettu bounds initial and normal history and passes older-page cursors to the daemon", async () => {
   await using c = await controlled()
-  const rows = Array.from({ length: 601 }, (_, i) => ({
+  const rows = Array.from({ length: 1201 }, (_, i) => ({
     info: { id: `msg_${String(i).padStart(3, "0")}`, role: "user", time: { created: i } },
     parts: [{ type: "text", text: String(i) }],
   }))
   c.routes.set(`/session/${c.sessionID}/message`, (req) => {
     const query = new URL(req.url).searchParams
     const limit = Number(query.get("limit"))
-    const items = query.get("before") ? rows.slice(0, limit) : rows.slice(-limit)
-    return Response.json(items, { headers: { "x-next-cursor": "older" } })
+    const before = query.get("before")
+    const end = before
+      ? z.object({ time: z.number() }).parse(JSON.parse(Buffer.from(before, "base64url").toString())).time
+      : Infinity
+    const items = rows.filter((row) => row.info.time.created < end).slice(-limit)
+    return Response.json(items)
   })
+  c.routes.set(`/session/${c.sessionID}/message/msg_120`, () => Response.json(rows[120]))
   const route = `session/${c.sessionID}/message`
   const page = z.object({
     data: z.array(z.object({ id: z.string() })),
     cursor: z.object({ next: z.string().nullable() }),
   })
-  const first = page.parse(await (await c.call(route + "?order=asc")).json())
-  expect(first.data).toHaveLength(600)
+  const first = page.parse(await (await c.call(route + "?order=asc&limit=100")).json())
+  expect(first.data).toHaveLength(1200)
   expect(first.data[0].id).toBe("msg_001")
   expect(first.cursor.next).toBeNull()
-  expect(page.parse(await (await c.call(route)).json()).data).toHaveLength(40)
+  expect(page.parse(await (await c.call(route)).json()).data).toHaveLength(120)
+  expect(page.parse(await (await c.call(route + "?limit=100")).json()).data).toHaveLength(160)
   expect(page.parse(await (await c.call(route + "?limit=300")).json()).data).toHaveLength(300)
-  const older = page.parse(await (await c.call(route + "?cursor=older")).json())
-  expect(older.data).toHaveLength(40)
+  expect(page.parse(await (await c.call(route + "?limit=1200")).json()).data).toHaveLength(1200)
+  expect((await c.call(route + "?limit=1201").catch(errorResponse)).status).toBe(400)
+  const cursor = Buffer.from(JSON.stringify({ id: "msg_120", time: 120 })).toString("base64url")
+  const older = page.parse(await (await c.call(route + "?cursor=" + cursor)).json())
+  expect(older.data).toHaveLength(120)
+  expect(page.parse(await (await c.call(route + "?cursor=" + cursor + "&limit=100")).json()).data).toHaveLength(100)
   expect(older.data.some((row) => row.id === "msg_000")).toBe(true)
-  expect(c.requests.some((p) => p.includes("before=older"))).toBe(true)
+  const native = Buffer.from(JSON.stringify({ id: "msg_120", order: "desc", direction: "next" })).toString("base64url")
+  expect(page.parse(await (await c.call(route + "?cursor=" + native)).json()).data).toEqual(older.data)
+  expect(page.parse(await (await c.call(route + "?cursor=" + native + "&limit=100")).json()).data).toHaveLength(100)
+  expect(c.requests.some((p) => new URL(p.slice(4), "http://daemon").searchParams.get("before") === cursor)).toBe(true)
+})
+
+test("Kettu consumes model and agent independently and ignores an older consumed selection", async () => {
+  await using c = await controlled()
+  const route = `session/${c.sessionID}`
+  const first = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const row = {
+    id: c.sessionID,
+    directory: c.directory,
+    time: {},
+    agent: "base",
+    model: { providerID: "test", id: "B" },
+  }
+  c.routes.set("/" + route, () => Response.json(row))
+  c.routes.set(`/session/${c.sessionID}/prompt_async`, async () => {
+    first.resolve()
+    await release.promise
+    return new Response(null, { status: 204 })
+  })
+  await c.call(`${route}/model`, { model: { providerID: "test", id: "A" } })
+  const sending = c.call(`${route}/prompt`, { text: "first" })
+  await first.promise
+  await c.call(`${route}/agent`, { agent: "next" })
+  release.resolve()
+  await sending
+  await c.call(`${route}/prompt`, { text: "second" })
+  expect(c.bodies.get(`POST /session/${c.sessionID}/prompt_async`)).toMatchObject({
+    model: { modelID: "B" },
+    agent: "next",
+  })
+
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  c.routes.set("/" + route, async () => {
+    c.routes.set("/" + route, () => Response.json(row))
+    entered.resolve()
+    await resume.promise
+    return Response.json(row)
+  })
+  const old = c.call(`${route}/model`, { model: { providerID: "test", id: "A" } })
+  await entered.promise
+  await c.call(`${route}/model`, { model: { providerID: "test", id: "C" } })
+  await c.call(`${route}/prompt`, { text: "use C" })
+  resume.resolve()
+  await old
+  await c.call(`${route}/prompt`, { text: "after old selection" })
+  expect(c.bodies.get(`POST /session/${c.sessionID}/prompt_async`)).toMatchObject({
+    model: { modelID: "B" },
+    agent: "base",
+  })
 })
 
 test("Kettu passes model, variant, instructions, attachments, commands and movement through the SDK", async () => {
@@ -1148,7 +1461,6 @@ it.live(
             data: [form],
           })
           expect(yield* c.call(`${route}/form`)).toEqual({ data: [] })
-          expect(yield* c.wait("form.created")).toMatchObject({ form })
           const joined = yield* open()
           yield* joined.call(route)
           expect(yield* joined.call(`${route}/form`)).toEqual({ data: [] })
@@ -1157,6 +1469,7 @@ it.live(
           const extra = envelope.parse(yield* c.call(`${route}/prompt`, { text: "Extra", delivery: "steer" }))
           yield* joined.call(`${route}/form/${asked.id}/reply`, { answer: { "0": ["A", "Custom"] } })
           yield* c.wait("form.replied")
+          expect(c.seen.filter((e) => e.type === "form.created").map((e) => e.data.form)).toEqual([form])
           yield* c.wait("session.execution.succeeded")
           yield* joined.wait("session.execution.succeeded")
           expect(c.seen.find((e) => e.type === "session.tool.success")?.data).toMatchObject({
@@ -1253,16 +1566,15 @@ it.live(
           const pending = yield* c.wait("permission.asked")
           expect(pending.action).toBe("edit")
           expect(yield* c.call(`${route}/permission`)).toEqual({ data: [] })
-          expect(yield* c.wait("permission.asked")).toMatchObject({ id: pending.id })
           const joined = yield* open()
           expect(yield* joined.call(`${route}/permission`)).toEqual({ data: [] })
           expect(yield* joined.wait("permission.asked")).toMatchObject({ id: pending.id })
           yield* joined.call(`${route}/form`)
-          for (const peer of [c, joined]) peer.seen.length = 0
           yield* c.call(`${route}/interrupt`, {})
           yield* c.wait("session.execution.interrupted")
           yield* joined.wait("permission.replied")
           for (const peer of [c, joined]) {
+            expect(peer.seen.filter((e) => e.type === "permission.asked").map((e) => e.data.id)).toEqual([pending.id])
             const withdrawn = peer.seen.filter(
               (e) => e.type === "permission.replied" && e.data.requestID === pending.id,
             )

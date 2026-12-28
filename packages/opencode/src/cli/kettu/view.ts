@@ -5,6 +5,7 @@ import type {
   QuestionRequest,
   SessionMessageResponse,
   ToolPart,
+  UserMessage,
 } from "@opencode-ai/sdk/v2"
 import { z } from "zod"
 import { isDefaultTitle } from "@/session/title"
@@ -163,8 +164,56 @@ export function errorOf(error: AssistantMessage["error"]) {
   return { type: error.name, message }
 }
 
+export function outcome(status: string | undefined, failure?: AssistantMessage["error"] | string) {
+  const error = typeof failure === "string" ? { type: "error", message: failure } : errorOf(failure)
+  if (status === "aborted" || error?.type === "MessageAbortedError") return { outcome: "interrupted", error }
+  if (status === "error" || error) return { outcome: "failed", error }
+  if (status === "completed") return { outcome: "succeeded", error }
+  return undefined
+}
+
+type Anchor = { id: string; time: number | { created: number } }
+export function compare(a: Anchor, b: Anchor) {
+  const left = typeof a.time === "number" ? a.time : a.time.created
+  const right = typeof b.time === "number" ? b.time : b.time.created
+  return left - right || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id))
+}
+
 export function isText(part: Part): part is Extract<Part, { type: "text" | "reasoning" }> {
-  return part.type === "reasoning" || (part.type === "text" && !part.ignored && !part.synthetic)
+  return !part.hidden && (part.type === "reasoning" || (part.type === "text" && !part.ignored && !part.synthetic))
+}
+
+const shell = z.object({ source: z.literal("shell"), state: z.unknown() })
+const background = z.union([
+  z.object({ source: z.literal("subagent"), childID: z.string(), state: z.unknown() }),
+  shell.extend({ shellID: z.string(), jobID: z.string().optional() }),
+  shell.extend({ jobID: z.string() }),
+])
+
+export function report(part: Part) {
+  if (part.type !== "text" || !part.synthetic || part.hidden || part.ignored) return undefined
+  return background.safeParse(part.metadata).data
+}
+
+export function isExecution(row: { info: SessionMessageResponse["info"]; parts?: Part[] }) {
+  if (row.info.role === "assistant") return !row.info.summary
+  if (row.info.goalTurnID) return false
+  const parts = row.parts?.filter((p) => !p.hidden && !(p.type === "text" && p.ignored))
+  if (!parts?.length) return true
+  return parts.some((p) => p.type !== "compaction" && report(p)?.state !== "cancelled")
+}
+
+export const isManual = (p: Part) => p.type === "compaction" && !p.auto
+
+export function recovery(rows: SessionMessageResponse[]) {
+  const marker = rows.findLast((row) => row.parts.some(isManual))
+  const last = rows.findLast((row) => row === marker || isExecution(row))
+  const summaries = rows.flatMap(({ info, parts }) => (info.summary === true ? [{ info, parts }] : []))
+  return { manual: marker, last: last === marker ? null : (last?.info ?? null), summaries }
+}
+
+export function wakes(metadata: ReturnType<typeof report>, info: UserMessage) {
+  return !info.goalTurnID && (metadata?.state === "completed" || metadata?.state === "error")
 }
 
 function visible(part: Part) {
@@ -193,7 +242,8 @@ export function summaryText(parts: Iterable<Part>) {
 export function message({ info, parts }: SessionMessageResponse) {
   if (info.role === "user") {
     const text = parts
-      .flatMap((p) => (p.type === "text" && !p.hidden && !p.ignored && !p.synthetic ? [p.text] : []))
+      .filter(isText)
+      .flatMap((p) => (p.type === "text" ? [p.text] : []))
       .join("\n")
     const files = parts.flatMap((p) => {
       if (p.type !== "file" || p.hidden) return []
@@ -207,7 +257,16 @@ export function message({ info, parts }: SessionMessageResponse) {
         },
       ]
     })
-    return { id: info.id, type: "user", text, files }
+    const reports = parts.map(report).filter((item) => item !== undefined)
+    if (text || files.length || !reports.length) return { id: info.id, type: "user", text, files }
+    const waking = reports.filter((item) => wakes(item, info))
+    return {
+      id: info.id,
+      type: "synthetic",
+      time: info.time,
+      text: summaryText(parts),
+      metadata: { ...(waking.find((item) => item.source === "subagent") ?? waking[0]), reports },
+    }
   }
   if (info.summary) {
     const summary = summaryText(parts)
