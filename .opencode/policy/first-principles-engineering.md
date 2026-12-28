@@ -332,9 +332,13 @@ Prevent over-design with reverse traceability:
 | Proposed production concept | Requirement ID | Evidence | Why existing logic cannot carry it |
 | --- | --- | --- | --- |
 
-Every new module, interface method, adapter, helper, branch, state, setting,
-cache, retry, guard, compatibility rule, migration, or dependency must map back
-to evidence. Unmapped production concepts are blocking and must be removed.
+Every new module, interface method, adapter, helper, branch, state, type,
+parameter, setting, cache, retry, guard, compatibility rule, migration, or
+dependency must pass the Deletion Test: state which confirmed requirement,
+contract/repository rule, baseline regression, or strict-class defect fails if
+it is removed. Concepts justified only by generic clarity, "defense in depth",
+or an out-of-scope non-regression `reachable` concern are blocking and must be
+removed.
 
 Do not judge complexity by line count alone. A small change is incomplete when
 it omits confirmed behavior. A large change is excessive when concepts lack
@@ -446,8 +450,9 @@ the recently edited section.
 ## Requirement Anchoring
 
 The approved revision's verbatim requirement, non-goals, and invariant list are
-the task's acceptance scope. During audit, a new invariant enters the plan only
-when it:
+the task's acceptance scope. From Round 1 onward, a new invariant—or a
+`reachable`-only justification for a new concept or blocking finding—is valid
+only when it:
 
 - States behavior required by the verbatim user requirement.
 - Protects existing behavior that the plan or diff would regress relative to
@@ -486,9 +491,10 @@ the runtime allows, so the auditor retains the previously audited revision. A
 fresh auditor task reads the Revision Delta, the audit record, and the plan
 file's version-control history when available.
 
-When a delta grows the design mainly to resolve a non-strict finding, the
-auditor must state whether reverting that growth or a simpler route meets the
-requirement.
+When a delta adds states, types, branches, or layers mainly to patch a defect
+introduced by an earlier candidate design or to absorb a non-strict finding—and
+reverting that growth or a simpler direct route still meets the requirement and
+strict-class constraints—block the growth as over-design and direct simplification.
 
 ## Finding Standard
 

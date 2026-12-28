@@ -323,6 +323,14 @@ Provide the independent auditor only:
 Do not send a self-review, suspected issue list, defense of the design, or
 preferred audit scope.
 
+Before revising for a blocking finding:
+
+- If it is an out-of-scope `reachable` concern no worse than the pre-R1
+  baseline, resume the same auditor with baseline evidence to reclassify it as
+  `Follow-up` instead of adding code.
+- If the finding was caused by the candidate design itself, try deleting or
+  simplifying that design before adding new states, flags, guards, or layers.
+
 Any blocking finding requires:
 
 1. A plan revision.

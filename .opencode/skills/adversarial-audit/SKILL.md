@@ -144,7 +144,7 @@ Classify each concern as `observed`, `contracted`, `reachable`, or
 
 A blocking finding requires one of the first three classes.
 
-For a `reachable` concern, state what the pre-R1 baseline does on the same
+For a `reachable` concern (from Round 1 onward), state what the pre-R1 baseline does on the same
 path. When the change is no worse than the baseline, the concern is outside the
 verbatim requirement, and no strict-class consequence applies, classify it as
 `Follow-up`. Do not add it to the plan's invariants.
@@ -261,9 +261,10 @@ can be justified by confirmed behavior.
 ### Revision growth
 
 In later rounds, compare the current revision with the last audited one. When
-new invariants, states, branches, files, or concepts were added mainly to
-resolve a non-strict finding, state whether reverting that growth or a simpler
-route still meets the requirement.
+new invariants, states, types, branches, files, or layers were added mainly to
+patch a defect created by an earlier candidate design or absorb a non-strict
+finding—and reverting that growth or a simpler direct route still meets the
+requirement and strict-class constraints—block the growth as over-design.
 
 ## Plan-Specific Checks
 

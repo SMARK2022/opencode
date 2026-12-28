@@ -18,11 +18,12 @@ This file is the sole implementation specification for this task. Chat
 summaries, superseded revisions, and builder rationale outside this file are
 not implementation authority.
 
-Aim for at most 1,600 lines for the whole plan, or 800 lines for a simple
-request. The plan must not exceed 2,000 lines. If it is too long, first
-consolidate fully duplicated design sections and trim obsolete design and
-audit details. Preserve implementation details and prefer targeted edits
-over rewriting the whole document.
+Keep the whole plan at most 1,200 lines and 75,000 characters (excluding line
+breaks), or under 800 lines for a simple request. The guard blocks commits that
+exceed either limit. If it is too long, consolidate duplicated design sections
+and trim obsolete design and audit details rather than cramming long lines.
+Preserve implementation details and prefer targeted edits over rewriting the
+whole document.
 
 ## 1. Verbatim Requirement
 
@@ -145,7 +146,9 @@ This table prevents over-design.
 | --- | --- | --- | --- |
 |  |  |  |  |
 
-No production concept may remain unjustified.
+No production concept may remain unjustified: each row must pass the policy's
+Deletion Test (what requirement, contract/rule, or baseline regression fails if
+removed). If no new concept is needed, write `None — reuses existing path.`
 
 ## 15. File-Level Change Plan
 
