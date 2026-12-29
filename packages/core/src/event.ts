@@ -424,9 +424,15 @@ export const layerWith = (options?: LayerOptions) =>
           })
           // 已提交 durable event 先进入实时流，取消 inline 通知不会抹掉已发生的提交。
           if (isolateListeners) yield* fanout
+          const pending = isolateListeners && Option.getOrUndefined(yield* Effect.serviceOption(DeferredListeners))
           yield* Effect.forEach(
             finalizer ? listeners.filter(listener => listener.finalizerSafe) : listeners,
-            (listener) => (isolateListeners ? observe(event, listener.callback) : listener.callback(event)),
+            (listener) => {
+              const task = isolateListeners ? observe(event, listener.callback) : listener.callback(event)
+              if (!pending || listener.finalizerSafe) return task
+              pending.push(task)
+              return Effect.void
+            },
             { discard: true },
           )
           if (!isolateListeners) yield* fanout
@@ -650,6 +656,15 @@ export const layerWith = (options?: LayerOptions) =>
       })
     }),
   )
+
+class DeferredListeners extends Context.Service<DeferredListeners, Effect.Effect<void>[]>()("@opencode/Event/DeferredListeners") {}
+
+// 消息头和正文分别提交；先完成这组写入，避免中断阻塞的监听器时只留下消息头。
+export const withDeferredListeners = (write: Effect.Effect<void>) => Effect.gen(function* () {
+  const pending: Effect.Effect<void>[] = []
+  yield* write.pipe(Effect.provideService(DeferredListeners, pending), Effect.uninterruptible)
+  yield* Effect.all(pending, { discard: true })
+})
 
 const layer = layerWith()
 export const node = makeGlobalNode({ service: Service, layer: layer, deps: [Database.node] })

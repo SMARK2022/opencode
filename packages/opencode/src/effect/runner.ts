@@ -3,7 +3,10 @@ import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Schema, Scope, Sy
 export interface Runner<A, E = never> {
   readonly state: State<A, E>
   readonly busy: boolean
-  readonly ensureRunning: (work: Effect.Effect<A, E>) => Effect.Effect<A, E>
+  readonly ensureRunning: (
+    work: Effect.Effect<A, E>,
+    admission?: { owner: { cancel: Effect.Effect<void> }; wait: Effect.Effect<A, E> },
+  ) => Effect.Effect<A, E>
   readonly startShell: (
     work: Effect.Effect<A, E>,
     ready?: Latch.Latch,
@@ -127,10 +130,11 @@ export const make = <A, E = never>(
       yield* Fiber.interruptAs(shell.fiber, yield* Effect.fiberId, notice).pipe(Effect.exit, Effect.asVoid)
     })
 
-  const ensureRunning = (work: Effect.Effect<A, E>) =>
+  const ensureRunning: Runner<A, E>["ensureRunning"] = (work, admission) =>
     SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(function* (st) {
+        if (admission && st._tag !== "Idle") return [admission.wait, st] as const
         switch (st._tag) {
           case "Running":
           case "ShellThenRun":
@@ -143,9 +147,10 @@ export const make = <A, E = never>(
             } satisfies PendingHandle<A, E>
             return [awaitDone(run.done), { _tag: "ShellThenRun", shell: st.shell, run }] as const
           }
-          case "Idle": {
+          default: {
             const done = yield* Deferred.make<A, E | Cancelled>()
             const run = yield* startRun(work, done)
+            if (admission) admission.owner.cancel = cancel
             return [awaitDone(done), { _tag: "Running", run }] as const
           }
         }

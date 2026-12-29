@@ -1,7 +1,7 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { BackgroundJob as CoreBackgroundJob } from "@opencode-ai/core/background-job"
 import { InstanceState } from "@/effect/instance-state"
-import { Effect, Layer } from "effect"
+import { Effect, Layer, ScopedCache } from "effect"
 
 export {
   Service,
@@ -21,8 +21,12 @@ const layer = Layer.effect(
     const state = yield* InstanceState.make(() => CoreBackgroundJob.make)
     return CoreBackgroundJob.Service.of({
       list: () => InstanceState.useEffect(state, (jobs) => jobs.list()),
-      running: () =>
-        InstanceState.useEffect(state, (jobs) => jobs.running()),
+      track: work =>
+        InstanceState.useEffect(state, jobs => jobs.track(work)),
+      running: Effect.gen(function* () {
+        const stores = yield* ScopedCache.values(state.cache)
+        return (yield* Effect.all(stores.map(s => s.running))).flat()
+      }),
       get: (id) => InstanceState.useEffect(state, (jobs) => jobs.get(id)),
       start: (input) => InstanceState.useEffect(state, (jobs) => jobs.start(input)),
       extend: (input) => InstanceState.useEffect(state, (jobs) => jobs.extend(input)),

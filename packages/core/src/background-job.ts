@@ -19,15 +19,18 @@ export type Info = {
   metadata?: Record<string, unknown>
 }
 
-type Notify = (status: Exclude<Status, "running">, text?: string) => Effect.Effect<void>
+type Report = {
+  owners: readonly SessionSchema.ID[]
+  notify: (status: Exclude<Status, "running">, text?: string) => Effect.Effect<void>
+  dispatch: (work: Effect.Effect<unknown, unknown>) => Effect.Effect<void>
+}
 
 type Active = {
   info: Info
   done: Deferred.Deferred<Info>
   scope: Scope.Closeable
   token: object
-  owners: readonly SessionSchema.ID[]
-  notify?: Notify
+  report?: Report
   pending: number
   next: number
   output?: { sequence: number; text: string }
@@ -43,6 +46,7 @@ type State = {
 
 type FinishResult = {
   info?: Info
+  report?: Report
   done?: Deferred.Deferred<Info>
   scope?: Scope.Closeable
 }
@@ -55,13 +59,24 @@ type PromoteResult = {
 
 type StartResult = { info: Info } | { info: Info; scope: Scope.Closeable; token: object }
 
+type ExtendResult =
+  | { extended: false }
+  | {
+      extended: true
+      previous: Deferred.Deferred<void>
+      scope: Scope.Closeable
+      tail: Deferred.Deferred<void>
+      token: object
+      sequence: number
+      report?: Report
+    }
+
 export type StartInput = {
   id?: string
   type: string
   title?: string
   metadata?: Record<string, unknown>
-  owners?: readonly SessionSchema.ID[]
-  notify?: Notify
+  report?: Report
   onPromote?: Effect.Effect<void>
   run: Effect.Effect<string, unknown>
 }
@@ -69,7 +84,7 @@ export type StartInput = {
 export type ExtendInput = {
   id: string
   run: Effect.Effect<string, unknown>
-    | ((owners: readonly SessionSchema.ID[], notify?: Notify) => Effect.Effect<string, unknown>)
+    | ((report?: Report) => Effect.Effect<string, unknown>)
 }
 
 export type WaitInput = {
@@ -82,12 +97,15 @@ export type WaitResult = {
   timedOut: boolean
 }
 
+type Work = Pick<Info, "id" | "metadata"> & Pick<Report, "owners"> & {
+  type?: string
+  cancel: Effect.Effect<void>
+}
+
 export interface Interface {
   readonly list: () => Effect.Effect<Info[]>
-  readonly running: () => Effect.Effect<Array<Info & {
-    owners: readonly string[]
-    cancel: Effect.Effect<Info | undefined>
-  }>>
+  readonly running: Effect.Effect<Work[]>
+  readonly track: (work: Work) => Effect.Effect<void, never, Scope.Scope>
   readonly get: (id: string) => Effect.Effect<Info | undefined>
   readonly start: (input: StartInput) => Effect.Effect<Info>
   readonly extend: (input: ExtendInput) => Effect.Effect<boolean>
@@ -152,7 +170,7 @@ export const make = Effect.gen(function* () {
       const next = {
         ...job,
         onPromote: undefined,
-        notify: undefined,
+        report: undefined,
         pending: 0,
         output,
         info: {
@@ -230,8 +248,7 @@ export const make = Effect.gen(function* () {
               done,
               scope,
               token,
-              owners: input.owners ?? [],
-              notify: input.notify,
+              report: input.report,
               pending: 1,
               next: 1,
               tail,
@@ -261,13 +278,13 @@ export const make = Effect.gen(function* () {
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const tail = yield* Deferred.make<void>()
-        const current = yield* SynchronizedRef.modify(
+        const result = yield* SynchronizedRef.modify(
           state.jobs,
-          (jobs): readonly [Active | undefined, Map<string, Active>] => {
+          (jobs): readonly [ExtendResult, Map<string, Active>] => {
             const job = jobs.get(input.id)
-            if (!job || job.info.status !== "running") return [undefined, jobs]
+            if (!job || job.info.status !== "running") return [{ extended: false }, jobs]
             return [
-              job,
+              { extended: true, previous: job.tail, scope: job.scope, tail, token: job.token, sequence: job.next, report: job.report },
               new Map(jobs).set(input.id, {
                 ...job,
                 pending: job.pending + 1,
@@ -277,17 +294,17 @@ export const make = Effect.gen(function* () {
             ]
           },
         )
-        if (!current) return false
+        if (!result.extended) return false
         yield* fork(
-          current.scope,
+          result.scope,
           input.id,
-          current.token,
-          current.next,
-          Deferred.await(current.tail).pipe(
+          result.token,
+          result.sequence,
+          Deferred.await(result.previous).pipe(
             Effect.andThen(() => restore(
-              typeof input.run === "function" ? input.run(current.owners, current.notify) : input.run,
+              typeof input.run === "function" ? input.run(result.report) : input.run,
             )),
-            Effect.ensuring(Deferred.succeed(tail, undefined)),
+            Effect.ensuring(Deferred.succeed(result.tail, undefined)),
           ),
         )
         return true
@@ -349,7 +366,7 @@ export const make = Effect.gen(function* () {
       const next = {
         ...job,
         onPromote: undefined,
-        notify: undefined,
+        report: undefined,
         pending: 0,
         info: {
           ...job.info,
@@ -357,21 +374,29 @@ export const make = Effect.gen(function* () {
           completed_at,
         },
       }
-      return [{ info: snapshot(next), done: job.done, scope: job.scope }, new Map(jobs).set(id, next)]
+      return [{ info: snapshot(next), done: job.done, scope: job.scope, report: job.report }, new Map(jobs).set(id, next)]
     })
     if (result.info && result.done) yield* Deferred.succeed(result.done, result.info).pipe(Effect.ignore)
-    if (result.scope) yield* Scope.close(result.scope, Exit.void)
+    if (result.scope) yield* Effect.ensuring(
+      result.report?.notify("cancelled") ?? Effect.void,
+      Scope.close(result.scope, Exit.void),
+    )
     return result.info
   })
 
-  const running = Effect.fn("BackgroundJob.running")(function* () {
-    const jobs = yield* SynchronizedRef.get(state.jobs)
-    return Array.from(jobs.values())
-      .filter((job) => job.info.status === "running")
-      .map((job) => ({ ...snapshot(job), owners: job.owners, cancel: cancel(job.info.id, job.token) }))
+  const pending = new Set<Work>()
+  const track = Effect.fnUntraced(function* (work: Work) {
+    pending.add(work)
+    yield* Effect.addFinalizer(() => Effect.sync(() => { pending.delete(work) }))
   })
+  const running = Effect.map(SynchronizedRef.get(state.jobs), jobs => [
+    ...pending,
+    ...Array.from(jobs.values())
+      .filter(job => job.info.status === "running")
+      .map(job => ({ ...snapshot(job), owners: job.report?.owners ?? [], cancel: Effect.asVoid(cancel(job.info.id, job.token)) })),
+  ])
 
-  return Service.of({ list, running, get, start, extend, wait, waitForPromotion, promote, cancel })
+  return Service.of({ list, running, track, get, start, extend, wait, waitForPromotion, promote, cancel })
 })
 
 const layer = Layer.effect(Service, make)

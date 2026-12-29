@@ -23,7 +23,7 @@ import { SystemContextBuiltIns } from "@opencode-ai/core/system-context/builtins
 import { Database } from "@opencode-ai/core/database/database"
 import { NotFoundError } from "@/storage/storage"
 import { SessionContextEpoch } from "./context-epoch"
-import type { SessionID } from "./schema"
+import type { MessageID, SessionID } from "./schema"
 
 // 只限制状态字段，保留分支和最近提交，避免大型工作树挤占模型上下文。
 const MAX_STATUS_CHARS = 2000
@@ -44,6 +44,9 @@ export interface EnvironmentResult {
 }
 
 export interface Interface {
+  readonly remind: (
+    id: SessionID, anchor: MessageID, text: string,
+  ) => Effect.Effect<void>
   readonly environment: (input: EnvironmentInput) => Effect.Effect<EnvironmentResult, NotFoundError>
   readonly skills: (agent: Agent.Info) => Effect.Effect<string | undefined>
   readonly mcp: (agent: Agent.Info, permission?: PermissionV1.Ruleset) => Effect.Effect<string | undefined>
@@ -121,6 +124,10 @@ const layer = Layer.effect(
     })
 
     return Service.of({
+      remind: (id, anchor, text) =>
+        SessionContextEpoch.remind(id, anchor, text, getGitContext()).pipe(
+          Effect.provideService(Database.Service, database),
+        ),
       environment: Effect.fn("SystemPrompt.environment")(function* (input: EnvironmentInput) {
         const ctx = yield* InstanceState.context
         const model = input.model

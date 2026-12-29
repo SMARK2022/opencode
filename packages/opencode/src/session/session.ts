@@ -1025,15 +1025,15 @@ const cancelBackgroundJobs = Effect.fn("Session.cancelBackgroundJobs")(function*
   background: BackgroundJob.Interface,
   sessionID: SessionID,
 ) {
-  const jobs = yield* background.list()
+  const jobs = yield* background.running
   yield* Effect.forEach(
     jobs.filter((job) => {
-      if (job.status !== "running") return false
+      if (job.owners.includes(sessionID)) return true
       if (job.id === sessionID) return true
       if (job.metadata?.sessionId === sessionID) return true
       return job.metadata?.parentSessionId === sessionID
     }),
-    (job) => background.cancel(job.id),
+    (job) => job.cancel,
     { concurrency: "unbounded", discard: true },
   )
 })

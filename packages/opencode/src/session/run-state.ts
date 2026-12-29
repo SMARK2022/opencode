@@ -147,7 +147,6 @@ const layer = Layer.effect(
     const cancel = Effect.fn("SessionRunState.cancel")(function* (sessionID: SessionID, closingJobID?: string) {
       const data = yield* InstanceState.get(state)
       const existing = data.runners.get(sessionID)
-      // 自身 scope 已在退出时只排除准确作业身份，其余关联作业仍使用本轮冻结快照。
       const jobs = (yield* background.list()).filter(job => job.id !== closingJobID)
       if (!existing) {
         // 无 runner 时仍需取消可能残留的 background jobs

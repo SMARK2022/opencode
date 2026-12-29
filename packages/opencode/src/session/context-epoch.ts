@@ -1,5 +1,6 @@
 import { eq, sql } from "drizzle-orm"
-import { Clock, Effect, Schema } from "effect"
+import { Clock, DateTime, Effect, Schema } from "effect"
+import { CompactionBoundary } from "@opencode-ai/core/session/compaction-boundary"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { NotFoundError } from "@/storage/storage"
@@ -18,6 +19,7 @@ export const Update = Schema.Struct({
   after_message_id: MessageID,
   message: SystemMessage,
   astra: Schema.optional(Control),
+  lifetime: Schema.optional(Schema.Literal("message")),
 })
 export type Update = typeof Update.Type
 const Astra = Schema.Struct({
@@ -54,9 +56,10 @@ const reconcile = (stored: Stored, now: Date, history: History):
   const today = now.toDateString()
   // compaction换代或undo隐藏锚点都会退休旧日期更新；两者都不能重新采集Git。
   const visible = new Set(history.messageIDs)
-  const anchorsVisible = stored.updates.every(update => visible.has(update.after_message_id))
-  if (stored.boundary !== history.boundary || !anchorsVisible) {
-    return { _tag: "changed", value: nextGeneration(stored, today, history) }
+  const anchored = (update: Update) => visible.has(update.after_message_id)
+  if (stored.boundary !== history.boundary || !stored.updates.every(anchored)) {
+    const updates = stored.updates.filter(update => update.lifetime === "message" && anchored(update))
+    return { _tag: "changed", value: { ...nextGeneration(stored, today, history), updates } }
   }
   const retire = stored.astra && history.astra !== undefined && history.astra !== stored.astra.model
   const current = retire ? { ...stored, astra: undefined, updates: stored.updates.filter(update => !update.astra) } : stored
@@ -87,6 +90,26 @@ function readEpoch(db: Pick<Database.Interface["sync"], "select">, sessionID: Se
   if (!row) return undefined
   return row.epoch === null ? null : Schema.decodeUnknownSync(Stored)(row.epoch)
 }
+
+export const remind = Effect.fn("SessionContextEpoch.remind")(function* (
+  sessionID: SessionID, anchor: MessageID, text: string,
+  captureGit: Effect.Effect<string>,
+) {
+  const database = yield* Database.Service
+  const now = yield* DateTime.nowAsDate
+  const prior = yield* Database.withSync(database, db => readEpoch(db, sessionID))
+  const git = prior?.snapshot["smark/git"].value ?? (yield* captureGit)
+  return yield* Database.withSync(database, db => db.transaction(tx => {
+    const current = readEpoch(tx, sessionID) ??
+      generation(git, now.toDateString(), JSON.stringify(CompactionBoundary.latest(tx, sessionID) ?? null))
+    const update: Update = {
+      after_message_id: anchor,
+      lifetime: "message",
+      message: { id: MessageID.ascending(), type: "system", time: { created: now.getTime() }, text },
+    }
+    write(tx, sessionID, { ...current, updates: [...current.updates, update] })
+  }, { behavior: "immediate" }))
+})
 
 export const prepare = Effect.fn("SessionContextEpoch.prepare")(function* (input: {
   sessionID: SessionID
