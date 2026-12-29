@@ -2,11 +2,13 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
+import { InstanceRef, WorkspaceRef } from "@/effect/instance-ref"
 import { Wildcard } from "@opencode-ai/core/util/wildcard"
-import { Cause, Deferred, Effect, Layer, Context, Semaphore } from "effect"
+import { Cause, Deferred, Effect, Layer, Context, ScopedCache, Semaphore } from "effect"
 import os from "os"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { BackgroundResult } from "@/background/result"
 import { PermissionAuto } from "./auto"
 import { PermissionPrecheck } from "./precheck"
 import { PermissionReviewer } from "./reviewer/service"
@@ -37,7 +39,7 @@ export interface Interface {
     agent: string
     stop(reason: Error): void
   }) => Effect.Effect<ExecuteReview, PermissionV1.Error>
-  readonly reply: (input: PermissionV1.ReplyInput) => Effect.Effect<void, PermissionV1.NotFoundError>
+  readonly reply: (input: PermissionV1.ReplyInput, runID?: string) => Effect.Effect<void, PermissionV1.NotFoundError>
   readonly list: () => Effect.Effect<ReadonlyArray<PermissionV1.Request>>
 }
 
@@ -47,6 +49,7 @@ export type ExecuteReview = {
 }
 
 interface PendingEntry {
+  run?: { id: string; location: Context.Context<never> }
   info: PermissionV1.Request
   deferred: Deferred.Deferred<void, PermissionV1.RejectedError | PermissionV1.CorrectedError>
 }
@@ -305,8 +308,10 @@ const layer = Layer.effect(
       yield* Effect.logInfo("asking", { id, permission: info.permission, patterns: info.patterns })
 
       const deferred = yield* Deferred.make<void, PermissionV1.RejectedError | PermissionV1.CorrectedError>()
-      pending.set(id, { info, deferred })
-      yield* events.publish(Event.Asked, info)
+      const run = Option.getOrUndefined(yield* Effect.serviceOption(BackgroundResult.Run))
+      const route = run && { id: run.id, location: Context.pick(InstanceRef, WorkspaceRef)(yield* Effect.context()) }
+      pending.set(id, { info, deferred, run: route })
+      yield* events.publish(Event.Asked, run ? { ...info, metadata: { ...info.metadata, opencodeRun: run.id } } : info)
       return yield* Effect.ensuring(
         Deferred.await(deferred),
         Effect.sync(() => {
@@ -464,7 +469,14 @@ const layer = Layer.effect(
       return Array.from(pending.values(), (item) => item.info)
     })
 
-    return Service.of({ ask, beginExecute, reply, list, sessionRules })
+    const respond: Interface["reply"] = Effect.fnUntraced(function* (input, runID) {
+      if (!runID) return yield* reply(input)
+      const states = yield* ScopedCache.values(state.cache)
+      const route = states.map(s => s.pending.get(input.requestID)?.run).find(r => r?.id === runID)
+      if (!route) return yield* new PermissionV1.NotFoundError({ requestID: input.requestID })
+      return yield* Effect.provide(reply(input), route.location)
+    })
+    return Service.of({ ask, beginExecute, reply: respond, list, sessionRules })
   }),
 )
 

@@ -3,6 +3,7 @@ import { InstanceStore } from "@/project/instance-store"
 import { Agent } from "@/agent/agent"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { BackgroundResult } from "@/background/result"
 import { Command } from "@/command"
 import { Permission } from "@/permission"
 import { SessionShare } from "@/share/session"
@@ -22,10 +23,10 @@ import { SessionPreview } from "@opencode-ai/core/session/preview"
 import { Database } from "@opencode-ai/core/database/database"
 import { ColdStorage } from "@opencode-ai/core/storage/cold-storage"
 import { NamedError } from "@opencode-ai/core/util/error"
-import { Cause, Deferred, Effect, Exit, Fiber, Option, Schema, Scope } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, FiberSet, Option, Schema, Scope } from "effect"
 import * as Stream from "effect/Stream"
 import { InstanceState } from "@/effect/instance-state"
-import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { HttpEffect, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { HttpApiBuilder, HttpApiError, HttpApiSchema } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
 import {
@@ -469,6 +470,27 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return true
     })
 
+    const idle = Schema.is(SessionStatus.Event.Idle)
+    const respond = <A, E, R>(sessionID: SessionID, action: Effect.Effect<A, E, R>) =>
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const id = request.headers["x-opencode-run"]
+        if (!id) return yield* action
+        const work = yield* FiberSet.make()
+        let last: string | undefined
+        const off = yield* events.listen(event => Effect.sync(() => {
+          if (idle(event) && event.data.sessionID === sessionID) last = event.id
+        }), { finalizerSafe: true })
+        yield* Effect.addFinalizer(() => off)
+        const response = yield* Effect.provideService(action, BackgroundResult.Run, { id, work })
+        yield* FiberSet.awaitEmpty(work)
+        const end = last
+        if (end) yield* HttpEffect.appendPreResponseHandler((_, reply) =>
+          Effect.succeed(HttpServerResponse.setHeader(reply, "x-opencode-run-end", end)),
+        )
+        return response
+      }).pipe(Effect.scoped)
+
     const prompt = Effect.fn("SessionHttpApi.prompt")(function* (ctx: {
       params: { sessionID: SessionID }
       payload: typeof PromptPayload.Type
@@ -479,10 +501,10 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         Effect.gen(function* () {
           // 守卫必须与执行同属持久会话目录，否则会读到另一份InstanceState。
           yield* runState.assertNotReverting(ctx.params.sessionID)
-          return yield* promptSvc.prompt({
+          return yield* respond(ctx.params.sessionID, promptSvc.prompt({
             ...ctx.payload,
             sessionID: ctx.params.sessionID,
-          })
+          }))
         }).pipe(Effect.mapError(() => new HttpApiError.BadRequest({}))),
       )
       return HttpServerResponse.stream(Stream.make(JSON.stringify(message)).pipe(Stream.encodeText), {
@@ -529,7 +551,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         ctx.params.sessionID,
         Effect.gen(function* () {
           yield* runState.assertNotReverting(ctx.params.sessionID)
-          return yield* promptSvc.command({ ...ctx.payload, sessionID: ctx.params.sessionID })
+          return yield* respond(ctx.params.sessionID, promptSvc.command({ ...ctx.payload, sessionID: ctx.params.sessionID }))
         }).pipe(Effect.mapError(() => new HttpApiError.BadRequest({}))),
       )
     })

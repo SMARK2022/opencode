@@ -4,7 +4,8 @@ import { GlobalBus } from "@/bus/global"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Cause, Effect, Queue } from "effect"
 import * as Stream from "effect/Stream"
-import { HttpServerResponse } from "effect/unstable/http"
+import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { isRecord } from "@/util/record"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import * as Sse from "effect/unstable/encoding/Sse"
 import { EventApi } from "../groups/event"
@@ -37,8 +38,13 @@ function eventResponse(events: EventV2.Interface, clients: EventClients.Interfac
   return Effect.gen(function* () {
     const instance = yield* InstanceState.context
     const workspaceID = yield* InstanceState.workspaceID
+    const request = yield* HttpServerRequest.HttpServerRequest
+    const sessionID = request.headers["x-opencode-run-session"]
+    const connected = eventID()
     // 注册先于 server.connected，容量溢出会失败当前响应并触发客户端重连刷新。
     const input = yield* subscribeEvents(events, event =>
+      (sessionID && isRecord(event.data) && (event.data.sessionID === sessionID ||
+        (isRecord(event.data.metadata) && event.data.metadata.opencodeRun === connected))) ||
       event.location?.directory === instance.directory &&
       (event.location.workspaceID === undefined || event.location.workspaceID === workspaceID),
     )
@@ -80,7 +86,7 @@ function eventResponse(events: EventV2.Interface, clients: EventClients.Interfac
     yield* Effect.logInfo("event connected")
     return HttpServerResponse.stream(
       // /event 使用相同 body-scope 租约，不能因为未订阅 /global/event 被误判为空闲。
-      Stream.unwrap(Effect.as(clients.acquire, Stream.make({ id: eventID(), type: "server.connected", properties: {} }).pipe(
+      Stream.unwrap(Effect.as(clients.acquire, Stream.make({ id: connected, type: "server.connected", properties: {} }).pipe(
         Stream.concat(output.pipe(Stream.merge(heartbeat, { haltStrategy: "left" }))),
         Stream.map((event) => eventData(
           { id: event.id, type: event.type, properties: event.properties },

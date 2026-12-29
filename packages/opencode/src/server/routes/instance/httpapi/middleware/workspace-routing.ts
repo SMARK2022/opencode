@@ -2,6 +2,7 @@ import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import type { Target } from "@/control-plane/types"
 import { Workspace } from "@/control-plane/workspace"
 import { WorkspaceAdapterRuntime } from "@/control-plane/workspace-adapter-runtime"
+import { SessionID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { HttpApiProxy } from "./proxy"
 import * as Fence from "@/server/shared/fence"
@@ -219,7 +220,10 @@ function routeHttpApiWorkspace<E>(
 > {
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
-    const sessionID = getWorkspaceRouteSessionID(requestURL(request))
+    const url = requestURL(request)
+    const owner = request.headers["x-opencode-run-session"]
+    const linked = (url.pathname === "/event" || url.pathname.startsWith("/permission/")) && Schema.is(SessionID)(owner)
+    const sessionID = linked ? owner : getWorkspaceRouteSessionID(url)
     // 路由只根据持久化的工作区和目录分流，不能让每个会话请求先为用量统计扫描一遍历史。
     const session = sessionID
       ? yield* Session.Service.use((svc) => svc.get(sessionID, { request: false })).pipe(

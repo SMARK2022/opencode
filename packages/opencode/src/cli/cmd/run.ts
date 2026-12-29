@@ -664,6 +664,7 @@ export const RunCommand = effectCmd({
           process.exit(1)
         }
         const sessionID = sess.id
+        const target = { headers: { "x-opencode-run-session": sessionID } }
 
         function emit(type: string, data: Record<string, unknown>) {
           if (args.format === "json") {
@@ -680,20 +681,15 @@ export const RunCommand = effectCmd({
           return false
         }
 
-        // Consume one subscribed event stream for the active session and mirror it
-        // to stdout/UI. `client` is passed explicitly because attach mode may
-        // rebind the SDK to the session's directory after the subscription is
-        // created, and replies issued from inside the loop must use that client.
-        async function loop(client: OpencodeClient, events: Awaited<ReturnType<typeof sdk.event.subscribe>>) {
+        const stop = new AbortController()
+        const delivered = new Set<string>()
+        let end: string | null = null
+
+        async function loop(events: Awaited<ReturnType<typeof sdk.event.subscribe>>, runID: string) {
           const toggles = new Map<string, boolean>()
-          const sessions = new Set([sessionID])
           let error: string | undefined
 
           for await (const event of events.stream) {
-            if (event.type === "session.created" && event.properties.info.parentID) {
-              if (sessions.has(event.properties.info.parentID)) sessions.add(event.properties.info.id)
-            }
-
             if (
               event.type === "message.updated" &&
               event.properties.sessionID === sessionID &&
@@ -784,23 +780,21 @@ export const RunCommand = effectCmd({
               UI.error(err)
             }
 
-            if (
-              event.type === "session.status" &&
-              event.properties.sessionID === sessionID &&
-              event.properties.status.type === "idle"
-            ) {
-              break
+            if (event.type === "session.idle" && event.properties.sessionID === sessionID) {
+              if (event.id === end) return error
+              delivered.add(event.id)
             }
 
             if (event.type === "permission.asked") {
               const permission = event.properties
-              if (!sessions.has(permission.sessionID)) continue
+              if (permission.metadata.opencodeRun !== runID) continue
+              const options = { headers: { ...target.headers, "x-opencode-run": runID } }
 
               if (auto) {
                 await client.permission.reply({
                   requestID: permission.id,
                   reply: "once",
-                })
+                }, options)
               } else {
                 UI.println(
                   UI.Style.TEXT_WARNING_BOLD + "!",
@@ -810,10 +804,11 @@ export const RunCommand = effectCmd({
                 await client.permission.reply({
                   requestID: permission.id,
                   reply: "reject",
-                })
+                }, options)
               }
             }
           }
+          if (!stop.signal.aborted) throw new Error("Event stream disconnected")
           return error
         }
         const cwd = args.attach ? (directory ?? sess.directory ?? (await current(sdk))) : (directory ?? root)
@@ -824,14 +819,24 @@ export const RunCommand = effectCmd({
 
         await share(client, sessionID)
 
+        async function subscribe() {
+          const events = await client.event.subscribe({}, { ...target, signal: stop.signal, sseMaxRetryAttempts: 1 })
+          const connected = await events.stream.next()
+          if (connected.done) throw new Error("Event stream unavailable")
+          return { events, runID: connected.value.id }
+        }
+
         if (!interactive) {
-          const events = await client.event.subscribe()
-          const completed = loop(client, events).catch((e) => {
+          const { events, runID } = await subscribe()
+          const options = { headers: { "x-opencode-run": runID }, signal: stop.signal }
+          const completed = loop(events, runID).catch((e) => {
+            stop.abort()
             console.error(e)
             process.exitCode = 1
           })
-          async function finish() {
-            if (args.attach) return
+          async function finish(response: Response) {
+            end = response.headers.get("x-opencode-run-end")
+            if (!end || delivered.has(end)) stop.abort()
             const error = await completed
             if (error) process.exitCode = 1
           }
@@ -844,13 +849,14 @@ export const RunCommand = effectCmd({
               command: args.command,
               arguments: message,
               variant: args.variant,
-            })
+            }, options)
             if (result.error) {
+              stop.abort()
               if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
               process.exitCode = 1
               return
             }
-            await finish()
+            await finish(result.response)
             return
           }
 
@@ -861,13 +867,14 @@ export const RunCommand = effectCmd({
             model,
             variant: args.variant,
             parts: [...files, { type: "text", text: message }],
-          })
+          }, options)
           if (result.error) {
+            stop.abort()
             if (!emit("error", { error: result.error })) UI.error(formatRunError(result.error))
             process.exitCode = 1
             return
           }
-          await finish()
+          await finish(result.response)
           return
         }
 

@@ -7,6 +7,11 @@ import { describe, expect } from "bun:test"
 import { Effect } from "effect"
 import path from "node:path"
 import { reply } from "../../lib/llm-server"
+import { ServerLock } from "../../../src/cli/tui/server-lock"
+import { spawn } from "@opencode-ai/core/pty/pty.bun"
+import { createOpencodeClient } from "@opencode-ai/sdk/v2"
+import { Terminal } from "@xterm/headless"
+import { awaitWithTimeout, pollWithTimeout } from "../../lib/effect"
 import { cliIt } from "../../lib/cli-process"
 
 describe("opencode run (non-interactive subprocess)", () => {
@@ -31,6 +36,111 @@ describe("opencode run (non-interactive subprocess)", () => {
       }),
     60_000,
   )
+
+  cliIt.live(
+    "double Esc stops background bash and leaves its reminder after the cached conversation",
+    ({ home, llm, opencode }) =>
+      Effect.gen(function* () {
+        const server = yield* opencode.serve()
+        const sdk = createOpencodeClient({ baseUrl: server.url, directory: home })
+        const strict = { throwOnError: true } as const
+        const session = yield* Effect.promise(() => sdk.session.create({
+          title: "Pinned",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        }, strict))
+        const sessionID = session.data.id
+        const input = (text: string) => ({
+          sessionID, model: { providerID: "test", modelID: "test-model" }, parts: [{ type: "text" as const, text }],
+        })
+        yield* llm.tool("bash", {
+          command: 'bun -e "await Bun.sleep(60000)"', description: "Wait for interruption", background: true,
+        })
+        yield* llm.push(reply().text("Waiting for results").hang())
+        yield* Effect.promise(() => sdk.session.promptAsync(input("Start the command"), strict))
+        yield* awaitWithTimeout(llm.wait(2), "bash did not return", "15 seconds")
+        const prefix = (yield* llm.inputs).at(-1)?.messages
+        const history = yield* Effect.promise(() => sdk.session.messages({ sessionID }, strict))
+        const tool = history.data.flatMap(row => row.parts).find(part => part.type === "tool")
+        if (tool?.state.status !== "completed") throw new Error("Missing launch response")
+        const pid = tool.state.metadata.pid
+        const id = tool.state.metadata.shellID
+        if (typeof pid !== "number" || typeof id !== "string") throw new Error("Missing background shell")
+
+        const terminal = new Terminal({ cols: 140, rows: 34, allowProposedApi: true })
+        const tui = spawn(process.execPath, [
+          "run", "./src/index.ts", "attach", server.url, "--dir", home, "--session", sessionID,
+        ], {
+          name: "xterm-256color",
+          cwd: path.resolve(import.meta.dir, "../../.."),
+          cols: terminal.cols,
+          rows: terminal.rows,
+          env: {
+            ...process.env,
+            OPENCODE_TEST_HOME: home,
+            OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+            OPENCODE_PURE: "1",
+            OPENCODE_DISABLE_AUTOUPDATE: "1",
+            OPENCODE_DISABLE_MODELS_FETCH: "1",
+          },
+        })
+        const output = tui.onData((data) => terminal.write(data))
+        terminal.onData((data) => tui.write(data))
+        yield* Effect.addFinalizer(() => Effect.sync(() => {
+          output.dispose()
+          terminal.dispose()
+          tui.kill()
+        }))
+        const wait = (text: string) => pollWithTimeout(Effect.sync(() => {
+          const view = terminal.buffer.active
+          for (let i = 0; i < terminal.rows; i++) {
+            const row = view.getLine(view.viewportY + i)
+            if (row?.translateToString().includes(text)) return true
+          }
+          return undefined
+        }), `TUI did not show ${text}`, "15 seconds")
+        yield* wait("esc interrupt")
+        tui.write("\x1b")
+        yield* wait("again to interrupt")
+        tui.write("\x1b")
+        yield* wait("interrupted")
+        yield* pollWithTimeout(Effect.sync(() => ServerLock.alive(pid) ? undefined : true), "background shell did not stop")
+
+        yield* llm.text("Finished")
+        yield* Effect.promise(() => sdk.session.prompt(input("What happened?"), strict))
+        const next = (yield* llm.inputs).at(-1)?.messages
+        if (!Array.isArray(next) || !Array.isArray(prefix)) throw new Error("Missing model messages")
+        expect(next.slice(0, prefix.length)).toEqual(prefix)
+        expect(next.slice(-2)).toMatchObject([
+          { role: "user", content: expect.stringContaining(
+            `<system-reminder>\n<background-result kind="shell" id="${id}" state="cancelled"`,
+          ) },
+          { role: "user", content: "What happened?" },
+        ])
+      }),
+    60_000,
+  )
+
+  for (const attach of [false, true]) {
+    cliIt.live(
+      `waits for background bash and streams the reply it wakes (${attach ? "attach" : "local"})`,
+      ({ llm, opencode }) =>
+        Effect.gen(function* () {
+          const remote = attach ? yield* opencode.serve() : undefined
+          yield* llm.tool("bash", {
+            command: 'bun -e "await Bun.sleep(1500); console.log(37 * 13)"',
+            description: "Compute in the background", background: true,
+          })
+          yield* llm.text("Started")
+          yield* llm.textMatch(hit => JSON.stringify(hit.body.messages).includes("\\n481\\n"), "Training finished.")
+          const result = yield* opencode.run("Train", {
+            extraArgs: ["--dangerously-skip-permissions", ...(remote ? ["--attach", remote.url] : [])],
+          })
+          opencode.expectExit(result, 0)
+          expect(result.stdout).toContain("Training finished.")
+        }),
+      60_000,
+    )
+  }
 
   // Happy path: prompt completes, output reaches stdout, process exits 0.
   // If this fails, all the others likely will too — debug here first.
