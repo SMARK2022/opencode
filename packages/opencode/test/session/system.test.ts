@@ -413,10 +413,16 @@ describe("session.system", () => {
     yield* setTime(Date.parse("2026-12-01T00:00:00Z"))
     const sessionID = SessionID.make("ses_astra_clock")
     yield* seedContextSession(sessionID, "/context")
-    yield* prepareContext(sessionID, "git")
+    const sent = yield* prepareContext(sessionID, "git")
+    const frame = { sent, next: sent }
     const turn = contextHistory.messageIDs[0]
-    const advance = SessionContextEpoch.advanceAstra({
-      sessionID, turn, model: "openai/astra", anchor: turn, root: true, active: true, effort: "disabled", freeze: true,
+    const advance = Effect.gen(function* () {
+      const updates = yield* SessionContextEpoch.advanceAstra(frame, {
+        sessionID, turn, model: "openai/astra", anchor: turn,
+        root: true, active: true, effort: "disabled", freeze: true,
+      })
+      yield* SessionContextEpoch.commit(sessionID, frame)
+      return updates
     })
     const initial = yield* advance
     expect(initial.map(u => u.message.text).join("\n")).toContain("The task deadline is 2026-12-02 00:00:00 UTC.")
@@ -427,7 +433,8 @@ describe("session.system", () => {
     yield* adjust(43_199_000)
     expect((yield* advance).at(-2)?.message.text).toContain("2026-12-02 12:00:00 UTC. This replaces")
     yield* adjust(5000)
-    yield* SessionContextEpoch.prepare({ sessionID, now: yield* DateTime.nowAsDate, captureGit: Effect.succeed("git"),
+    frame.sent = yield* SessionContextEpoch.prepare({
+      sessionID, now: yield* DateTime.nowAsDate, captureGit: Effect.succeed("git"),
       history: { ...contextHistory, boundary: "compacted", astra: "openai/astra" } })
     expect((yield* advance).at(-2)?.message.text).toEndWith("The task deadline is 2026-12-02 12:00:00 UTC.")
   }))

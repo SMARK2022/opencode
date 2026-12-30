@@ -286,6 +286,26 @@ describe("Instruction.system", () => {
         expect(rules).toHaveLength(2)
         expect(rules[0]).toBe(`Instructions from: ${path.join(globalTmp, "AGENTS.md")}\n# Global Instructions`)
         expect(rules[1]).toBe(`Instructions from: ${path.join(projectTmp, "AGENTS.md")}\n# Project Instructions`)
+
+        yield* writeFiles(globalTmp, {
+          "AGENTS.md": "changed global",
+        })
+        yield* writeFiles(projectTmp, {
+          "AGENTS.md": "changed project",
+        })
+        expect(yield* svc.system()).toEqual(rules)
+
+        const other = yield* tmpWithFiles({
+          "AGENTS.md": "other project",
+        })
+        const elsewhere = yield* svc.system().pipe(provideInstance(other))
+        expect(elsewhere[1]).toEndWith("other project")
+
+        const instances = yield* InstanceStore.Service
+        yield* instances.reload({ directory: projectTmp })
+        const reloaded = yield* svc.system().pipe(provideInstance(projectTmp))
+        expect(reloaded[0]).toEndWith("changed global")
+        expect(reloaded[1]).toEndWith("changed project")
       }).pipe(provideInstance(projectTmp), provideInstruction({ home: globalTmp, config: globalTmp }))
     }),
   )

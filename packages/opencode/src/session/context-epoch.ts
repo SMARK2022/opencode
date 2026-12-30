@@ -19,6 +19,7 @@ export const Update = Schema.Struct({
   after_message_id: MessageID,
   message: SystemMessage,
   astra: Schema.optional(Control),
+  pressure: Schema.optional(Schema.Struct({ model: Schema.String, visible: Schema.Boolean })),
   lifetime: Schema.optional(Schema.Literal("message")),
 })
 export type Update = typeof Update.Type
@@ -151,7 +152,7 @@ const write = (tx: Pick<Database.Interface["sync"], "update">, sessionID: Sessio
   tx.update(SessionTable).set({ context_epoch: value, time_updated: sql`${SessionTable.time_updated}` })
     .where(eq(SessionTable.id, sessionID)).run()
 
-const PERSISTENT_INSTRUCTIONS = `<persistent_mode>
+export const PERSISTENT_INSTRUCTIONS = `<persistent_mode>
 Persistent mode is active until a later update disables it. Follow the user's goals through to a verified result. Respect explicit time limits, scope, pauses and stop requests.
 Before finishing, consider what you would do if the user said "keep going". If another in-scope step would materially improve or verify the result, do it now. Try another approach when blocked. Share progress on long tasks. Finish when the goal is met or you need the user's help; do not invent busywork.
 </persistent_mode>`
@@ -180,14 +181,27 @@ type AstraInput = {
 type AstraState = typeof Astra.Type
 type Budget = NonNullable<AstraState["budget"]>
 
-export const advanceAstra = Effect.fn("SessionContextEpoch.advanceAstra")(function* (input: AstraInput) {
+export const commit = Effect.fn("SessionContextEpoch.commit")(function* (id: SessionID, frame: { sent: Stored; next: Stored }) {
+  if (frame.sent === frame.next) return
   const database = yield* Database.Service
-  const now = yield* Clock.currentTimeMillis
-  return yield* Database.withSync(database, db => db.transaction(tx => {
-    const stored = readEpoch(tx, input.sessionID)
-    if (!stored) throw new Error(`Context epoch not initialized: ${input.sessionID}`)
+  yield* Database.withSync(database, db => db.transaction(tx => {
+    const stored = readEpoch(tx, id)
+    if (!stored) throw new Error(`Context epoch not initialized: ${id}`)
+    write(tx, id, { ...frame.next, updates: [...frame.next.updates, ...stored.updates.slice(frame.sent.updates.length)] })
+  }, { behavior: "immediate" }))
+  frame.sent = frame.next
+})
+
+export const advanceAstra = Effect.fn("SessionContextEpoch.advanceAstra")(
+  function* (frame: { sent: Stored; next: Stored }, input: AstraInput) {
+    const now = yield* Clock.currentTimeMillis
+    const stored = frame.sent
     const previous = stored.astra
     const updates = input.freeze ? [...stored.updates] : stored.updates.flatMap(withoutEffort)
+    if (!input.freeze && previous?.freeze) {
+      frame.next = { ...stored, updates: [...updates], astra: { ...previous, freeze: false, effort: undefined } }
+      yield* commit(input.sessionID, frame)
+    }
     const budget = advanceBudget(input, previous, now)
     const messages = [...modeMessages(input.active, previous), ...budgetMessages(previous, budget, now)]
     const control = effortChange(input, previous, updates)
@@ -197,27 +211,48 @@ export const advanceAstra = Effect.fn("SessionContextEpoch.advanceAstra")(functi
         message: { id: MessageID.ascending(), type: "system", time: { created: now }, text },
         astra: index === 0 ? control ?? {} : {},
       })))
-    if (changedAstra(previous, input, messages.length)) {
-      write(tx, input.sessionID, { ...stored, updates, astra: {
+    frame.next = changedAstra(previous, input, messages.length)
+      ? { ...stored, updates, astra: {
         model: input.model, active: input.active, effort: input.effort, freeze: input.freeze,
         budget,
-      } })
-    }
+      } }
+      : frame.sent
     return updates
-  }, { behavior: "immediate" }))
-})
+  },
+)
 
-function withoutEffort(update: Update): Update[] {
+export function pressure(epoch: Stored, model: string, anchor: MessageID, high?: boolean): Stored {
+  const prior = epoch.updates.find(u => u.pressure?.model === model)
+  const { pressure: { visible = false } = {}, ...previous } = prior ?? {}
+  if (high === undefined || visible === high) return epoch
+  const update: Update = {
+    after_message_id: anchor,
+    message: {
+      id: MessageID.ascending(), type: "system", time: { created: Date.now() },
+      text: "Context is approaching the model's limit; keep new reads and searches focused while preserving all details needed to finish the task.",
+    },
+    ...previous, pressure: { model, visible: high },
+  }
+  return { ...epoch, updates: prior ? epoch.updates.with(epoch.updates.indexOf(prior), update) : [...epoch.updates, update] }
+}
+
+export function forModel(epoch: Stored, model: string) {
+  return epoch.updates.filter(u => u.pressure ? u.pressure.visible && u.pressure.model === model
+    : !u.astra || epoch.astra?.model === model)
+}
+
+export function withoutEffort(update: Update): Update[] {
   if (!update.astra?.effort) return [update]
   return update.message.text ? [{ ...update, astra: {} }] : []
 }
+
+export const exit = "Persistent mode is off; its time budget and deadline no longer apply."
 
 function modeMessages(active: boolean, previous: AstraState | undefined) {
   if (active && !previous?.active) return [PERSISTENT_INSTRUCTIONS]
   if (active || !previous?.active) return []
   return [
-    'The context under "openai.persistent-mode" no longer applies. Disregard it.',
-    ...(previous.budget ? ["The previous reasoning budget and deadline no longer apply."] : []),
+    exit,
   ]
 }
 

@@ -1272,6 +1272,9 @@ const layer = Layer.effect(
                 ctx.needsCompaction = !ctx.requiredHandoff
                 yield* Effect.die(preflightCompaction)
               }
+              if (streamInput.onRequestPrepared) {
+                yield* streamInput.onRequestPrepared(body)
+              }
               yield* publishAssistant(ctx.assistantMessage, events)
             }) })
 

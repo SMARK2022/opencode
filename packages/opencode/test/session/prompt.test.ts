@@ -956,13 +956,46 @@ it.instance("Astra Persistent sends a deadline, retires it and freezes the first
     expect(first.input).toContainEqual({ role: "developer", content: expect.stringContaining("<persistent_mode>") })
     expect(JSON.stringify(first.input)).toMatch(/The task deadline is .*? UTC\..*<current_time_reminder>/)
     expect(second.reasoning).toMatchObject({ effort: "disabled" })
-    expect(second.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } })
-    expect(JSON.stringify(second.input)).toContain("The previous reasoning budget and deadline no longer apply.")
+    const prefix = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(first.input)
+    const switched = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(second.input)
+    expect(switched.slice(0, prefix.length)).toEqual([...prefix])
+    expect(switched.slice(-2)).toEqual([
+      { type: "configuration_update", reasoning: { effort: "high" } },
+      { role: "developer", content: "Persistent mode is off; its time budget and deadline no longer apply." },
+    ])
     expect(third.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "disabled" } })
   }),
 )
 
-it.instance("Astra compression keeps Persistent on the task, never on the summary", () =>
+it.instance("Astra preflight leaves Persistent pending until the first working request", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(astraConfig)
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* sessions.create({ title: "preflight" })
+    const gate = yield* Deferred.make<void>()
+    yield* llm.hold("summary", deferredAsPromise(gate))
+    yield* llm.text("done")
+    const work = yield* prompt.prompt({
+      sessionID: chat.id, model: astra, variant: "persistent",
+      parts: [{ type: "text", text: "x".repeat(500_000) }],
+    }).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    const messages = yield* sessions.messages({ sessionID: chat.id })
+    const pending = yield* SessionContextEpoch.prepare({
+      sessionID: chat.id, now: yield* DateTime.nowAsDate, captureGit: Effect.succeed(""),
+      history: { boundary: "null", messageIDs: messages.map(m => m.info.id) },
+    })
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.join(work)
+    const [summary, first] = yield* llm.inputs
+    expect(JSON.stringify(summary.input).includes("## Objective")).toBe(true)
+    expect(pending.updates).toHaveLength(0)
+    expect(JSON.stringify(first.input).match(/<persistent_mode>/g)).toHaveLength(1)
+  }),
+)
+
+it.instance("Astra compression preserves the working model and Persistent selection", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(astraConfig)
     const sessions = yield* Session.Service
@@ -980,12 +1013,26 @@ it.instance("Astra compression keeps Persistent on the task, never on the summar
     const [first, summary, resumed] = yield* llm.inputs
     expect([first, summary, resumed].map(body => body?.reasoning)).toMatchObject([
       { effort: "disabled" },
-      { effort: "xhigh" },
+      { effort: "disabled" },
       { effort: "disabled" },
     ])
     const deadline = JSON.stringify(first.input).match(/The task deadline is [\d :-]+ UTC/)
+    const prefix = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(first.input)
+    const branch = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(summary.input)
+    expect(branch.slice(0, prefix.length)).toEqual([...prefix])
+    expect(branch.slice(-3, -1)).toEqual([
+      { type: "configuration_update", reasoning: { effort: "disabled" } },
+      { role: "developer", content: expect.stringContaining("<persistent_mode>") },
+    ])
+    expect(JSON.stringify(branch.at(-1))).toContain("## Objective")
+    expect(JSON.stringify(resumed.input)).not.toContain("Persistent mode is off")
     expect(deadline).not.toBeNull()
     expect(JSON.stringify(resumed.input)).toContain(deadline?.[0] ?? "missing deadline")
+    yield* llm.text("manual summary")
+    yield* prompt.compact({ sessionID: chat.id, agent: "build", model: astra })
+    const manual = (yield* llm.inputs).at(-1)
+    expect(manual?.model).toBe(first.model)
+    expect(manual?.reasoning).toMatchObject({ effort: "disabled" })
   }),
 )
 
@@ -1032,6 +1079,25 @@ it.instance("Astra slash subtask does not reinterpret a parent's ordinary varian
     })
     const [request] = yield* llm.inputs
     expect(request.reasoning).toMatchObject({ effort: "xhigh" })
+  }),
+)
+
+it.instance("Astra Goal continuation uses the last submitted model, variant and system", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(url => ({ ...astraConfig(url), goal_max_turns: 1 }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const goals = yield* SessionGoal.Service
+    const chat = yield* sessions.create({ title: "ordinary goal" })
+    yield* goals.set(chat.id, { objective: "finish" })
+    yield* llm.push(reply().text("start").stop(), reply().text("next").stop(), reply().text("ok").stop())
+    const input = { sessionID: chat.id, model: astra, variant: "high", parts: [{ type: "text" as const, text: "go" }] }
+    yield* prompt.prompt({ ...input, system: "Keep this instruction" })
+    yield* prompt.prompt(input)
+    const [, next, fresh] = yield* llm.inputs
+    expect(next).toMatchObject({ model: "gpt-6.3-astra", reasoning: { effort: "high" } })
+    expect(JSON.stringify(next.input)).toContain("Keep this instruction")
+    expect(JSON.stringify(fresh.input)).not.toContain("Keep this instruction")
   }),
 )
 
@@ -1095,6 +1161,11 @@ for (const variant of ["persistent", "high"]) {
       yield* prompt.prompt({ ...input, noReply: true, variant, parts: [{ type: "text", text: "switch-now" }] })
       yield* Deferred.succeed(gate, undefined)
       yield* Fiber.join(first)
+      const summary = (yield* llm.inputs).find(body => JSON.stringify(body.input).includes("## Objective"))
+      const branch = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(summary?.input)
+      expect(summary?.reasoning).toMatchObject({ effort: variant === "persistent" ? "high" : "disabled" })
+      expect(JSON.stringify(branch.at(-3))).toContain(`"effort":"${variant === "persistent" ? "disabled" : "high"}"`)
+      expect(JSON.stringify(branch.at(-2))).toContain(variant === "persistent" ? "<persistent_mode>" : "Persistent mode is off")
       const next = (yield* llm.inputs).at(-1)
       expect(next?.reasoning).toMatchObject({ effort: variant === "persistent" ? "disabled" : "high" })
       expect(JSON.stringify(next?.input)).toContain("switch-now")
@@ -1102,7 +1173,7 @@ for (const variant of ["persistent", "high"]) {
   )
 }
 
-it.instance("Astra decide ends an oversized required handoff when only the summary model can fit it", () =>
+it.instance("Astra decide keeps the working model during a required handoff", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(url => {
       const base = astraConfig(url)
@@ -1122,7 +1193,8 @@ it.instance("Astra decide ends an oversized required handoff when only the summa
     yield* llm.text("lost the original")
     const result = yield* prompt.prompt({ sessionID: chat.id, model: astra, variant: "persistent", agent: "decide",
       parts: [{ type: "text", text: "a".repeat(70000) }] })
-    expect(result.info.role === "assistant" && result.info.error?.name).toBe("ContextOverflowError")
+    expect(result.info).toMatchObject({ role: "assistant", modelID: "astra", variant: "persistent" })
+    expect((yield* llm.inputs).map(body => body.model)).toEqual(["gpt-6.3-astra", "gpt-6.3-astra"])
   }),
 )
 
@@ -1205,14 +1277,19 @@ it.instance("Astra consecutive overflows retain the replay and the newer choice 
     const work = yield* prompt.prompt({ ...input, variant: "high", parts: [{ type: "text", text: "keep-original" }] })
       .pipe(Effect.forkChild)
     yield* llm.wait(3)
-    yield* prompt.prompt({ ...input, variant: "persistent", noReply: true, parts: [{ type: "text", text: "change-effort" }] })
+    const system = "Retain the choice made while summarizing."
+    yield* prompt.prompt({
+      ...input, variant: "persistent", system, noReply: true,
+      parts: [{ type: "text", text: "change-effort" }],
+    })
     yield* Deferred.succeed(gate, undefined)
     yield* Fiber.join(work)
-    yield* prompt.prompt({ ...input, variant: "high", parts: [{ type: "text", text: "switch-back" }] })
+    yield* prompt.prompt({ ...input, system, variant: "high", parts: [{ type: "text", text: "switch-back" }] })
     const hits = yield* llm.inputs
     for (const request of [hits[4], hits[6]]) {
       expect(request?.reasoning).toMatchObject({ effort: "disabled" })
       expect(JSON.stringify(request?.input)).toContain("keep-original")
+      expect(JSON.stringify(request?.input).includes(system)).toBe(true)
     }
     const prefix = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(hits[6].input)
     expect(Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(hits[7].input).slice(0, prefix.length)).toEqual([...prefix])
@@ -1255,6 +1332,46 @@ const contextTurn = (sessionID: SessionID, text: string) => Effect.gen(function*
   yield* llm.text(`reply ${text}`)
   return yield* prompt.prompt({ sessionID, agent: "build", parts: [{ type: "text", text }] })
 })
+
+it.instance("85% reminders stay with each model's first high-water message until compaction", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(url => ({
+      ...astraConfig(url), compaction: { reserved: 10_000, tail_turns: 0 },
+    }))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* sessions.create({ title: "window" })
+    const send = (model: typeof astra, text: string, input: number) => Effect.gen(function* () {
+      yield* llm.push(reply().text("ok").usage({ input, output: 10 }).stop())
+      yield* prompt.prompt({
+        sessionID: chat.id, agent: "build", model,
+        parts: [{ type: "text", text }],
+      })
+    })
+    yield* send(astra, "A-start", 76_500)
+    yield* send(astra, "A-anchor", 80_000)
+    yield* send(astra, "A-repeat", 76_499)
+    yield* send(astra, "A-low", 80_000)
+    yield* send(astra, "A-again", 80_000)
+    yield* send(ref, "B-start", 80_000)
+    yield* send(ref, "B-anchor", 80_000)
+    yield* send(astra, "A-return", 80_000)
+    yield* send(ref, "B-return", 80_000)
+    yield* llm.text("summary")
+    yield* prompt.compact({ sessionID: chat.id, agent: "build", model: ref })
+    yield* send(ref, "next window", 10)
+    const anchors = (yield* llm.inputs).map(body => {
+      const rows = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(body.input ?? body.messages)
+      const texts = rows.map(row => JSON.stringify(row))
+      return texts.flatMap((text, index) => text.includes("Context is approaching")
+        ? [texts[index - 1].match(/[AB]-anchor/)?.[0]] : [])
+    })
+    expect(anchors).toEqual([
+      [], ["A-anchor"], ["A-anchor"], [], ["A-anchor"],
+      [], ["B-anchor"], ["A-anchor"], ["B-anchor"], ["B-anchor"], [],
+    ])
+  }),
+)
 
 it.instance("session context: real requests freeze Git and replay a persisted date exactly once", () => Effect.gen(function* () {
   const { dir, llm } = yield* useServerConfig(providerCfg)
@@ -6531,6 +6648,7 @@ it.instance(
       const chat = yield* sessions.create({ title: "resume interrupted work" })
       yield* goals.set(chat.id, { objective: "finish the interrupted objective" })
       const original = yield* user(chat.id, "start")
+      yield* sessions.updateMessage({ ...original, model: { ...original.model, variant: "high" }, system: "Resume with this" })
       // 通过真实取消路径留下 interrupted assistant；不直接伪造 error/finish 字段。
       // 不使用固定延迟：收到请求后 runner 已启动，此时 cancel 才能证明中断的是实际执行。
       yield* llm.push(reply().hang().item())
@@ -6550,6 +6668,9 @@ it.instance(
       // turn/max 快照必须与本次恢复使用的预算同源，否则 TUI 与 Goal 确认身份会分离。
       expect(parts[0]?.metadata).toMatchObject({ goal_continuation: true, goal_continuation_mode: "continue", goal_continuation_turn: 1, goal_continuation_max_turns: 1 })
       expect(JSON.stringify((yield* llm.inputs)[1]?.messages)).toContain("<objective>finish the interrupted objective</objective>")
+      const next = messages.find(m => m.info.id === parts[0]?.messageID)
+      expect(next?.info).toMatchObject({ model: { ...ref, variant: "high" }, system: "Resume with this" })
+      expect(JSON.stringify((yield* llm.inputs)[1]?.messages)).toContain("Resume with this")
     }),
   { git: false },
   30_000,

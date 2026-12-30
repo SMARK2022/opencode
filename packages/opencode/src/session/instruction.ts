@@ -76,11 +76,10 @@ const layer: Layer.Layer<
       ),
     )
 
-    const relative = Effect.fnUntraced(function* (instruction: string) {
+    const relative = Effect.fnUntraced(function* (instruction: string, find: typeof fs.findUp = fs.globUp) {
       const ctx = yield* InstanceState.context
       if (!Flag.OPENCODE_DISABLE_PROJECT_CONFIG) {
-        return yield* fs
-          .globUp(instruction, ctx.directory, ctx.worktree)
+        return yield* find(instruction, ctx.directory, ctx.worktree)
           .pipe(Effect.catch(() => Effect.succeed([] as string[])))
       }
       return yield* fs
@@ -107,9 +106,7 @@ const layer: Layer.Layer<
       s.claims.delete(messageID)
     })
 
-    const systemPaths = Effect.fn("Instruction.systemPaths")(function* () {
-      const config = yield* cfg.get()
-      const ctx = yield* InstanceState.context
+    const rules = yield* InstanceState.make(Effect.fnUntraced(function* () {
       const paths = new Set<string>()
 
       for (const file of globalFiles) {
@@ -122,9 +119,7 @@ const layer: Layer.Layer<
       // The first project-level match wins so we don't stack AGENTS.md/CLAUDE.md from every ancestor.
       if (!Flag.OPENCODE_DISABLE_PROJECT_CONFIG) {
         for (const file of instructionFiles) {
-          const matches = yield* fs
-            .findUp(file, ctx.directory, ctx.worktree)
-            .pipe(Effect.catch(() => Effect.succeed([])))
+          const matches = yield* relative(file, fs.findUp)
           if (matches.length > 0) {
             matches.forEach((item) => paths.add(path.resolve(item)))
             break
@@ -132,6 +127,12 @@ const layer: Layer.Layer<
         }
       }
 
+      return new Map(yield* Effect.forEach(paths, file => read(file).pipe(Effect.map(text => [file, text] as const)), { concurrency: 8 }))
+    }))
+
+    const systemPaths = Effect.fn("Instruction.systemPaths")(function* () {
+      const config = yield* cfg.get()
+      const paths = new Set((yield* InstanceState.get(rules)).keys())
       if (config.instructions) {
         for (const raw of config.instructions) {
           if (raw.startsWith("https://") || raw.startsWith("http://")) continue
@@ -159,7 +160,10 @@ const layer: Layer.Layer<
         (item) => item.startsWith("https://") || item.startsWith("http://"),
       )
 
-      const files = yield* Effect.forEach(Array.from(paths), read, { concurrency: 8 })
+      const cached = yield* InstanceState.get(rules)
+      const files = yield* Effect.forEach(paths, file => Effect.gen(function* () {
+        return cached.get(file) ?? (yield* read(file))
+      }), { concurrency: 8 })
       const remote = yield* Effect.forEach(urls, fetch, { concurrency: 4 })
 
       return [

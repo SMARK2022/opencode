@@ -5,7 +5,6 @@ import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { Session } from "./session"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
-import { ProviderTransform } from "@/provider/transform"
 import { MessageV2 } from "./message-v2"
 // #194：改用 TokenEstimate 统一上传估算
 import { TokenEstimate } from "@/token/estimate"
@@ -211,7 +210,7 @@ export type Prepare = (input: {
   model: Provider.Model
   processor: SessionProcessor.Handle
 }) => Effect.Effect<
-  Pick<LLM.StreamInput, "user" | "agent" | "permission" | "system" | "tools" | "messages">
+  Pick<LLM.StreamInput, "user" | "agent" | "permission" | "system" | "tools" | "messages" | "astra">
 >
 
 export interface Interface {
@@ -427,10 +426,8 @@ const layer = Layer.effect(
       const replay = window.replay
 
       const agent = yield* agents.get("compaction")
-      const model = agent.model
-        ? yield* provider.getModel(agent.model.providerID, agent.model.modelID).pipe(Effect.orDie)
-        : yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
-      const variant = ProviderTransform.inheritedVariant(model, userMessage.model.variant)
+      const model = yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
+      const variant = userMessage.model.variant
       const cfg = yield* config.get()
 
       const requestUsage = Option.getOrUndefined(yield* Effect.serviceOption(SessionRequestUsage.Service))
@@ -520,25 +517,28 @@ const layer = Layer.effect(
         ...visibleHistory.slice(selected.head.length),
         ...source.slice(messages.length),
       ].map(message => message.info.id)
+      const task = (cut: MessageID[]) => ({
+        role: "user" as const,
+        content: [agent.prompt, content,
+          cut.length ? "" : retainedTailNote(tail.length),
+        ].filter(Boolean).join("\n\n"),
+      })
       const attempt = (cut: MessageID[]) => input.prepare({
         user: { ...userMessage, model: { ...userMessage.model, variant } },
         model,
         processor,
         messages: MessageV2.filterCompacted(source),
         tail: cut,
-      }).pipe(Effect.flatMap(prepared => processor.process({
+      }).pipe(Effect.flatMap(({ astra, ...prepared }) => processor.process({
         history: input.messages,
         ...prepared,
         sessionID: input.sessionID,
-        messages: [
-          ...prepared.messages,
-          {
-            role: "user",
-            content: [agent.prompt, content,
-              cut.length ? "" : retainedTailNote(tail.length),
-            ].filter(Boolean).join("\n\n"),
-          },
-        ],
+        astra: astra && (selection => astra(selection).pipe(
+          Effect.map(result => ({
+            ...result, messages: [...result.messages, task(cut)],
+          })),
+        )),
+        messages: [...prepared.messages, task(cut)],
         model,
       })))
       let result = yield* attempt([])
@@ -721,7 +721,7 @@ const layer = Layer.effect(
         time: { created: input.created ?? Date.now() },
         // [local-smark] Compaction marker 是 technical Message，只继承最近 canonical turn；
         // 它自身不能成为新的 Goal turn。空 Session 没有 source 时保持字段缺省。
-        ...(source?.info.role === "user" ? { goalTurnID: source.info.goalTurnID ?? source.info.id } : {}),
+        ...(source?.info.role === "user" ? { model: input.auto ? source.info.model : input.model, goalTurnID: source.info.goalTurnID ?? source.info.id } : {}),
       }
       const part: SessionV1.CompactionPart = {
         id: PartID.ascending(),

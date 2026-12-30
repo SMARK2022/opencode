@@ -41,6 +41,7 @@ export interface EnvironmentInput {
 export interface EnvironmentResult {
   readonly system: string[]
   readonly updates: readonly SessionContextEpoch.Update[]
+  readonly epoch: SessionContextEpoch.Stored
 }
 
 export interface Interface {
@@ -184,7 +185,7 @@ const layer = Layer.effect(
           SystemContextBuiltIns.ACTION_GUIDANCE,
           SystemContextBuiltIns.OUTPUT_GUIDANCE,
           environment,
-        ].filter((part): part is string => part !== undefined), updates: epoch.updates }
+        ].filter((part): part is string => part !== undefined), updates: epoch.updates, epoch }
       }),
 
       skills: Effect.fn("SystemPrompt.skills")(function* (agent: Agent.Info) {
