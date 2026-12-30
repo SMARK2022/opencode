@@ -2449,6 +2449,10 @@ export type MoveSessionDestination = {
 
 export type SessionMessageInputBreakdown = {
   encrypted?: number
+  encryptedFit?: {
+    chars: number
+    floor: number
+  }
   system: number
   instructions: number
   skills: number

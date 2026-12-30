@@ -25734,6 +25734,21 @@
             "type": "integer",
             "minimum": 0
           },
+          "encryptedFit": {
+            "type": "object",
+            "properties": {
+              "chars": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "floor": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["chars", "floor"],
+            "additionalProperties": false
+          },
           "system": {
             "type": "integer",
             "minimum": 0

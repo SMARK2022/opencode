@@ -68,19 +68,20 @@ test("calibrates input density with thresholds, cache-inclusive samples and a sh
 test("confirmed text and encrypted densities estimate encrypted reasoning without inflating ordinary text", () => {
   const breakdown = (encrypted: number): SessionMessage.InputBreakdown => ({
     system: 0, instructions: 0, skills: 0, tools: 0, encrypted,
+    encryptedFit: { chars: encrypted - 4096, floor: 0 },
     messages: { userText: 0, assistantText: 0, reasoning: encrypted, toolInput: 0, toolOutput: 0, attachments: 0, total: encrypted },
   })
   // 两个确认点独立给定 /4 明文和 /16 密文，改变组成后仍应得到约50万输入。
   const history = [
-    { bodyChars: 1_000_000, input: 212_500, inputBreakdown: breakdown(200_000) },
-    { bodyChars: 1_000_000, input: 100_000, inputBreakdown: breakdown(800_000) },
+    { bodyChars: 1_000_000, input: 212_244, inputBreakdown: breakdown(200_000) },
+    { bodyChars: 1_000_000, input: 99_744, inputBreakdown: breakdown(800_000) },
   ]
   const result = Token.estimateRequest({
     instructions: "t".repeat(1_600_000),
     input: [{ type: "reasoning", encrypted_content: "r".repeat(1_600_000) }],
   }, history, [])
-  expect(result.input).toBeGreaterThanOrEqual(500_000)
-  expect(result.input).toBeLessThan(500_100)
+  expect(result.input).toBeGreaterThanOrEqual(499_744)
+  expect(result.input).toBeLessThan(499_844)
   expect(result.charsPerToken).toBe(4)
   expect(result.charsPerToken).toBe(Token.charsPerTokenFromHistory(history))
   // 共线的混合样本不能把密文的高密度泄漏给后续纯文本请求。
@@ -89,10 +90,6 @@ test("confirmed text and encrypted densities estimate encrypted reasoning withou
   ], [])
   expect(plain.charsPerToken).toBe(4)
   expect(plain.input).toBe(1_250_005)
-  const previous = { bodyChars: 176000, input: 33600, inputBreakdown: breakdown(16000) }
-  const growing = { instructions: "", input: [{ type: "reasoning", encrypted_content: "x".repeat(32000) }] }
-  growing.instructions = "t".repeat(196000 - JSON.stringify(growing).length)
-  expect(Token.estimateRequest(growing, [previous], [], undefined, previous).input).toBe(35600)
   // 字段增量的独立期望同时覆盖准备前 metadata、SDK options 和 Responses。
   for (const metadata of ["providerMetadata", "providerOptions"])
   for (const provider of ["openai", "copilot", "azure"]) {
@@ -105,13 +102,14 @@ test("confirmed text and encrypted densities estimate encrypted reasoning withou
     const base = estimate("", "")
     const cipher = estimate("", "x".repeat(16000))
     expect(estimate("x".repeat(16000), "").input - base.input).toBe(4000)
-    expect(cipher.input - base.input).toBe(1000)
+    expect(cipher.input - base.input).toBe(744)
     expect(cipher.inputBreakdown?.encrypted).toBe(16000)
   }
   const responses = { input: [{ type: "reasoning",
     summary: [{ type: "summary_text", text: "a".repeat(16000) }],
     encrypted_content: "b".repeat(16000) }] }
-  expect(Token.estimateRequest(responses, [], []).input).toBeGreaterThan(5000)
+  expect(Token.estimateRequest(responses, [], []).input).toBeGreaterThan(4744)
+  expect(Token.estimateRequest(responses, [], []).input).toBeLessThan(4800)
   const tool = { messages: [{ role: "assistant", content: [{
     type: "tool-call", input: { encrypted_content: "a".repeat(16000) },
   }] }] }
@@ -124,18 +122,48 @@ test("confirmed text and encrypted densities estimate encrypted reasoning withou
       inputEstimate: { input, bodyChars: 1000000, confirmed: true,
         inputBreakdown: breakdown(encrypted) },
     })
-  const prior = [assistant(800000, 130000), assistant(200000, 220000)]
+  const prior = [assistant(800000, 129590), assistant(200000, 219590)]
   const estimate = (messages: SessionMessage.Message[]) => Token.estimateRequest(
     { input: [{ type: "reasoning", encrypted_content: "x".repeat(16000) }] },
     Token.inputHistory(messages, { provider: "p", id: "gpt-6.2" }), [],
   )
-  expect(estimate(prior).input).toBe(1614)
+  expect(estimate(prior).input).toBe(1204)
   expect(estimate([]).charsPerToken).toBe(4.5)
   const checkpoint = Schema.decodeUnknownSync(SessionMessage.Compaction)({
     id: "msg_compact", sessionID: "ses_fixture", time: { created: 1 },
     type: "compaction", reason: "auto", summary: "summary", recent: "",
   })
   expect(estimate([checkpoint]).charsPerToken).toBe(4)
+})
+
+test("confirmed input and output are reused while new text and cipher segments are estimated", () => {
+  const body = { messages: [{ role: "user", content: "q".repeat(1_000_000) }] }
+  const measured = Token.estimateRequest(body, [], [])
+  const counts = Schema.decodeUnknownSync(SessionMessage.InputBreakdown)(measured.inputBreakdown)
+  const known = { role: "assistant", content: [
+    { type: "text", text: "a".repeat(4000) },
+    { type: "reasoning", text: "", providerOptions: { openai: { reasoningEncryptedContent: "r".repeat(20096) } } },
+  ] }
+  const tail = [{ role: "user", content: "x".repeat(4000) }]
+  const previous = { bodyChars: measured.bodyChars, input: 249_000, inputBreakdown: counts,
+    total: 251_000, overhead: measured.bodyChars - counts.messages.total, tail }
+  const first = Token.estimateRequest({ messages: [...body.messages, known, ...tail] },
+    [], [], { text: 4, encrypted: 16 }, previous)
+  expect(first.input).toBeGreaterThanOrEqual(252_000)
+  expect(first.input).toBeLessThan(252_100)
+  expect(Token.estimateRequest({ messages: [...body.messages, known, ...tail] },
+    [], undefined, { text: 4, encrypted: 16 }, previous).input).toBeLessThan(252_100)
+  const longer = [{ role: "user", content: "x".repeat(8000) }]
+  expect(Token.estimateRequest({ messages: [...body.messages, known, ...longer] },
+    [], [], { text: 4, encrypted: 16 }, { ...previous, tail: longer }).input - first.input).toBe(1000)
+  const estimate = (sizes: number[]) => Token.estimateRequest({ input: sizes.map(size =>
+    ({ type: "reasoning", encrypted_content: "x".repeat(size) })) }, [], [], { text: 4, encrypted: 16 })
+  for (const [size, tokens] of [[1, 13], [4096, 13], [4200, 13], [20096, 1000]]) {
+    const result = estimate([size])
+    expect(result.input).toBe(Math.round((result.bodyChars - size) / 4 + tokens))
+  }
+  const mixed = estimate([20096, 1])
+  expect(mixed.input).toBe(Math.round((mixed.bodyChars - 20097) / 4 + 1013))
 })
 
 test("one serializer accounts for lowered messages, tools, source sections and JSON escapes", () => {

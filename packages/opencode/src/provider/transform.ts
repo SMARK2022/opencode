@@ -104,7 +104,9 @@ function normalizeMessages(
   msgs: ModelMessage[],
   model: Provider.Model,
   _options: Record<string, unknown>,
+  onDiscard?: () => false,
 ): ModelMessage[] {
+  const keep = (retained: boolean) => retained || onDiscard?.()
   const sanitizeToolResultOutput = (content: ToolResultPart) => {
     if (content.output.type === "text" || content.output.type === "error-text") {
       content.output.value = sanitizeSurrogates(content.output.value)
@@ -182,7 +184,7 @@ function normalizeMessages(
             return part.text !== ""
           }
           if (part.type === "reasoning") {
-            return (
+            return keep(
               part.text.trim().length > 0 ||
               part.providerOptions?.anthropic?.signature != null ||
               part.providerOptions?.anthropic?.redactedData != null
@@ -213,7 +215,7 @@ function normalizeMessages(
             // Match what the SDK can replay before assigning cache points. Otherwise
             // unsigned reasoning can leave an empty or cache-point-only message.
             const metadata = part.providerOptions?.[model.providerID] ?? part.providerOptions?.bedrock
-            return metadata?.signature != null || metadata?.redactedContent != null || metadata?.redactedData != null
+            return keep(metadata?.signature != null || metadata?.redactedContent != null || metadata?.redactedData != null)
           }
           return true
         })
@@ -237,7 +239,7 @@ function normalizeMessages(
           if (part.type === "text") return part.text !== ""
           // #502：Kimi 重试会持久化 reasoning("")；空 reasoning 在 interleaved 降级后变成
           // reasoning_content:"" 触发 Moonshot 400——在降级前丢弃，整条空 assistant 随后移除。
-          if (part.type === "reasoning") return part.text.trim().length > 0
+          if (part.type === "reasoning") return keep(part.text.trim().length > 0)
           return true
         })
         // #492：全空 content 的 assistant 直接删除消息，而不是保留空壳触发 400。
@@ -269,7 +271,7 @@ function normalizeMessages(
             | undefined
           // 有 itemId 但无 encrypted_content 的 reasoning 来自中断/取消的响应，
           // stateless 模式下无法重放，过滤以避免 API 400
-          if (openaiOpts?.itemId && !openaiOpts?.reasoningEncryptedContent) return false
+          if (openaiOpts?.itemId && !openaiOpts?.reasoningEncryptedContent) return keep(false)
           return true
         })
         // #492：assistant 只剩无效 reasoning 时删除整条消息，等价于放弃该轮不可重放输出。
@@ -520,9 +522,9 @@ function mapProviderOptions(
   })
 }
 
-export function message(msgs: ModelMessage[], model: Provider.Model, options: Record<string, unknown>) {
+export function message(msgs: ModelMessage[], model: Provider.Model, options: Record<string, unknown>, onDiscard?: () => false) {
   msgs = unsupportedParts(msgs, model)
-  msgs = normalizeMessages(msgs, model, options)
+  msgs = normalizeMessages(msgs, model, options, onDiscard)
   const usesAnthropicAutomaticCaching =
     options.cacheControl !== undefined &&
     (model.api.npm === "@ai-sdk/anthropic" || model.api.npm === "@ai-sdk/google-vertex/anthropic")

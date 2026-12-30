@@ -275,6 +275,7 @@ export type SessionsListOutput = {
         readonly charsPerToken?: number
         readonly inputBreakdown?: {
           readonly encrypted?: number
+          readonly encryptedFit?: { readonly chars: number; readonly floor: number }
           readonly system: number
           readonly instructions: number
           readonly skills: number
@@ -383,6 +384,7 @@ export type SessionsCreateOutput = {
         readonly charsPerToken?: number
         readonly inputBreakdown?: {
           readonly encrypted?: number
+          readonly encryptedFit?: { readonly chars: number; readonly floor: number }
           readonly system: number
           readonly instructions: number
           readonly skills: number
@@ -467,6 +469,7 @@ export type SessionsGetOutput = {
         readonly charsPerToken?: number
         readonly inputBreakdown?: {
           readonly encrypted?: number
+          readonly encryptedFit?: { readonly chars: number; readonly floor: number }
           readonly system: number
           readonly instructions: number
           readonly skills: number
@@ -844,6 +847,7 @@ export type SessionsContextOutput = {
           readonly charsPerToken?: number
           readonly inputBreakdown?: {
             readonly encrypted?: number
+            readonly encryptedFit?: { readonly chars: number; readonly floor: number }
             readonly system: number
             readonly instructions: number
             readonly skills: number
@@ -1118,6 +1122,7 @@ export type SessionsHistoryOutput = {
             readonly charsPerToken?: number
             readonly inputBreakdown?: {
               readonly encrypted?: number
+              readonly encryptedFit?: { readonly chars: number; readonly floor: number }
               readonly system: number
               readonly instructions: number
               readonly skills: number
@@ -1232,6 +1237,7 @@ export type SessionsHistoryOutput = {
             readonly charsPerToken?: number
             readonly inputBreakdown?: {
               readonly encrypted?: number
+              readonly encryptedFit?: { readonly chars: number; readonly floor: number }
               readonly system: number
               readonly instructions: number
               readonly skills: number
@@ -1771,6 +1777,7 @@ export type SessionsEventsOutput =
           readonly charsPerToken?: number
           readonly inputBreakdown?: {
             readonly encrypted?: number
+            readonly encryptedFit?: { readonly chars: number; readonly floor: number }
             readonly system: number
             readonly instructions: number
             readonly skills: number
@@ -1885,6 +1892,7 @@ export type SessionsEventsOutput =
           readonly charsPerToken?: number
           readonly inputBreakdown?: {
             readonly encrypted?: number
+            readonly encryptedFit?: { readonly chars: number; readonly floor: number }
             readonly system: number
             readonly instructions: number
             readonly skills: number
@@ -2365,6 +2373,7 @@ export type SessionsMessageOutput = {
           readonly charsPerToken?: number
           readonly inputBreakdown?: {
             readonly encrypted?: number
+            readonly encryptedFit?: { readonly chars: number; readonly floor: number }
             readonly system: number
             readonly instructions: number
             readonly skills: number
@@ -2597,6 +2606,7 @@ export type MessagesListOutput = {
           readonly charsPerToken?: number
           readonly inputBreakdown?: {
             readonly encrypted?: number
+            readonly encryptedFit?: { readonly chars: number; readonly floor: number }
             readonly system: number
             readonly instructions: number
             readonly skills: number

@@ -843,6 +843,49 @@ it.live("session.processor effect tests preserve text start time", () =>
   ),
 )
 
+continuationIt.live("session.prompt keeps the last confirmed prefix after a failed attempt", () =>
+  provideTmpdirServer(({ dir, llm }) => Effect.gen(function* () {
+    const { session } = yield* boot()
+    const prompt = yield* SessionPrompt.Service
+    const chat = yield* session.create({ title: "confirmed prefix" })
+    const parent = yield* user(chat.id, "q".repeat(380000))
+    const history = yield* assistant(chat.id, parent.id, path.resolve(dir))
+    yield* session.updatePart({ id: PartID.ascending(), sessionID: chat.id, messageID: history.id,
+      type: "reasoning", text: "history", time: { start: 1, end: 2 },
+      metadata: { openai: { itemId: "rs_history", reasoningEncryptedContent: "r".repeat(80000) } } })
+    const confirmed = yield* assistant(chat.id, parent.id, path.resolve(dir))
+    yield* session.updatePart({ id: PartID.ascending(), sessionID: chat.id, messageID: confirmed.id,
+      type: "text", text: "a".repeat(4000) })
+    yield* session.updatePart({ id: PartID.ascending(), sessionID: chat.id, messageID: confirmed.id,
+      type: "reasoning", text: "complete", time: { start: 1, end: 2 },
+      metadata: { openai: { itemId: "rs_complete", reasoningEncryptedContent: "s".repeat(20096) } } })
+    yield* session.updateMessage({ ...confirmed, finish: "stop",
+      tokens: { input: 70000, output: 1000, reasoning: 1000, cache: { read: 0, write: 0 } },
+      inputEstimate: { input: 70000, bodyChars: 460000, confirmed: true, inputBreakdown: {
+        encrypted: 80000, system: 0, instructions: 0, skills: 0, tools: 0,
+        messages: { userText: 380000, assistantText: 0, reasoning: 80000, toolInput: 0,
+          toolOutput: 0, attachments: 0, total: 460000 },
+      } } })
+    const failed = yield* assistant(chat.id, parent.id, path.resolve(dir))
+    yield* session.updateMessage({ ...failed,
+      error: new SessionV1.AbortedError({ message: "interrupted" }).toObject(),
+      inputEstimate: { input: 105000, bodyChars: 470000, confirmed: false } })
+    yield* user(chat.id, "continue")
+    yield* llm.text("resumed", { usage: { input: 72010, output: 1 } })
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    const info = Schema.decodeUnknownSync(SessionV1.Assistant)(result.info)
+    expect(info.error).toBeUndefined()
+    expect(yield* llm.calls).toBe(1)
+    expect(info.inputEstimate?.input).toBeGreaterThanOrEqual(72000)
+    expect(info.inputEstimate?.input).toBeLessThan(90000)
+    expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "resumed" }))
+  }), { config: url => {
+    const config = providerCfg(url)
+    config.provider.test.npm = "@ai-sdk/openai"
+    return config
+  } }),
+)
+
 it.live("session.processor publishes the shared text density without a V1 ratio override", () =>
   provideTmpdirServer(
     ({ dir, llm }) => Effect.gen(function* () {
@@ -851,11 +894,12 @@ it.live("session.processor publishes the shared text density without a V1 ratio 
       const chat = yield* session.create({})
       const parent = yield* user(chat.id, "estimate")
       // 同族保持独立的 /5 正文、/10 密文密度。
-      for (const [reasoning, input] of [[800000, 120000], [200000, 180000]]) {
+      for (const [reasoning, input] of [[800000, 119590], [200000, 179590]]) {
         const prior = yield* assistant(chat.id, parent.id, path.resolve(dir))
         prior.modelID = ModelV2.ID.make("test-sibling")
         const inputBreakdown = {
           encrypted: reasoning,
+          encryptedFit: { chars: reasoning - 4096, floor: 0 },
           system: 0, instructions: 0, skills: 0, tools: 0,
           messages: { userText: 1000000 - reasoning, assistantText: 0, reasoning, toolInput: 0, toolOutput: 0, attachments: 0, total: 1000000 } }
         const tokens = { input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
@@ -897,13 +941,13 @@ it.live("session.processor publishes the shared text density without a V1 ratio 
             providerOptions: { openai: { reasoningEncryptedContent: "x".repeat(316000) } } }] },
           { role: "user", content: "a".repeat(104000) },
         ], tools: {} })
-      expect(handle.message.inputEstimate?.charsPerToken).toBe(5)
-      // 70K 已确认输入加上 4K 正文、16K 密文的增量及 SDK 包装。
-      expect(handle.message.inputEstimate?.input).toBeGreaterThanOrEqual(72400)
-      expect(handle.message.inputEstimate?.input).toBeLessThan(75000)
+      expect(handle.message.inputEstimate?.charsPerToken).toBeCloseTo(5, 3)
+      // 未声明可复用的输出块，完整载荷使用 /5 明文和扣除固定开销后的 /10 密文。
+      expect(handle.message.inputEstimate?.input).toBeGreaterThanOrEqual(51900)
+      expect(handle.message.inputEstimate?.input).toBeLessThan(54000)
       // provider确认量负责账本，prepared估算及其密度保留自己的字段语义。
       expect(handle.message.tokens.input).toBe(100)
-      expect((yield* session.get(chat.id)).request?.inputEstimate?.charsPerToken).toBe(5)
+      expect((yield* session.get(chat.id)).request?.inputEstimate?.charsPerToken).toBeCloseTo(5, 3)
     }),
     { config: (url) => providerCfg(url) },
   ),

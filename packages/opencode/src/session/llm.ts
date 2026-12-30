@@ -54,7 +54,8 @@ export type StreamInput = {
   retries?: number
   toolChoice?: "auto" | "required" | "none"
   // 回调属于 processor，LLM 只交付已解析的最终请求体，不写账本。
-  onRequestPrepared?: (body: unknown) => Effect.Effect<void>
+  confirmed?: ModelMessage
+  onRequestPrepared?: (body: unknown, prepared?: Pick<LLMRequestPrep.Prepared, "messages" | "messageTransformOptions">) => Effect.Effect<void>
   inputSections?: ReadonlyArray<Token.SystemSection>
 }
 
@@ -275,6 +276,8 @@ const live: Layer.Layer<
           })
         : undefined
 
+      const onRequestPrepared = (body: unknown) => input.onRequestPrepared?.(body, prepared) ?? Effect.void
+
       // Runtime seam: native is an opt-in adapter over @opencode-ai/llm. It
       // either returns a ready LLMEvent stream or a concrete fallback reason.
       if (flags.experimentalNativeLlm) {
@@ -293,7 +296,7 @@ const live: Layer.Layer<
           providerOptions: prepared.params.options,
           headers: prepared.headers,
           abort: input.abort,
-          onRequestPrepared: input.onRequestPrepared,
+          onRequestPrepared,
         })
         if (native.type === "supported") {
           yield* Effect.logInfo("llm runtime selected", {
@@ -422,10 +425,10 @@ const live: Layer.Layer<
                     }
                     wire.prepare(args.params)
                   }
-                  if (args.type === "stream" && input.onRequestPrepared) {
+                  if (args.type === "stream") {
                     // middleware 此处已得到 SDK 的 JSON Schema 工具与变换后消息。
                     // workflow 的 system 单独传递，其他请求的固定规则已在消息前缀中。
-                    await bridge.promise(input.onRequestPrepared({
+                    await bridge.promise(onRequestPrepared({
                       system: isWorkflow ? prepared.system : [],
                       messages: args.params.prompt, tools: args.params.tools, providerOptions: args.params.providerOptions,
                     }))

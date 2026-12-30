@@ -23,6 +23,7 @@ import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
 import { SessionRequestUsage } from "@opencode-ai/core/session/request-usage"
 import type { Provider } from "@/provider/provider"
+import { ProviderTransform } from "@/provider/transform"
 import { Question } from "@/question"
 import { EffectBridge } from "@/effect/bridge"
 import { Runner } from "@/effect/runner"
@@ -1243,19 +1244,31 @@ const layer = Layer.effect(
             ctx.hasReasoning = false
             ctx.hasToolCall = false
             yield* setStatus(ctx.sessionID, { type: "busy" })
-            const stream = llm.stream({ ...streamInput, background: input.background, tools, onRequestPrepared: (body) => Effect.gen(function* () {
+            const stream = llm.stream({ ...streamInput, background: input.background, tools, onRequestPrepared: (body, prepared) => Effect.gen(function* () {
               const metadata = yield* MessageV2.inputEstimateHistory({ sessionID: ctx.sessionID, messageID: ctx.assistantMessage.id, model: ctx.model }).pipe(
                 Effect.provideService(Database.Service, database),
               )
               // 样本来自同provider/model的已确认历史，body是本次实际准备发送的完整载荷。
               const samples = TokenEstimate.inputHistory(metadata.history, ctx.model)
               const ratio = Token.learnInputRatios(samples)
+              function confirmedInput(output: boolean) {
+                const selected = metadata.history.find(message => message.info.id === streamInput.previousID)
+                const previous = selected && TokenEstimate.confirmedInputSample(selected.info)
+                const known = streamInput.confirmed
+                if (!previous || !selected.info.inputEstimate?.inputBreakdown || !known || !prepared) return undefined
+                if (output) ProviderTransform.message(structuredClone([known]), ctx.model,
+                  prepared.messageTransformOptions, () => output = false)
+                return { ...previous, total: previous.input + (output ? selected.info.tokens.output + selected.info.tokens.reasoning : 0),
+                  overhead: previous.bodyChars - selected.info.inputEstimate.inputBreakdown.messages.total,
+                  tail: ProviderTransform.message(structuredClone(prepared.messages.slice(
+                    prepared.messages.indexOf(known) + Number(output))), ctx.model, prepared.messageTransformOptions) }
+              }
               const estimate = Token.estimateRequest(body,
                 ratio ? samples :
                 streamInput.history ?
                   TokenEstimate.inputHistory(streamInput.history, ctx.model) : [],
                 streamInput.inputSections ?? [], ratio,
-                streamInput.previousID === metadata.history.at(-1)?.info.id ? samples[0] : undefined)
+                confirmedInput(!(yield* plugin.list()).some(hook => hook["experimental.text.complete"])))
               // Core 已分别折算明文、密文和媒体；这里的扩展只补充请求身份与水位。
               ctx.assistantMessage.inputEstimate = {
                 ...estimate,

@@ -1,10 +1,11 @@
 export * as Token from "./token"
+export { requestEstimate as estimateRequest }
 
 import type { SessionMessage } from "@opencode-ai/schema/session-message"
 import { AttachmentToken } from "./attachment-token"
 
 export type SystemSection = { readonly kind: "system" | "instructions" | "skills"; readonly text: string }
-type Bucket = Exclude<keyof SessionMessage.InputBreakdown, "messages" | "media" | "encrypted"> | Exclude<keyof SessionMessage.InputBreakdown["messages"], "total">
+type Bucket = Exclude<keyof SessionMessage.InputBreakdown, "messages" | "media" | "encrypted" | "encryptedFit"> | Exclude<keyof SessionMessage.InputBreakdown["messages"], "total">
 type Node = {
   bucket: Bucket
   section: "body" | "system" | "messages" | "tools" | "options"
@@ -26,6 +27,7 @@ export type InputSample = {
   readonly input: number
   readonly inputBreakdown?: {
     readonly encrypted?: number
+    readonly encryptedFit?: SessionMessage.InputBreakdown["encryptedFit"]
     // reasoning按序列化字符记录加密和可见推理；旧数据可以没有这些分类字段。
     readonly messages?: { readonly reasoning?: number; readonly attachments?: number }
     // media把二进制载荷的原始字符、模型可见占位字符和独立token预算联系起来。
@@ -88,6 +90,14 @@ export function inputRatioSample(item: InputSample) {
     encrypted: item.inputBreakdown?.encrypted }
 }
 
+function calibrationSample(item: InputSample) {
+  const sample = inputRatioSample(item)
+  const { chars = 0, floor = 0 } = item.inputBreakdown?.encryptedFit ?? {}
+  if (!sample || sample.input <= floor || sample.encrypted && !item.inputBreakdown?.encryptedFit) return undefined
+  return { chars: sample.chars - (sample.encrypted ?? 0) + chars,
+    input: sample.input - floor, encrypted: sample.encrypted === undefined ? undefined : chars }
+}
+
 /**
  * 从确认历史分别学习明文和密文的字符/token 密度。
  *
@@ -100,7 +110,7 @@ export function learnInputRatios(history: Iterable<InputSample>) {
   const fit = { chars: 0, tt: 0, ee: 0, te: 0, ti: 0, ei: 0 }
   let latest: ReturnType<typeof inputRatioSample>
   for (const item of history) {
-    const sample = inputRatioSample(item)
+    const sample = calibrationSample(item)
     if (!sample) continue
     latest ??= sample
     all.chars += sample.chars
@@ -122,9 +132,9 @@ export function learnInputRatios(history: Iterable<InputSample>) {
     : { text: Math.min(8, Math.max(2, latest.chars / latest.input)), encrypted: 16 }
   const det = fit.tt * fit.ee - fit.te * fit.te
   if (latest.encrypted === undefined || fit.chars <= 500 || !(det / (fit.tt * fit.ee) >= 0.01)) return plain
-  const text = (fit.ti * fit.ee - fit.ei * fit.te) / det
-  const encrypted = (fit.ei * fit.tt - fit.ti * fit.te) / det
-  if (text <= 0 || encrypted <= 0) return plain
+  const encrypted = Math.min(1 / 2, Math.max(1 / 32, (fit.ei * fit.tt - fit.ti * fit.te) / det))
+  const text = (fit.ti - fit.te * encrypted) / fit.tt
+  if (text <= 0) return plain
   const ratio = { text: Math.min(8, Math.max(2, 1 / text)), encrypted: Math.min(32, Math.max(2, 1 / encrypted)) }
   // scale让拟合公式在最近bodyChars上重算的输入与该点provider usage相等。
   // 两个密度同乘 scale，保留明文与密文的相对比例，同时跟随最近的绝对使用量。
@@ -137,24 +147,30 @@ export function charsPerTokenFromHistory(history: Iterable<InputSample>) {
   return learnInputRatios(history)?.text ?? CHARS_PER_TOKEN
 }
 
-function inputTokens(text: number, encrypted: number, ratio: { text: number; encrypted: number }, previous?: InputSample) {
+function inputTokens<T extends InputSample>(text: number, encrypted: number, full: number, previous: T | undefined, increment: (previous: T) => number): number {
   const prior = previous && inputRatioSample(previous)
   // 裁剪后的载荷要重新计量；只有两个分量都延续时才保留前次非媒体确认量。
-  if (prior?.encrypted && prior.encrypted <= encrypted && prior.chars - prior.encrypted <= text)
-    return prior.input + (text - (prior.chars - prior.encrypted)) / ratio.text + (encrypted - prior.encrypted) / ratio.encrypted
-  return text / ratio.text + encrypted / ratio.encrypted
+  if (previous && prior?.encrypted !== undefined && prior.encrypted <= encrypted && prior.chars - prior.encrypted <= text)
+    return increment(previous)
+  return full
+}
+
+function requestEstimate(...args: Parameters<typeof estimateRequest>): SessionMessage.InputEstimate {
+  const { charsPerToken, inputBreakdown, ...result } = estimateRequest(...args)
+  return args[2] === undefined ? result : { ...result, charsPerToken, inputBreakdown }
 }
 
 /** 在一次JSON遍历中测量实际请求，再按学习到的两类密度折算输入token。 */
-export function estimateRequest(
+function estimateRequest(
   body: unknown,
   history: Iterable<InputSample> & { first?: boolean; family?: string },
   sections?: ReadonlyArray<SystemSection>,
   ratio = learnInputRatios(history) ?? { text: history.first ? 4.5 : CHARS_PER_TOKEN, encrypted: 16 },
-  previous?: InputSample,
+  previous?: InputSample & { total: number; overhead: number; tail: readonly unknown[] },
 ) {
+  let cipherTokens = 0
   const counts = {
-    encrypted: 0,
+    encrypted: 0, encryptedFit: { chars: 0, floor: 0 },
     system: 0, instructions: 0, skills: 0, tools: 0,
     messages: { userText: 0, assistantText: 0, reasoning: 0, toolInput: 0, toolOutput: 0, attachments: 0, total: 0 },
   } satisfies SessionMessage.InputBreakdown
@@ -222,7 +238,13 @@ export function estimateRequest(
       : typeof scalar === "number" ? Number.isFinite(scalar) ? String(scalar).length : 4
       : typeof scalar === "boolean" ? scalar ? 4 : 5 : 2
     // 只分离协议密文值，摘要、字段名及 JSON 包装继续使用正文密度。
-    if (encryptedValue(this, key, scalar, bucket, parent)) counts.encrypted += chars - 2
+    if (chars > 2 && encryptedValue(this, key, scalar, bucket, parent)) {
+      const excess = chars - 2 - 4096
+      counts.encrypted += chars - 2
+      cipherTokens += Math.max(13, excess / ratio.encrypted)
+      counts.encryptedFit.chars += excess * Number(excess > 26)
+      counts.encryptedFit.floor += 13 * Number(excess <= 26)
+    }
     // Buffer 在 JSON visitor 前已执行 toJSON，必须识别其原生字节形态而非再序列化。
     const bytes = value instanceof Uint8Array ? value
       : value !== null && typeof value === "object" && "type" in value && value.type === "Buffer" && "data" in value && Array.isArray(value.data)
@@ -289,12 +311,17 @@ export function estimateRequest(
   counts.messages.total = counts.messages.userText + counts.messages.assistantText + counts.messages.reasoning + counts.messages.toolInput + counts.messages.toolOutput + counts.messages.attachments
   // 媒体使用AttachmentToken的独立预算，包装与占位字符仍留在正文折算中。
   const text = bodyChars - media.rawChars + media.textChars - counts.encrypted
-  const input = Math.max(0, Math.round(inputTokens(text, counts.encrypted, ratio, previous))) + media.tokens
+  const input = Math.max(0, Math.round(inputTokens(text, counts.encrypted,
+    text / ratio.text + cipherTokens + media.tokens, previous, previous => {
+      const tail = estimateRequest({ messages: previous.tail }, history, sections, ratio)
+      return previous.total + tail.input + (bodyChars - counts.messages.total -
+        previous.overhead - tail.bodyChars + tail.inputBreakdown.messages.total) / ratio.text
+    })))
   // 不请求细分时保留原有返回形状；显式传入sections时一并交付文本密度和分类测量。
   return { input, bodyChars, confirmed: false,
-    ...(sections === undefined ? {} : { charsPerToken: ratio.text, inputBreakdown: {
+    charsPerToken: ratio.text, inputBreakdown: {
       ...counts, ...(media.count > 0 ? { media } : {}),
-    } }) }
+    } }
 }
 
 function stringChars(value: string) {

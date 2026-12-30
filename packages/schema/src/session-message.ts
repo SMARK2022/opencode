@@ -175,6 +175,9 @@ export type AssistantContent = AssistantText | AssistantReasoning | AssistantToo
 export interface InputBreakdown extends Schema.Schema.Type<typeof InputBreakdown> {}
 export const InputBreakdown = Schema.Struct({
   encrypted: optional(NonNegativeInt),
+  encryptedFit: optional(
+    Schema.Struct({ chars: NonNegativeInt, floor: NonNegativeInt }),
+  ),
   system: NonNegativeInt,
   instructions: NonNegativeInt,
   skills: NonNegativeInt,

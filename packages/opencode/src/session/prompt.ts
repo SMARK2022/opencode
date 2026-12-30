@@ -2323,8 +2323,14 @@ const layer = Layer.effect(
             continue
           }
 
-          const prior = TokenEstimate.windowInput(lastAssistant, model, lastUser.agent,
-            MessageV2.latest(canonical.filter(message => message.info.role === "assistant" && message.info.summary)).assistant)
+          const lastSummary = MessageV2.latest(canonical.filter(message =>
+            message.info.role === "assistant" && message.info.summary)).assistant
+          function windowInput() {
+            const confirmed = canonical.findLast((m): m is typeof m & { info: SessionV1.Assistant } =>
+              m.info.role === "assistant" && !!TokenEstimate.windowInput(m.info, model, lastUser.agent, lastSummary).previousID)
+            return TokenEstimate.windowInput(confirmed?.info ?? lastAssistant, model, lastUser.agent, lastSummary)
+          }
+          const prior = windowInput()
 
           const agent = yield* Effect.gen(function* () {
             const agent = yield* agents.get(lastUser.agent)
@@ -2543,6 +2549,11 @@ const layer = Layer.effect(
                 retainedIDs: new Set(requestMsgs.map(message => message.info.id)),
               }))
             const modelMsgs = project(updates)
+            function confirmedInput() {
+              if (hasMessageTransform) return undefined
+              return blocks[requestMsgs.findIndex(message => message.info.id === prior.previousID)]
+                ?.findLast((message: ModelMessage) => message.role === "assistant")
+            }
             const projected = modelMsgs.length
             // dispatch固定请求的Goal代际，后续终态仍结算，objective编辑或clear则不串账。
             const preDispatchGoal = yield* goalSvc.get(sessionID).pipe(Effect.orDie)
@@ -2567,6 +2578,7 @@ const layer = Layer.effect(
             const result = yield* handle.process({
               history: canonical,
               previousID: prior.previousID,
+              confirmed: confirmedInput(),
               requiredHandoff: handoff !== undefined,
               onRequestPrepared: () => SessionContextEpoch.commit(sessionID, frame).pipe(
                 Effect.provideService(Database.Service, database),

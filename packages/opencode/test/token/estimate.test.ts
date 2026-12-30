@@ -31,24 +31,26 @@ describe("TokenEstimate", () => {
       encrypted: number, input: number) => ({ info: {
       ...latest.info, modelID, id: `msg_${time}`, time: { created: time },
       tokens: { ...tokens, input }, inputEstimate: { confirmed: true,
-        bodyChars: 1000000, inputBreakdown: { encrypted } },
+        bodyChars: 1000000, inputBreakdown: {
+          encrypted, encryptedFit: { chars: Math.max(0, encrypted - 4096), floor: 0 },
+        } },
     }, parts: [] })
     // 按确认时间选最新同族，摘要可以位于旧尾部前。
-    const peer = [source("gpt-new", 3, 200000, 220000),
-      source("gpt-new", 2, 800000, 130000), source("gpt-old", 1, 0, 500000)]
+    const peer = [source("gpt-new", 3, 200000, 219590),
+      source("gpt-new", 2, 800000, 129590), source("gpt-old", 1, 0, 500000)]
     const model = { providerID: "p", id: "gpt-target" }
     const body = { input: [{ type: "reasoning", encrypted_content: "x".repeat(16000) }] }
     const estimate = (
       msgs: Parameters<typeof TokenEstimate.inputHistory>[0], mdl = model,
     ) => Token.estimateRequest(body, TokenEstimate.inputHistory(msgs, mdl), [])
     const next = estimate(peer)
-    expect(next.input).toBe(1614)
+    expect(next.input).toBe(1204)
     const short = source("gpt-target", 4, 0, 40)
     short.info.inputEstimate.bodyChars = 200
     expect(estimate([...peer, short]).input).toBe(next.input)
     const single = source("gpt-target", 5, 800000, 100000)
-    expect(estimate([...peer, single]).input).toBe(1614)
-    expect(estimate([single]).input).toBe(1014)
+    expect(estimate([...peer, single]).input).toBe(1204)
+    expect(estimate([single]).input).toBe(758)
     const unfinished = source("gpt-old", 10, 0, 500000)
     unfinished.info.inputEstimate.confirmed = false
     expect(estimate([...peer, unfinished]).input).toBe(next.input)
