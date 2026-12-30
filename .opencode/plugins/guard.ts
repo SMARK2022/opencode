@@ -114,14 +114,20 @@ export const GuardPlugin: Plugin = async ({ $, client, directory }) => {
         await failed(r.stderr.toString().trim() || r.stdout.toString().trim())
         return
       }
-      // 沿用这个会话最后一次的 Agent 和模型，写入的记录不会把会话切到默认 Agent
+      // 沿用最后一个用户消息的 Agent、模型和档位，避免报告改变用户选择。
       const messages = await client.session.messages({ path: { id: sessionID } })
       const last = messages.data?.findLast((m) => m.info.role === "user")?.info
       await client.session.prompt({
         path: { id: sessionID },
         body: {
           noReply: true,
-          ...(last?.role === "user" ? { agent: last.agent, model: last.model } : {}),
+          ...(last?.role === "user"
+            ? {
+                agent: last.agent,
+                model: last.model,
+                variant: "variant" in last.model ? last.model.variant : undefined,
+              }
+            : {}),
           parts: [
             {
               type: "text",

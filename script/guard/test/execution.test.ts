@@ -2,14 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { Glob } from "bun"
 import path from "node:path"
 import os from "node:os"
-import { mkdtemp, readdir, rm } from "node:fs/promises"
-import {
-  GATE_STEP,
-  environmentFailure,
-  preflightRuns,
-  preflightState,
-  type PreflightRun,
-} from "../preflight"
+import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises"
+import { GATE_STEP, environmentFailure, preflightRuns, preflightState, type PreflightRun } from "../preflight"
 import { preflightPlatforms } from "../core/scope"
 
 const base = "1".repeat(40)
@@ -362,13 +356,7 @@ test("leak checks respect suite ownership and concurrent cleanup", async () => {
     `,
     )
     const result = Bun.spawnSync(
-      [
-        process.execPath,
-        "test",
-        "--preload",
-        path.resolve(import.meta.dir, "../testing/leak-preload.ts"),
-        file,
-      ],
+      [process.execPath, "test", "--preload", path.resolve(import.meta.dir, "../testing/leak-preload.ts"), file],
       { cwd: dir, stdout: "pipe", stderr: "pipe" },
     )
     expect(result.exitCode).toBe(0)
@@ -474,11 +462,13 @@ async function gateRepo(files: Record<string, string>) {
       JSON.stringify({ compilerOptions: { strict: true, noLib: true } }),
     )
   await commit(files)
+  const bin = path.resolve(import.meta.dir, "../../../node_modules/.bin")
   const gate = (tier: string, env: Record<string, string>, ...args: string[]) => {
     const result = Bun.spawnSync([process.execPath, path.join(dir, "script/guard/gate.ts"), tier, ...args], {
       cwd: dir,
       env: {
         ...process.env,
+        PATH: bin + path.delimiter + (process.env.PATH ?? ""),
         GITHUB_ACTIONS: "false",
         GUARD_MAP_SYNC: "off",
         GUARD_TYPESCRIPT: require.resolve("typescript"),
@@ -494,7 +484,9 @@ async function gateRepo(files: Record<string, string>) {
   }
   return {
     dir,
+    git,
     commit,
+    gateCommit: gate.bind(null, "commit"),
     push: gate.bind(null, "push"),
     stop: gate.bind(null, "stop"),
     [Symbol.asyncDispose]: () => rm(dir, { recursive: true, force: true }),
@@ -555,6 +547,45 @@ test("候选检查脚本不能为同一提交里的违规放行", async () => {
   expect(result.output).toContain("raw-timer")
 })
 
+test("自包含 Guard 提交先经双重检查，后续提交使用已发布策略", async () => {
+  await using repo = await gateRepo({
+    "packages/core/package.json": JSON.stringify({ name: "@opencode-ai/core" }),
+    "packages/core/src/value.ts": "export const value = 1",
+  })
+  const base = repo.git("rev-parse", "HEAD").stdout.toString().trim()
+  const file = path.join(repo.dir, "script/guard/check.ts")
+  const policy = await repo.commit({
+    "script/guard/check.ts": (await Bun.file(file).text()).replace(
+      "\n",
+      '\nconsole.log("policy-version-marker")\n',
+    ),
+  })
+  const first = repo.push({ GUARD_TESTS: "off", GUARD_PREFLIGHT: "off" }, "--since", base)
+  expect(first.output).toContain("规则检查")
+  expect(first.output).toContain("候选规则")
+  expect(first.output).toContain("GUARD_PREFLIGHT=off")
+  expect(first.code).toBe(1)
+  const helper = (name: string) => `function ${name}(x: number) {\n${
+    [1, 2, 3, 4, 5, 6, 7].map(n => `  if (x === ${n}) return ${n}`).join("\n")
+  }\n  return 0\n}\n`
+  await repo.commit({
+    "packages/core/src/value.ts": helper("one") + "export function entry(x: number) { return one(x) }\n",
+  })
+  await repo.commit({
+    "packages/core/src/value.ts": helper("one") + helper("two") +
+      "export function entry(x: number) { return one(x) + two(x) }\n",
+  })
+  const separate = repo.push({ GUARD_TESTS: "off", GUARD_PREFLIGHT: "off" }, "--since", policy)
+  expect(separate.output).toContain("GUARD_PREFLIGHT=off")
+  expect(separate.output).not.toContain("owned-cc-excess")
+  expect(separate.code).toBe(1)
+  await repo.commit({ "packages/core/src/value.ts": "export const value = () => setTimeout(work, 1)" })
+  const next = repo.push({ GUARD_TESTS: "off", GUARD_PREFLIGHT: "off" }, "--since", policy)
+  expect(next.code).toBe(1)
+  expect(next.output).toContain("policy-version-marker")
+  expect(next.output).toContain("raw-timer")
+})
+
 test("空计划可通过但重复 push 不使用本地绿色缓存", async () => {
   await using repo = await gateRepo({ "README.md": "fixture\n" })
   const first = repo.push({ GUARD_TESTS: "off", GUARD_PREFLIGHT: "off" }, "--since", "HEAD")
@@ -605,4 +636,98 @@ test("只有门禁那一步之外的失败才按线上环境问题自动重跑�
   expect(environmentFailure(failed("Run typecheck"))).toBeUndefined()
   expect(environmentFailure(failed("Check generated files"))).toBeUndefined()
   expect(environmentFailure(failed("Run ./.github/actions/setup-bun", 2))).toBeUndefined()
+})
+
+test("commit 隔离校验暂存区类型，拦住跨包半成品", async () => {
+  await using repo = await gateRepo({
+    ".gitignore": "node_modules/\n",
+    "packages/core/package.json": JSON.stringify({
+      name: "@fixture/core",
+      exports: { "./api": "./src/api.ts" },
+      scripts: { typecheck: "tsgo --noEmit" },
+    }),
+    "packages/core/src/api.ts": "export function run(value: number) { return value }\n",
+    "packages/opencode/package.json": JSON.stringify({
+      name: "@fixture/opencode",
+      dependencies: { "@fixture/core": "workspace:*" },
+      scripts: { typecheck: "tsgo --noEmit" },
+    }),
+    "packages/opencode/src/use.ts": 'import { run } from "@fixture/core/api"\nexport const out = run(1)\n',
+  })
+  const tsconfig = JSON.stringify({
+    compilerOptions: { strict: true, module: "ESNext", moduleResolution: "bundler" },
+  })
+  await Bun.write(path.join(repo.dir, "packages/core/tsconfig.json"), tsconfig)
+  await Bun.write(path.join(repo.dir, "packages/opencode/tsconfig.json"), tsconfig)
+  await mkdir(path.join(repo.dir, "node_modules/@fixture"), { recursive: true })
+  await symlink(
+    path.join(repo.dir, "packages/core"),
+    path.join(repo.dir, "node_modules/@fixture/core"),
+    process.platform === "win32" ? "junction" : "dir",
+  )
+  await repo.commit({})
+
+  await Bun.write(
+    path.join(repo.dir, "packages/core/src/api.ts"),
+    "export function run(value: { n: number }) { return value.n }\n",
+  )
+  await Bun.write(
+    path.join(repo.dir, "packages/opencode/src/use.ts"),
+    'import { run } from "@fixture/core/api"\nexport const out = run({ n: 1 })\n',
+  )
+  expect(repo.git("add", "packages/core/src/api.ts").exitCode).toBe(0)
+
+  const partial = repo.gateCommit({ GUARD_TESTS: "off" })
+  expect(partial.code, partial.output).toBe(1)
+  expect(partial.output).toContain("TS2345")
+
+  expect(repo.git("add", "packages/opencode/src/use.ts").exitCode).toBe(0)
+  const complete = repo.gateCommit({ GUARD_TESTS: "off" })
+  expect(complete.code, complete.output).toBe(0)
+})
+
+test("commit 运行少量受影响单测，脏工作区或超限转交 pre-push", async () => {
+  await using repo = await gateRepo({
+    "packages/llm/package.json": JSON.stringify({ name: "@fixture/llm", scripts: { test: "bun test" } }),
+    "packages/llm/src/calc.ts": "export const inc = (n: number) => n + 1\n",
+    "packages/llm/test/calc.test.ts":
+      'import { expect, test } from "bun:test"\nimport { inc } from "../src/calc"\ntest("inc", () => expect(inc(1)).toBe(2))\n',
+    "packages/llm/test/other-1.test.ts": 'import { test } from "bun:test"; test("1", () => {})\n',
+    "packages/llm/test/other-2.test.ts": 'import { test } from "bun:test"; test("2", () => {})\n',
+    "packages/llm/test/other-3.test.ts": 'import { test } from "bun:test"; test("3", () => {})\n',
+  })
+
+  const file = path.join(repo.dir, "packages/llm/src/calc.ts")
+  await Bun.write(file, "export const inc = (n: number) => n + 2\n")
+  expect(repo.git("add", file).exitCode).toBe(0)
+  const failed = repo.gateCommit({})
+  expect(failed.code, failed.output).toBe(1)
+  expect(failed.output).toContain("Expected: 2")
+
+  await Bun.write(file, "export const inc = (n: number) => n + 1 + 0\n")
+  expect(repo.git("add", file).exitCode).toBe(0)
+  await Bun.write(file, "export const inc = (n: number) => n + 99\n")
+  const dirty = repo.gateCommit({})
+  expect(dirty.code, dirty.output).toBe(0)
+  expect(dirty.output).toContain("工作区含未暂存改动")
+  expect(dirty.output).toContain("转交 pre-push")
+
+  await Bun.write(file, "export const inc = (n: number) => n + 1 + 0\n")
+  const pass = repo.gateCommit({})
+  expect(pass.code, pass.output).toBe(0)
+  expect(pass.output).toContain("1 通过")
+
+  await Bun.write(file, "export const inc = (n: number) => n + 1\n")
+  const extra: Record<string, string> = {}
+  for (let i = 1; i <= 6; i++) {
+    extra[`packages/llm/test/fan-${i}.test.ts`] =
+      `import { expect, test } from "bun:test"\nimport { inc } from "../src/calc"\ntest("f${i}", () => expect(inc(1)).toBe(2))\n`
+    extra[`packages/llm/test/pad-${i}.test.ts`] = `import { test } from "bun:test"; test("p${i}", () => {})\n`
+  }
+  await repo.commit(extra)
+  await Bun.write(file, "export const inc = (n: number) => (n + 1)\n")
+  expect(repo.git("add", file).exitCode).toBe(0)
+  const overLimit = repo.gateCommit({})
+  expect(overLimit.code, overLimit.output).toBe(0)
+  expect(overLimit.output).toContain("转交 pre-push")
 })

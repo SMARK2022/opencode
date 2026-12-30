@@ -58,7 +58,11 @@ export function loadLock(repo: string) {
   return lock
 }
 
-type Pkg = { name: string; dir: string; json: { name: string; exports?: unknown; scripts?: { test?: string } } }
+type Pkg = {
+  name: string
+  dir: string
+  json: DependencyFields & { name: string; exports?: unknown; scripts?: { test?: string; typecheck?: string } }
+}
 
 // 包目录 → 包信息；嵌套包（console/app、sdk/js）按最长前缀归属
 export async function loadPackages(root: string) {
@@ -390,9 +394,15 @@ export function stagedDiff(repo: string, message: string) {
   return { tree, added, changes: [{ ...readDiff(repo, head), label: "暂存区", message, read: tree.read }] }
 }
 
-export function rangeDiff(repo: string, since: string, sha: string) {
+export function rangeDiff(repo: string, since: string, sha: string, merges = false) {
   function* changes() {
-    for (const c of git(repo, "rev-list", "--no-merges", "--reverse", `${since}..${sha}`)
+    for (const c of git(
+      repo,
+      "rev-list",
+      ...(merges ? [] : ["--no-merges"]),
+      "--reverse",
+      `${since}..${sha}`,
+    )
       .out.split("\n")
       .filter(Boolean)) {
       const parent = git(repo, "rev-parse", "--verify", "--quiet", `${c}^`).ok
@@ -404,6 +414,7 @@ export function rangeDiff(repo: string, since: string, sha: string) {
         label: `${c.slice(0, 8)} ${subject.slice(0, 50)}`,
         message: git(repo, "log", "-1", "--format=%B", c).out,
         ...readDiff(repo, parent, c),
+        commit: c,
         read,
       }
     }

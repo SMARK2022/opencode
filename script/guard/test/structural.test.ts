@@ -78,6 +78,72 @@ async function fixture(files: Record<string, string> = {}) {
 }
 
 describe("低误报直接规则：fallback/swallow 补齐、wrapper、无状态类、间接导出、冗余条件", () => {
+  test("结构增量按自包含提交检查，撤回与合并不能隐藏违规", async () => {
+    const file = "packages/core/src/value.ts"
+    const entry = "export function entry(x: number) { return x }\n"
+    await using fx = await fixture({ [file]: entry })
+    await fx.write(".gitignore", "node_modules/\n.guard.json\n")
+    fx.commit("base")
+    const base = fx.git("rev-parse", "HEAD")
+    const helper = (name: string) => `function ${name}(x: number) {\n${
+      [1, 2, 3, 4, 5, 6, 7].map(n => `  if (x === ${n}) return ${n}`).join("\n")
+    }\n  return 0\n}\n`
+    await fx.write(file, helper("one") + "export function entry(x: number) { return one(x) }\n")
+    fx.commit("first feature")
+    const valid = helper("one") + helper("two") +
+      "export function entry(x: number) { return one(x) + two(x) }\n"
+    await fx.write(file, valid)
+    fx.commit("second feature")
+    const separate = await fx.run("--commit", "HEAD", "--changed-since", base)
+    expect(separate.code, separate.stderr).toBe(0)
+
+    await fx.write(file, helper("one") + helper("two") + helper("three") + helper("four") +
+      "export function entry(x: number) { return one(x) + two(x) + three(x) + four(x) }\n")
+    fx.commit("atomic excessive wiring")
+    const bad = fx.git("rev-parse", "HEAD")
+    await fx.write(file, entry)
+    fx.commit("revert wiring")
+    const reverted = await fx.run("--commit", "HEAD", "--changed-since", base)
+    expect(reverted.code).toBe(1)
+    expect(reverted.violations).toEqual(expect.arrayContaining([
+      expect.objectContaining({ rule: "owned-cc-excess", identity: expect.stringContaining(bad) }),
+    ]))
+
+    const branch = fx.git("branch", "--show-current")
+    fx.git("checkout", "-b", "side")
+    await fx.write("side.md", "side\n")
+    fx.commit("side")
+    fx.git("checkout", branch)
+    await fx.write("main.md", "main\n")
+    fx.commit("main")
+    fx.git("-c", "user.name=guard", "-c", "user.email=guard@example.test", "merge", "--no-ff", "--no-commit", "side")
+    await fx.write(file, valid)
+    fx.commit("merge excessive wiring")
+    const merge = fx.git("rev-parse", "HEAD")
+    const merged = await fx.run("--commit", "HEAD", "--changed-since", base)
+    expect(merged.code).toBe(1)
+    expect(merged.violations).toEqual(expect.arrayContaining([
+      expect.objectContaining({ rule: "owned-cc-excess", identity: expect.stringContaining(merge) }),
+    ]))
+
+    const a = "packages/core/src/a.ts"
+    const b = "packages/core/src/b.ts"
+    await fx.write(a, 'import { send } from "./b"\nexport function entry(x: number) { return send(x) + 1 }\n')
+    await fx.write(b, "export function send(x: number) { return x }\n")
+    fx.commit("relay baseline")
+    const relayBase = fx.git("rev-parse", "HEAD")
+    await fx.write(a, 'import { send } from "./b"\nexport function entry(x: number) { return send(x) }\n')
+    fx.commit("caller")
+    await fx.write(b, "function sink(x: number) { return x }\nexport function send(x: number) { return sink(x) }\n")
+    fx.commit("callee")
+    const callee = fx.git("rev-parse", "HEAD")
+    const relay = await fx.run("--commit", "HEAD", "--changed-since", relayBase)
+    expect(relay.code).toBe(1)
+    expect(relay.violations).toEqual(expect.arrayContaining([
+      expect.objectContaining({ rule: "no-relay-chain", identity: expect.stringContaining(callee) }),
+    ]))
+  })
+
   test("fallback 补齐 .then(ok, fallback)，放行仅处理错误句柄；swallow 拦截纯日志 catch", () => {
     const thenFallback = 'const v = fetch(u).then((x) => x, () => "default")'
     expect(syntax(sourceFiles(new Map([["a.ts", thenFallback]])))("a.ts").get("fallback")).toHaveLength(1)

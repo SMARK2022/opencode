@@ -35,6 +35,7 @@ import {
 } from "./core/scope"
 import {
   prepareLint,
+  rangeDiff,
   withSnapshots,
   type Snapshot,
 } from "./core/snapshot"
@@ -64,14 +65,37 @@ async function analyze(scope: CheckScope, snapshot: Snapshot, previous?: Snapsho
 
   const boundary = boundaries(current, dependencies, scope.partial)
   const { findings, functions } = inspectFiles(scope, current, dependencies, inScope, false)
-  const structure = structuralScope(inScope, current, prior)
-  if (structure.changed.length) {
+  const inspectStructure = (current: SourceView, prior: SourceView | undefined, files: string[]) => {
+    const structure = structuralScope(files, current, prior)
+    if (!structure.changed.length) return []
     const changed = new Set(structure.changed)
-    const after = scanStructural(dependencies.bundle(structure.changed), changed)
-    const baseline = scanStructural(baseGraph?.bundle(structure.previous) ?? new Map(), new Set(structure.previous))
-    for (const { rule, file, line, value, identity } of compareStructural(baseline, after, changed))
-      findings.push({ rule, file, line, identity, value })
+    const context = [...new Set([...files.filter(isRuntimeSource), ...structure.previous])]
+    const after = scanStructural(moduleGraph(current, scope.repo).bundle(context), changed)
+    const baseline = scanStructural(
+      prior ? moduleGraph(prior, scope.repo).bundle(context) : new Map(),
+      new Set(structure.previous),
+    )
+    return compareStructural(baseline, after, changed)
   }
+  if (!scope.inventory && scope.commitRef && scope.since) {
+    for (const change of rangeDiff(scope.repo, scope.since, scope.commitRef, true).changes) {
+      const selected = new Set([...(scope.only ?? []), ...change.rows.flatMap(row => [row.file, row.old])])
+      if (![...selected].some(isRuntimeSource)) continue
+      await withSnapshots(
+        { ...scope, commitRef: change.commit, since: undefined },
+        async (snapshot, previous) => {
+          const current = await sourceView(snapshot, selected)
+          const prior = previous ? await sourceView(previous, selected) : undefined
+          for (const hit of inspectStructure(current, prior, current.files.filter(file => selected.has(file))))
+            findings.push({
+              ...hit,
+              identity: change.commit + "::" + hit.identity,
+              message: change.label + ": " + hit.message,
+            })
+        },
+      )
+    }
+  } else findings.push(...inspectStructure(current, prior, inScope))
   findings.push(...(await workflowFindings(snapshot, scope.only)))
   if (!scope.feedback && !scope.args.includes("--write-baseline")) {
     const files = scope.lintAll ? undefined : scope.only
