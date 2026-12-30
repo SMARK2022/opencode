@@ -12,6 +12,8 @@ import { Config } from "@/config/config"
 import { ChildProcessSpawner, ExitCode, ProcessId, makeHandle } from "effect/unstable/process/ChildProcessSpawner"
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellTool } from "../../src/tool/shell"
+import { BackgroundJob } from "@/background/job"
+import { Session } from "@/session/session"
 import { Filesystem } from "@/util/filesystem"
 import { provideInstance, testInstanceStoreLayer, tmpdir, tmpdirScoped } from "../fixture/fixture"
 import { Permission } from "../../src/permission"
@@ -39,6 +41,8 @@ import { PermissionPrecheck } from "../../src/permission/precheck"
 const shellLayer = Layer.mergeAll(
   LayerNode.compile(
     LayerNode.group([
+      BackgroundJob.node,
+      Session.node,
       CrossSpawnSpawner.node,
       FSUtil.node,
       Plugin.node,
@@ -62,6 +66,8 @@ const reviewedShellEnv = Layer.mergeAll(
       PermissionSessionCache.node,
       PermissionCircuitBreaker.node,
       EventV2Bridge.node,
+      BackgroundJob.node,
+      Session.node,
       CrossSpawnSpawner.node,
       InstanceStore.node,
     ]),

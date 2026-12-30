@@ -9,6 +9,7 @@ import type { SessionID, MessageID } from "../session/schema"
 import * as Truncate from "./truncate"
 import { Agent } from "@/agent/agent"
 import type { CodeModeHost } from "./code-mode"
+import type { TaskPromptOps } from "./task"
 // 两代使用同一可见文本规则；领域数据与原始日志不经此投影清理。
 import { sanitizeVisibleText } from "@opencode-ai/core/util/terminal-text"
 
@@ -46,11 +47,13 @@ export type Context<M extends Metadata = Metadata> = {
   // 两个字段仅由 SessionTools 注入：父持有 Host，子持有真实持久化归属。
   codeMode?: CodeModeHost
   executeParent?: string
-  extra?: { [key: string]: unknown }
+  extra?: { promptOps?: TaskPromptOps; [key: string]: unknown }
   messages: SessionV1.WithParts[]
   metadata(input: { title?: string; metadata?: M; delivery?: "durable" | "ephemeral" }): Effect.Effect<void>
   ask(input: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">): Effect.Effect<void>
 }
+
+export type PromptContext = Context & { extra: { promptOps: TaskPromptOps } }
 
 export interface ExecuteResult<M extends Metadata = Metadata> {
   title: string

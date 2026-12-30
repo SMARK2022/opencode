@@ -1901,6 +1901,67 @@ it.instance(
   30_000,
 )
 
+const reportedTask = Effect.gen(function* () {
+  const { llm, dir } = yield* useServerConfig(providerCfg)
+  const sessions = yield* Session.Service
+  const prompt = yield* SessionPrompt.Service
+  const registry = yield* ToolRegistry.Service
+  const parent = yield* sessions.create({
+    title: "Pinned",
+    permission: [{ permission: "*", pattern: "*", action: "allow" }],
+  })
+  const turn = yield* seed(parent.id, { finish: "stop" })
+  const release = path.join(dir, "release")
+  const command = `bun -e "while (!(await Bun.file(Bun.argv[1]).exists())) await Bun.sleep(25); console.log('done')" "${release}"`
+  yield* llm.tool("bash", { command, background: true })
+  yield* llm.push(reply().text("Started tests").stop(), reply().text("parent ack").stop())
+  const ctx = {
+    sessionID: parent.id,
+    messageID: turn.assistant.id,
+    agent: "build",
+    abort: AbortSignal.any([]),
+    messages: [],
+    metadata: () => Effect.void,
+    ask: () => Effect.void,
+    extra: { promptOps: yield* prompt.taskOps() },
+  }
+  const tools = yield* registry.named()
+  const launched = yield* tools.task.execute({
+    description: "inspect bug", subagent_type: "general", prompt: "run tests", background: true,
+  }, ctx)
+  yield* llm.wait(3)
+  const reports = sessions.messages({ sessionID: parent.id }).pipe(Effect.map((messages) =>
+    messages.flatMap(msg => msg.parts.flatMap(part => part.type === "text" && part.synthetic ? [part.text] : [])),
+  ))
+  return { llm, registry, ctx, release, command, reports, id: launched.metadata.sessionId }
+})
+
+it.instance("cancels a reported subagent that still owns a background shell", Effect.fnUntraced(function* () {
+  const { id, ctx, registry } = yield* reportedTask
+  const jobs = yield* BackgroundJob.Service
+  const cancel = (yield* registry.all()).find((tool) => tool.id === "cancel")
+  if (!cancel) throw new Error("cancel is missing")
+  const shell = (yield* jobs.list()).find(job => job.type === "shell" && job.metadata?.sessionId === id)
+  if (!shell) throw new Error("shell is missing")
+  const result = yield* cancel.execute({ ids: [id] }, ctx)
+  expect(result.output).toContain(`Cancelled ${id}`)
+  expect((yield* jobs.get(shell.id))?.status).toBe("cancelled")
+}))
+
+it.instance("reports immediately with running background work and again after the shell exits", Effect.fnUntraced(function* () {
+  const { reports, release, command, id, llm } = yield* reportedTask
+  const first = yield* reports
+  expect(first[0]).toContain(`<background-result kind="subagent" sessionID="${id}" state="running"`)
+  expect(first[0]).toContain("Started tests")
+  expect(first[0]).toContain(command)
+  yield* llm.push(reply().text("Tests green").stop(), reply().text("parent ack").stop())
+  yield* Effect.promise(() => Bun.write(release, "go"))
+  yield* llm.wait(5)
+  const second = yield* reports
+  expect(second[1]).toContain(`<background-result kind="subagent" sessionID="${id}" state="completed"`)
+  expect(second[1]).toContain("Tests green")
+}))
+
 it.instance(
   "cancel propagates from running task tool to child session",
   () =>

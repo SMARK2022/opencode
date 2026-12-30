@@ -54,6 +54,11 @@ import { Process } from "@/util/process"
 import { Cause, Deferred, Effect, Exit, Latch, Layer, Option, Scope, Context, Schema, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
+import { cancelWork } from "@/tool/cancel"
+import { EventV2 } from "@opencode-ai/core/event"
+import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
+import { BackgroundJob } from "@/background/job"
+import { BackgroundResult } from "@/background/result"
 import { SessionRunState } from "./run-state"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { GOAL_BLOCKED_PENDING_TRANSITION, type GoalTurnContext } from "@/tool/goal"
@@ -328,6 +333,8 @@ function titleUserText(message: SessionV1.WithParts) {
     .trim()
 }
 
+export type Turn = { report?: BackgroundResult.Report; reply?: SessionRunState.Reply; receipt?: boolean }
+
 export interface Interface {
   readonly generateTitle: (sessionID: SessionID) => Effect.Effect<Session.Info, TitleError | Session.NotFound>
   readonly cancel: (sessionID: SessionID) => Effect.Effect<void>
@@ -372,6 +379,8 @@ const layer = Layer.effect(
     const scope = yield* Scope.Scope
     const instruction = yield* Instruction.Service
     const state = yield* SessionRunState.Service
+    const jobs = yield* BackgroundJob.Service
+    const turns = yield* KeyedMutex.make<SessionID>()
     const revert = yield* SessionRevert.Service
     const summary = yield* SessionSummary.Service
     const sys = yield* SystemPrompt.Service
@@ -381,30 +390,80 @@ const layer = Layer.effect(
     // #364：goal 服务：用于 break 点检查 active goal 并注入续跑 prompt
     const goalSvc = yield* SessionGoal.Service
     // 重叠取消共享同一Exit，不能排队后重新读取replacement runner。
-    const cancelFlights = new Map<SessionID, Deferred.Deferred<Exit.Exit<void>>>()
+    const cancelFlights = new Map<SessionID, () => Effect.Effect<void>>()
     // Service级单槽继续warm复用；删除/dispose与Service退出按各自生命周期退休其强引用。
     const promptCache = PromptWindowCache.acquire()
     yield* Effect.addFinalizer(() => Effect.sync(() => PromptWindowCache.release(promptCache)))
 
     const database = yield* Database.Service
     const { db } = database
-    const ops = Effect.fn("SessionPrompt.ops")(function* () {
+    type Origin = Turn & { scope: Scope.Scope; run?: BackgroundResult.Run }
+    const origins = new Map<MessageID, Origin>()
+    const publish = Effect.fnUntraced(function* (message: Effect.Success<ReturnType<typeof createUserMessage>>, origin?: Origin) {
+      const info = message.info
+      if (origin) {
+        if (origin.receipt) {
+          const current = yield* sessions.get(info.sessionID, { request: false }).pipe(Effect.orDie)
+          info.agent = current.agent ?? info.agent
+          info.model = yield* currentModel(info.sessionID)
+        }
+        if (origin.reply) info.time.created = Date.now()
+        origins.set(info.id, { scope: origin.scope, run: origin.run, report: origin.report })
+        yield* Scope.addFinalizer(origin.scope, Effect.gen(function* () {
+          origins.delete(info.id)
+          const usage = origin.reply && Option.getOrUndefined(yield* Effect.serviceOption(SessionRequestUsage.Service))
+          if (!usage) return
+          const key = { sessionID: info.sessionID, requestID: info.id }
+          const request = yield* usage.get(key)
+          if (request?.status === "running" && !request.assistantCount) yield* usage.complete({ ...key, status: "aborted" })
+        }))
+      }
+      yield* sessions.updateMessage(info)
+      yield* Effect.forEach(message.parts, part => sessions.updatePart(part), { discard: true })
+    })
+    const forTurn = (user: SessionV1.User) => {
+      const origin = origins.get(user.goalTurnID ?? user.id)
+      return { origin, report: origin?.report, provide: Effect.provideService(BackgroundResult.Run, origin?.run) }
+    }
+    const remind = Effect.fnUntraced(function* (ids: SessionID[], text: string) {
+      for (const sessionID of ids) {
+        const { revert } = yield* sessions.get(sessionID).pipe(Effect.orDie)
+        const boundary = yield* Database.withSync(database, db => CompactionBoundary.latest(db, sessionID))
+        const rows = yield* sessions.messages({
+          sessionID, fromMessageID: revert ? undefined : boundary?.tailStartID ?? boundary?.markerID,
+        }).pipe(Effect.orDie)
+        const end = revert && rows.findIndex(m => m.info.id === revert.messageID) + Number(!!revert.partID)
+        const tail = MessageV2.filterCompacted(rows.slice(0, end)).at(-1)
+        if (tail) yield* sys.remind(sessionID, tail.info.id, text)
+      }
+    })
+    const turn: TaskPromptOps["turn"] = (id, report, work) => Effect.gen(function* () {
+      const task = report && !report.finish
+      const reply = yield* state.reply(id, task ? undefined : report?.owners ?? [])
+      const run = work({ report, reply })
+      return yield* turns.withLock(id)(task ? run.pipe(Effect.onInterrupt(() => cancelSession(id, reply.cancel))) : run)
+    }).pipe(Effect.scoped)
+    const ops = Effect.fn("SessionPrompt.ops")(function* (task?: BackgroundResult.Report) {
       return {
-        cancel: cancelSession,
+        task, turn, remind,
+        cancel: (id, caller) => cancelWork(jobs, caller, id).pipe(Effect.asVoid),
         resolvePromptParts: (template: string) => resolvePromptParts(template),
-        prompt: (input: PromptInput) => prompt(input).pipe(Effect.catch(Effect.die)),
+        prompt: (input, turn) => startPrompt(input, turn).pipe(Effect.orDie),
       } satisfies TaskPromptOps
     })
 
     // #216：复用取消owner递归收尾子会话，保留冻结ID、runner等待与原子结算順序。
-    const cancelSession: TaskPromptOps["cancel"] = Effect.fn("SessionPrompt.cancel")((sessionID: SessionID, closingJobID?: string) =>
+    const cancelSession = Effect.fn("SessionPrompt.cancel")((sessionID: SessionID, stop?: Effect.Effect<void>): Effect.Effect<void> =>
       Effect.uninterruptibleMask((restore) => {
         const inFlight = cancelFlights.get(sessionID)
-        // 内部 finalizer 加入自己的取消 flight 会互等；外部 caller 继续共享完整 Exit。
-        if (inFlight) return closingJobID !== undefined ? Effect.void : restore(Deferred.await(inFlight).pipe(Effect.flatMap((exit) => exit)))
+        if (inFlight) return stop ?? restore(inFlight())
         // 登记后由共享清理持有完整生命周期；首发请求断开也必须完成消息、用量和后代结算。
         const flight = Deferred.makeUnsafe<Exit.Exit<void>>()
-        cancelFlights.set(sessionID, flight)
+        const request = { stop, whole: !stop }
+        cancelFlights.set(sessionID, () => {
+          request.whole = true
+          return Deferred.await(flight).pipe(Effect.flatten)
+        })
         return Effect.gen(function* () {
           yield* Effect.logInfo("cancel", { "session.id": sessionID })
           // SessionRunState 提供真实活动身份，Session.children 只追溯其祖先链，保留空闲中间节点。
@@ -416,8 +475,8 @@ const layer = Layer.effect(
           const snapshot = yield* MessageV2.cancelSnapshot(sessionID, { includeHidden: true }).pipe(Effect.provideService(Database.Service, database))
           const pending = snapshot.pendingAssistantIDs
           const orphanIDs = snapshot.orphanUserIDs
-          // 内部首发仍负责消息与后代结算，只把正在关闭的自身作业交回原 scope。
-          yield* state.cancel(sessionID, closingJobID)
+          yield* state.cancel(sessionID, request, children.map(child => cancelSession(child.id)))
+          if (!request.whole) return
           yield* Effect.forEach(pending, (messageID) => abortPendingAssistant(sessionID, messageID).pipe(Effect.ignore), {
             discard: true,
           })
@@ -430,7 +489,6 @@ const layer = Layer.effect(
               yield* usage.complete({ sessionID, requestID, status: "aborted", timeCompleted: Date.now() })
             }), { discard: true })
           }
-          yield* Effect.forEach(children, (child) => cancelSession(child.id), { discard: true })
         }).pipe(
           Effect.onExit((exit) =>
             Effect.gen(function* () {
@@ -664,6 +722,7 @@ const layer = Layer.effect(
 
     const handleSubtask = Effect.fn("SessionPrompt.handleSubtask")(function* (input: {
       task: SessionV1.SubtaskPart
+      report?: BackgroundResult.Report
       model: Provider.Model
       lastUser: SessionV1.User
       sessionID: SessionID
@@ -672,7 +731,7 @@ const layer = Layer.effect(
     }) {
       const { task, model, lastUser, sessionID, session, msgs } = input
       const ctx = yield* InstanceState.context
-      const promptOps = yield* ops()
+      const promptOps = yield* ops(input.report)
       const { task: taskTool } = yield* registry.named()
       const taskModel = task.model ? yield* getModel(task.model.providerID, task.model.modelID, sessionID) : model
       // #139：agent 校验在创建 running part 之前，避免未知 agent 留下粘滞 running 工具
@@ -1547,19 +1606,31 @@ const layer = Layer.effect(
           part,
         })
       }
-
-      yield* sessions.updateMessage(info)
-      for (const part of parts) yield* sessions.updatePart(part)
-
       return { info, parts }
     }, Effect.scoped)
 
-    const prompt: (input: PromptInput) => Effect.Effect<SessionV1.WithParts, Image.Error> = Effect.fn(
-      "SessionPrompt.prompt",
-    )(function* (input: PromptInput) {
+    const startPrompt = Effect.fnUntraced(function* (input: PromptInput, turn?: Turn) {
+      const run = Option.getOrUndefined(yield* Effect.serviceOption(BackgroundResult.Run))
+      const origin = run || turn ? { scope: yield* Effect.scope, run, ...turn } : undefined
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       yield* revert.cleanup(session)
       const message = yield* createUserMessage(input)
+      const reply = origin?.reply
+      const work = prompt(input, session, message, origin, reply ? runLoop(session.id) : loop({ sessionID: session.id }))
+      if (!reply || input.noReply) return yield* work
+      const finish = turn?.report?.finish
+      return yield* state.ensureRunning(
+        session.id, lastAssistant(session.id), finish ? work.pipe(Effect.onExit(finish)) : work, reply,
+      )
+    }, Effect.scoped)
+
+    const prompt = Effect.fn(
+      "SessionPrompt.prompt",
+    )(function* (
+      input: PromptInput, session: Session.Info, message: Effect.Success<ReturnType<typeof createUserMessage>>,
+      origin: Origin | undefined, run: Effect.Effect<SessionV1.WithParts>,
+    ) {
+      yield* publish(message, origin).pipe(write => origin?.receipt ? EventV2.withDeferredListeners(write) : write)
       // begin 位于用户消息保存之后，读取插件处理及默认模型解析后的真实消息描述。
       const reqUsage = Option.getOrUndefined(yield* Effect.serviceOption(SessionRequestUsage.Service))
       if (reqUsage) {
@@ -1593,7 +1664,7 @@ const layer = Layer.effect(
         }
         return message
       }
-      const result = yield* loop({ sessionID: input.sessionID })
+      const result = yield* run
       // 只有被更新parent合并的旧请求需要零计费闭合，既有终态不可二次覆盖。
       if (reqUsage && result.info.role === "assistant" && !result.info.summary) {
         const request = yield* reqUsage.get({ sessionID: input.sessionID, requestID: message.info.id })
@@ -1939,6 +2010,7 @@ const layer = Layer.effect(
           if (!user) throw new Error("No user message found in stream. This should never happen.")
           // 压缩期间可以提交新输入。技术消息仍拥有账本与授权，但不能用旧档位覆盖后到的选择。
           const lastUser = yield* workingUser(user)
+          const turn = forTurn(lastUser)
           const modelKey = `${lastUser.model.providerID}/${lastUser.model.modelID}/${lastUser.model.variant ?? ""}`
           // #557：model identity 改变 reasoning/media conversion，raw canonical 仍可复用但 chunks 必须清空。
           const nextEntry = {
@@ -2101,7 +2173,7 @@ const layer = Layer.effect(
                   // 注入 synthetic user message 作为续跑 prompt；ordinary/replan 只是同一操作的文本模式。
                   // noReply=true 避免递归触发 loop；source="system_continue" 供 request usage 追踪
                   // orDie 将 Image.Error 转为 defect，保持 runLoop 的 error 类型为 never
-                  yield* prompt({
+                  yield* startPrompt({
                     sessionID,
                     noReply: true,
                     source: "system_continue",
@@ -2128,7 +2200,7 @@ const layer = Layer.effect(
                         text: SessionGoal.continuationPrompt(goal, continuationMode, goalTurns > GOAL_LONG_RUN_TURN_THRESHOLD),
                       },
                     ],
-                  }).pipe(Effect.orDie)
+                  }, turn.origin).pipe(Effect.orDie)
                   yield* Effect.logInfo("goal continuation", {
                     goalTurns,
                     step,
@@ -2180,7 +2252,7 @@ const layer = Layer.effect(
                     ),
                 )
                 // marker 是 Goal 确认计数的身份依据；其余字段是同一消息的不可变展示快照。
-                yield* prompt({
+                yield* startPrompt({
                   sessionID,
                   noReply: true,
                   source: "system_continue",
@@ -2200,7 +2272,7 @@ const layer = Layer.effect(
                       text: SessionGoal.continuationPrompt(goal.value, "ordinary"),
                     },
                   ],
-                }).pipe(Effect.orDie)
+                }, turn.origin).pipe(Effect.orDie)
                 // 新 continuation 尚无回答，下一次迭代自然直派，不能再次补发。
                 continue
               }
@@ -2236,7 +2308,7 @@ const layer = Layer.effect(
           const task = tasks.pop()
 
           if (task?.type === "subtask") {
-            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs })
+            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs, report: turn.report }).pipe(turn.provide)
             continue
           }
 
@@ -2337,7 +2409,7 @@ const layer = Layer.effect(
                 synthetic: true,
               } as SessionV1.Part)
             }
-            const promptOps = yield* ops()
+            const promptOps = yield* ops(turn.report)
             // #159：decide 路径工具表恒为空，不 resolve 注册表
             // 空表同时驱动 system 的 WITHOUT any tools 文案
             const decide = isDecideAgent(agent)
@@ -2592,6 +2664,7 @@ const layer = Layer.effect(
             }
             return "continue" as const
           }).pipe(
+            turn.provide,
             Effect.ensuring(instruction.clear(handle.message.id)),
           )
           if (outcome === "break") break
@@ -2748,7 +2821,7 @@ const layer = Layer.effect(
         { parts },
       )
 
-      const result = yield* prompt({
+      const result = yield* startPrompt({
         sessionID: input.sessionID,
         messageID: input.messageID,
         model: userModel,
@@ -2771,8 +2844,8 @@ const layer = Layer.effect(
       generateTitle,
       // 公开 API 只转发会话 ID，集合回调附带的索引不能变成私有作业参数。
       cancel: (sessionID) => cancelSession(sessionID),
-      taskOps: ops,
-      prompt,
+      taskOps: () => ops(),
+      prompt: (input) => startPrompt(input),
       loop,
       compact,
       shell,
@@ -2916,6 +2989,7 @@ export const node = LayerNode.make({
     CrossSpawnSpawner.node,
     Instruction.node,
     SessionRunState.node,
+    BackgroundJob.node,
     SessionRevert.node,
     SessionSummary.node,
     SystemPrompt.node,

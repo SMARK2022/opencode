@@ -47,6 +47,7 @@ for (const name of ["pwsh", "powershell", "cmd", "bash", "zsh", "sh", "dash", "k
       const schema = ToolJsonSchema.fromSchema(prompt.parameters)
       // 描述随真实shell变化，目标既有description仍为可选元数据，不能改成必填或移除。
       expect(Object.keys(schema.properties ?? {}).sort()).toEqual([
+        "background",
         "command",
         "compress_output",
         "description",

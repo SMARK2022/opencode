@@ -3,6 +3,7 @@ import { TaskPrompt } from "@opencode-ai/core/tool/task-prompt"
 import { ToolJsonSchema } from "./json-schema"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { BackgroundJob } from "@/background/job"
+import { BackgroundResult } from "@/background/result"
 import { Session } from "@/session/session"
 import { SessionID, MessageID } from "../session/schema"
 import { MessageV2 } from "../session/message-v2"
@@ -32,9 +33,13 @@ export function buildParentInspectedFilesSummary(messages: SessionV1.WithParts[]
 }
 
 export interface TaskPromptOps {
-  cancel(sessionID: SessionID, closingJobID?: string): Effect.Effect<void>
+  readonly task?: BackgroundResult.Report
+  remind(ids: SessionID[], text: string): Effect.Effect<void>
+  cancel(id: SessionID, caller: SessionID): Effect.Effect<void>
   resolvePromptParts(template: string): Effect.Effect<SessionPrompt.PromptInput["parts"]>
-  prompt(input: SessionPrompt.PromptInput): Effect.Effect<SessionV1.WithParts>
+  turn<A, E>(id: SessionID, report: BackgroundResult.Report | undefined,
+    work: (turn: SessionPrompt.Turn) => Effect.Effect<A, E>): Effect.Effect<A, E>
+  prompt(input: SessionPrompt.PromptInput, turn?: SessionPrompt.Turn): Effect.Effect<SessionV1.WithParts>
 }
 
 function inheritedTaskVariant(agent: Agent.Info, extra: Tool.Context["extra"], variant?: string) {
@@ -272,7 +277,8 @@ export const TaskTool = Tool.define(
         modelID: msg.info.modelID,
         providerID: msg.info.providerID,
       }
-      if (session) {
+      const resume = Effect.gen(function* () {
+        if (!session) return
         // setAgentModel 要求本轮模型；连同权限经同一 Session owner 回写，不依赖 promptOps 的副作用。
         yield* sessions.setPermission({ sessionID: session.id, permission: nextPermission })
         yield* sessions.setAgentModel({
@@ -285,7 +291,7 @@ export const TaskTool = Tool.define(
           },
           time: Date.now(),
         })
-      }
+      })
       const metadata = {
         parentSessionId: ctx.sessionID,
         sessionId: nextSession.id,
@@ -298,10 +304,11 @@ export const TaskTool = Tool.define(
         metadata,
       })
 
-      const ops = ctx.extra?.promptOps as TaskPromptOps
+      const ops = ctx.extra?.promptOps
       if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
 
-      const runTask = Effect.fn("TaskTool.runTask")(function* () {
+      const runTask = Effect.fn("TaskTool.runTask")(function* (turn: SessionPrompt.Turn) {
+        yield* resume
         const parts = yield* ops.resolvePromptParts(params.prompt)
 
         // [local-smark] 根据 inspected_files 参数传递父 session 的已读文件列表。
@@ -318,20 +325,6 @@ export const TaskTool = Tool.define(
           ? buildParentInspectedFilesSummary(ctx.messages, instance.worktree)
           : undefined
 
-        const resultText = Effect.fnUntraced(function* (result: SessionV1.WithParts) {
-          if (result.info.role === "assistant" && result.info.error) {
-            const message =
-              "message" in result.info.error.data && typeof result.info.error.data.message === "string"
-                ? result.info.error.data.message
-                : result.info.error.name
-            return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${message}`))
-          }
-          const failed = result.parts.findLast((item) => item.type === "tool" && item.state.status === "error")
-          if (failed?.type === "tool" && failed.state.status === "error") {
-            return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${failed.state.error}`))
-          }
-          return result.parts.findLast((item) => item.type === "text")?.text ?? ""
-        })
         const result = yield* ops.prompt({
           messageID: MessageID.ascending(),
           sessionID: nextSession.id,
@@ -344,8 +337,8 @@ export const TaskTool = Tool.define(
           parts: parentContext
             ? [...parts, { type: "text" as const, text: `<parent_context>\n${parentContext}\n</parent_context>` }]
             : parts,
-        })
-        let text = yield* resultText(result)
+        }, turn)
+        let text = yield* BackgroundResult.text(nextSession.id, result)
         // 子 agent 未产出文本时注入一轮温和提醒，让它至少回应任务需求。
         // 不限制工具/不覆盖指令/不强加格式——任务要求由主 agent 原始 prompt 已定义。
         // abort 已发生时跳过 nudge：已 aborted 的 signal 不会再触发 abort 事件，
@@ -361,8 +354,8 @@ export const TaskTool = Tool.define(
             variant: inherited,
             agent: next.name,
             parts: [{ type: "text" as const, text: NO_OUTPUT_NUDGE, synthetic: true }],
-          })
-          text = yield* resultText(retry)
+          }, turn)
+          text = yield* BackgroundResult.text(nextSession.id, retry)
         }
         // nudge 仍空（或 abort 跳过了 nudge）时回退静态提示，
         // 引导主 agent 用 task_id 恢复
@@ -371,124 +364,70 @@ export const TaskTool = Tool.define(
           text =
             "Subagent produced no output (may have been aborted or lacked required tools). You may resume this task with the task_id above to continue."
         }
-        // [local-smark] result 截断预算：32KB（约 8K tokens），防止大结果撑爆父上下文
-        const TASK_RESULT_MAX_CHARS = 32_000
-        if (text.length > TASK_RESULT_MAX_CHARS) {
-          text = text.slice(0, TASK_RESULT_MAX_CHARS) + "\n...[truncated]"
-        }
-        return text
+        return BackgroundResult.limit(text)
       })
 
+      const jobID = nextSession.id
+      const owners = BackgroundResult.owners(ctx.sessionID, ops.task)
       const inject = Effect.fn("TaskTool.injectBackgroundResult")(function* (
         // #507：inject 是子任务完成后注入父会话的 synthetic 结果文本，不属于创建时回执，
         // 不挂 invalid notice（notice 只随 started/updated/completed 回执出现）。
-        state: "completed" | "error",
-        text: string,
+        state: Exclude<BackgroundJob.Status, "running">,
+        text = "Subagent cancelled",
       ) {
-        const currentParent = yield* sessions.get(ctx.sessionID)
-        yield* ops
-          .prompt({
-            sessionID: ctx.sessionID,
-            agent: currentParent.agent ?? ctx.agent,
-            variant: variant?.includes("persistent") || currentParent.model?.variant?.includes("persistent")
-              ? currentParent.model?.variant : variant,
-            parts: [
-              {
-                type: "text",
-                synthetic: true,
-                text: renderOutput({
-                  sessionID: nextSession.id,
-                  state,
-                  summary:
-                    state === "completed"
-                      ? `Background task completed: ${params.description}`
-                      : `Background task failed: ${params.description}`,
-                  text,
-                }),
-              },
-            ],
-          })
-          .pipe(Effect.ignore, Effect.forkIn(scope, { startImmediately: true }))
+        const notice = yield* BackgroundResult.subagent(background, jobID, params.description, state, text)
+        yield* BackgroundResult.deliver(sessions, ops, owners, notice, { agent: ctx.agent, variant })
       })
-
-      const notify = Effect.fn("TaskTool.notifyBackgroundResult")(function* (jobID: string) {
-        yield* background.wait({ id: jobID }).pipe(
-          Effect.flatMap((result) => {
-            if (result.info?.status === "completed") return inject("completed", result.info.output ?? "")
-            if (result.info?.status === "error") return inject("error", result.info.error ?? "")
-            return Effect.void
-          }),
-          Effect.forkIn(scope, { startImmediately: true }),
-        )
-      })
-
-      if (yield* background.extend({ id: nextSession.id, run: runTask() })) {
-        return {
-          title: params.description,
-          program: { value: { sessionID: nextSession.id, status: "running", content: BACKGROUND_UPDATED } },
-          metadata: {
-            ...metadata,
-            background: true,
-            jobId: nextSession.id,
-          },
-          output: renderOutput({
-            sessionID: nextSession.id,
-            state: "running",
-            summary: "Background task updated",
-            text: BACKGROUND_UPDATED,
-            // #507：background 回执同样挂 invalid notice（若有），与前台 output 合同一致；
-            // extend 更新回执与 started 同属「本次调用回执」，一致性挂载而非语义新增。
-            notice: invalidTaskIdNotice,
-          }),
-        }
+      const report = yield* BackgroundResult.report(scope, ops.task, owners, inject)
+      const work = (target = report) => ops.turn(jobID, target, runTask)
+      const extended = yield* background.extend({ id: jobID, run: work })
+      if (extended) {
+        yield* BackgroundResult.observe(background.wait({ id: jobID }))
+        return backgroundResult()
       }
 
-      // 注册与中断共用一个实际作业身份，Prompt 不用从会话 ID 还原它。
-      const jobID = nextSession.id
-      const info = yield* background.start({
+      const notify = BackgroundResult.notify(background, jobID, report)
+
+      yield* background.start({
         id: jobID,
         type: id,
         title: params.description,
         metadata,
-        onPromote: Effect.all([
-          ctx.metadata({
-            title: params.description,
-            metadata: { ...metadata, background: true, jobId: nextSession.id },
-          }),
-          notify(nextSession.id),
-        ]),
-        // 作业自身正在退出，取消 owner 不能再等待这个 finalizer 关闭。
-        run: runTask().pipe(Effect.onInterrupt(() => ops.cancel(nextSession.id, jobID))),
+        report,
+        onPromote: ctx.metadata({
+          title: params.description,
+          metadata: { ...metadata, background: true, jobId: jobID },
+        }),
+        run: work(),
       })
 
       function backgroundResult() {
-        // running描述此次后台回执；最终结果继续通过BackgroundJob既有通知交付。
+        const text = extended ? BACKGROUND_UPDATED : BACKGROUND_STARTED
         return {
           title: params.description,
-          program: { value: { sessionID: nextSession.id, status: "running", content: BACKGROUND_STARTED } },
+          program: { value: { sessionID: nextSession.id, status: "running", content: text } },
           metadata: {
             ...metadata,
             background: true,
-            jobId: info.id,
+            jobId: jobID,
           },
           output: renderOutput({
             sessionID: nextSession.id,
             state: "running",
-            summary: "Background task started",
-            text: BACKGROUND_STARTED,
-            // #507：background 启动回执同样挂 invalid notice（若有），与前台 output 合同一致
+            summary: extended ? "Background task updated" : "Background task started",
+            text,
             notice: invalidTaskIdNotice,
           }),
         }
       }
 
       if (runInBackground) {
-        yield* notify(info.id)
+        yield* notify
         return backgroundResult()
       }
 
       const runCancel = yield* EffectBridge.make()
-      const cancel = ops.cancel(nextSession.id)
+      const cancel = yield* Effect.cached(ops.cancel(jobID, ctx.sessionID))
 
       function onAbort() {
         runCancel.fork(cancel)
@@ -504,7 +443,8 @@ export const TaskTool = Tool.define(
               background.wait({ id: nextSession.id }).pipe(Effect.map((waited) => waited.info)),
               background.waitForPromotion(nextSession.id),
             )
-            if (result?.metadata?.background === true) return backgroundResult()
+            if (result?.metadata?.background === true)
+              return yield* Effect.as(notify, backgroundResult())
             if (result?.status === "error") return yield* Effect.fail(new Error(result.error ?? "Task failed"))
             if (result?.status === "cancelled") return yield* Effect.fail(new Error("Task cancelled"))
             return {
@@ -521,10 +461,7 @@ export const TaskTool = Tool.define(
             }
           }),
         (_, exit) =>
-          Effect.gen(function* () {
-            if (Exit.hasInterrupts(exit))
-              yield* Effect.all([cancel, background.cancel(nextSession.id)], { discard: true })
-          }).pipe(
+          (Exit.hasInterrupts(exit) ? cancel : Effect.void).pipe(
             Effect.ensuring(
               Effect.sync(() => {
                 ctx.abort.removeEventListener("abort", onAbort)

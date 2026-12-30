@@ -71,6 +71,8 @@ const { makeRuntime } = await import("../src/effect/run-service")
 const { Plugin } = await import("../src/plugin")
 const { RuntimeFlags } = await import("../src/effect/runtime-flags")
 const { Truncate } = await import("../src/tool/truncate")
+const { BackgroundJob } = await import("../src/background/job")
+const { Session } = await import("../src/session/session")
 const { ShellTool } = await import("../src/tool/shell")
 const { Shell } = await import("@opencode-ai/core/shell")
 const { SessionID, MessageID } = await import("../src/session/schema")
@@ -310,7 +312,7 @@ async function makeHarness(fixture: ShellIntent, model?: ProviderModule.Model) {
   const def = await Effect.runPromise(Effect.gen(function* () {
     const info = yield* ShellTool
     return yield* info.init()
-  }).pipe(Effect.provide(layer), Effect.provideService(InstanceRef, makeInstance(cwd))))
+  }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(InstanceRef, makeInstance(cwd))))
   const parameters = def.parameters
   // 工具可提供专用JSON schema；使用生产公开的最终schema，保留实际交给模型的字段说明。
   const schema = def.jsonSchema ?? ToolJsonSchema.fromTool({ ...def, id: ShellTool.id })
@@ -348,7 +350,7 @@ async function makeHarness(fixture: ShellIntent, model?: ProviderModule.Model) {
         const info = yield* ShellTool
         const current = yield* info.init()
         return yield* current.execute(value, context(id, value.command))
-      }).pipe(Effect.provide(layer), Effect.provideService(InstanceRef, makeInstance(cwd))))
+      }).pipe(Effect.scoped, Effect.provide(layer), Effect.provideService(InstanceRef, makeInstance(cwd))))
     } finally {
       Object.keys(process.env).forEach((key) => delete process.env[key])
       Object.assign(process.env, saved)
@@ -380,7 +382,7 @@ function shellLayer() {
     // 工具组镜像 test/tool/shell.test.ts 的 LayerNode 组合；替换 Config/Plugin/Agent 避免
     // 评测进程拉起真实 Provider/Auth 与用户插件链，Agent 死缺陷只在缺 truncated 标记时暴露。
     LayerNode.compile(
-      LayerNode.group([CrossSpawnSpawner.node, FSUtil.node, Plugin.node, Truncate.node, Config.node, Agent.node, RuntimeFlags.node]),
+      LayerNode.group([CrossSpawnSpawner.node, BackgroundJob.node, Session.node, FSUtil.node, Plugin.node, Truncate.node, Config.node, Agent.node, RuntimeFlags.node]),
       [
         [Config.node, config],
         [Plugin.node, plugin],

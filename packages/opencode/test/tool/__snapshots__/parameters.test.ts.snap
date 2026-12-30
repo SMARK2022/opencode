@@ -20,6 +20,10 @@ exports[`tool parameters JSON Schema (wire shape) bash 1`] = `
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "background": {
+      "description": "Run the command in the background and return immediately. You will be notified when it completes.",
+      "type": "boolean",
+    },
     "command": {
       "description": "The native script to execute in the configured shell. JSON decoding happens once; use native quoting and newlines, without extra escaping.",
       "type": "string",
@@ -33,7 +37,7 @@ exports[`tool parameters JSON Schema (wire shape) bash 1`] = `
       "type": "string",
     },
     "timeout": {
-      "description": "Optional timeout in milliseconds",
+      "description": "Optional timeout in milliseconds. With background: true, only an explicit timeout stops the command.",
       "exclusiveMinimum": 0,
       "maximum": 9007199254740991,
       "minimum": -9007199254740991,

@@ -745,9 +745,11 @@ async function gatherSkills(input: ComputeContextDataInput) {
 }
 
 // 两份 Task 参数都是手工运输的完整 JSON；字段说明也参与字符估算，不能当作自动生成资产排除。
-export function resolveToolDescriptions(paths: ContextUsagePaths, background = enabledByExperimental("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS")) {
+export function resolveToolDescriptions(
+  paths: ContextUsagePaths,
+  background = Effect.runSync(boolean("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS").pipe(withDefault(true)).parse(ConfigProvider.fromEnv())),
+) {
   return Object.entries(EMBEDDED_TOOL_CATALOG).map(([name, entry]) => {
-    // TaskTool 默认广告 BaseParameters；后台开关开启才同时广告完整参数与后台运行说明。
     const parameters = name === "task" && !background ? EMBEDDED_TOOL_CATALOG.task.baseParameters : entry.parameters
     // V1 description 已从 Shell.guidance 消费共享 Git 文本；目录估算使用同一资产，旧 catalog 不再复制政策。
     const description = name === "bash" ? [GIT_SAFETY, SHELL_DESCRIPTION].join("\n\n") : name === "task"

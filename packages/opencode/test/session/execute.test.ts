@@ -69,6 +69,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}, http?: HttpClient.HttpCli
   LayerNode.compile(
     LayerNode.group([
       ToolRegistry.node,
+      BackgroundJob.node,
       Config.node,
       Database.node,
       FSUtil.node,
@@ -425,6 +426,7 @@ it.instance("debug execute uses the same native tool host", () =>
     }).pipe(Effect.provide(Layer.merge(provider.layer, Layer.mock(SessionPrompt.Service, {
       taskOps: () => Effect.succeed({
         cancel: () => Effect.die("Unexpected debug cancellation"),
+        turn: (_, __, run) => run({}), remind: () => Effect.void,
         resolvePromptParts: () => Effect.die("Unexpected debug prompt resolution"),
         prompt: () => Effect.die("Unexpected debug child prompt"),
       }),
@@ -486,6 +488,7 @@ const resolveTools = Effect.fn("TestExecute.resolveTools")(function* (
     // 默认夹具将意外模型调用暴露为错误；Task成功用例显式提供原promptOps边界。
     promptOps: promptOps ?? {
       cancel: () => Effect.die("Unexpected child Session cancellation"),
+      turn: (_, __, run) => run({}), remind: () => Effect.void,
       resolvePromptParts: () => Effect.die("Unexpected prompt expansion"),
       // Task 恢复用例在已创建子 Session 之后失败，验证身份而不额外发起模型请求。
       prompt: () => Effect.die("Unexpected provider turn"),
@@ -493,6 +496,26 @@ const resolveTools = Effect.fn("TestExecute.resolveTools")(function* (
   })
   return { tools: tools.tools, instructions: tools.instructions, sessions, session, processor, user, agent }
 })
+
+it.instance("returns the shell id and PID for a background command", () =>
+  Effect.gen(function* () {
+    const jobs = yield* BackgroundJob.Service
+    const fixture = yield* resolveTools()
+    const command = `bun -e "console.log('first'); console.log('second'); await Bun.sleep(60000)"`
+    const execute = fixture.tools.execute?.execute
+    if (!execute) throw new Error("execute is missing")
+    const result = yield* Effect.promise(() => Promise.resolve(execute({
+      code: `return await tools.$opencode.bash(${JSON.stringify({ command, background: true })})`,
+    }, { toolCallId: "call-background", abortSignal: new AbortController().signal, messages: [] })))
+    const value = JSON.parse(scriptResult(result).output)
+    expect(value.shellID).toStartWith("sh_")
+    expect(value.pid).toBeGreaterThan(0)
+    yield* pollWithTimeout(Effect.promise(() => Bun.file(value.fullOutputPath).text()).pipe(
+      Effect.map((text) => text.includes("second") ? text : undefined),
+    ), "command output never reached the file")
+    yield* jobs.cancel(value.shellID)
+  }),
+)
 
 it.instance("input block regular expressions reach the native grep tool intact", () =>
   Effect.gen(function* () {
@@ -954,6 +977,7 @@ background.instance("execute composes structured todos, answers and resumable ta
   const question = yield* Question.Service
   const fixture = yield* resolveTools(provider.model, undefined, {
     cancel: () => Effect.void,
+    turn: (_, __, run) => run({}), remind: () => Effect.void,
     resolvePromptParts: (text) => Effect.succeed([{type:"text", text}]),
     prompt: (input) => Effect.gen(function* () {
       const info = yield* sessions.updateMessage({

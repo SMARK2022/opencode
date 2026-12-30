@@ -3,13 +3,16 @@ import { InstanceState } from "@/effect/instance-state"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Runner } from "@/effect/runner"
 import { BackgroundJob } from "@/background/job"
-import { Effect, Latch, Layer, Scope, Context } from "effect"
+import { Effect, Fiber, Latch, Layer, Scope, Context } from "effect"
 import { Session } from "./session"
 import { SessionID } from "./schema"
 import { SessionActivity } from "@/session/activity"
 import { SessionStatus } from "./status"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceRef, WorkspaceRef } from "@/effect/instance-ref"
+
+type Running = Effect.Success<BackgroundJob.Interface["running"]>
+export type Reply = { id: SessionID; owners: readonly SessionID[]; cancel: Effect.Effect<void> }
 
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
@@ -20,13 +23,17 @@ export interface Interface {
   // 必须与 endRevert 配对使用（通过 Effect.acquireUseRelease 保证）。
   readonly beginRevert: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
   readonly endRevert: (sessionID: SessionID) => Effect.Effect<void>
-  readonly cancel: (sessionID: SessionID, closingJobID?: string) => Effect.Effect<void>
+  readonly cancel: (
+    sessionID: SessionID, request?: { stop?: Effect.Effect<void>; whole: boolean }, children?: Effect.Effect<void>[]
+  ) => Effect.Effect<void>
   // 供取消入口筛选活动子树；身份来自现有执行登记，不读取历史消息。
   readonly active: () => Effect.Effect<readonly string[]>
+  readonly reply: (id: SessionID, owners?: readonly SessionID[]) => Effect.Effect<Reply, never, Scope.Scope>
   readonly ensureRunning: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
     work: Effect.Effect<SessionV1.WithParts>,
+    reply?: Reply,
   ) => Effect.Effect<SessionV1.WithParts>
   readonly startExclusive: (
     sessionID: SessionID,
@@ -50,7 +57,7 @@ const layer = Layer.effect(
     const status = yield* SessionStatus.Service
     const events = yield* EventV2Bridge.Service
     // 按Session而非目录共享运行、撤回和维护登记，跨工作区不能绕过同一把锁。
-    const runners = new Map<SessionID, Runner.Runner<SessionV1.WithParts>>()
+    const runners = new Map<SessionID, Runner.Runner<SessionV1.WithParts> & { idle: Effect.Effect<void> }>()
     const reverting = new Set<SessionID>()
     const exclusive = new Map<SessionID, symbol>()
 
@@ -84,18 +91,19 @@ const layer = Layer.effect(
       const existing = data.runners.get(sessionID)
       if (existing) return existing
       const error = new SessionV1.AbortedError({ message: "Aborted" }).toObject()
-      const next = Runner.make<SessionV1.WithParts>(data.scope, {
+      const idle = yield* Latch.make()
+      const next = Object.assign(Runner.make<SessionV1.WithParts>(data.scope, {
         onIdle: Effect.gen(function* () {
           // 迟到idle既不能删除replacement，也不能把新运行的状态发布为空闲。
           if (data.owned.get(sessionID) === next) data.owned.delete(sessionID)
           if (data.runners.get(sessionID) !== next) return
           data.runners.delete(sessionID)
           yield* status.set(sessionID, { type: "idle" })
-        }),
+        }).pipe(Effect.ensuring(idle.open)),
         onCancel: events.publish(Session.Event.Error, { sessionID, error }).pipe(Effect.asVoid),
         onBusy: status.set(sessionID, { type: "busy" }),
         onInterrupt,
-      })
+      }), { idle: idle.await })
       data.runners.set(sessionID, next)
       data.owned.set(sessionID, next)
       return next
@@ -134,39 +142,37 @@ const layer = Layer.effect(
 
     const active = Effect.fn("SessionRunState.active")(function* () {
       // 复用真实 runner 与后台作业登记，不为取消建立另一套会话状态。
-      const jobs = yield* background.list()
+      const jobs = yield* background.running
       return [...new Set([
         ...runners.keys(),
         // 作业可直接以 Session ID 命名，也可通过 metadata 关联；归属最终由会话树查询筛选。
-        ...jobs.filter(job => job.status === "running")
+        ...jobs
           .flatMap(job => [job.id, job.metadata?.sessionId, job.metadata?.parentSessionId])
           .filter((id): id is string => typeof id === "string"),
       ])]
     })
 
-    const cancel = Effect.fn("SessionRunState.cancel")(function* (sessionID: SessionID, closingJobID?: string) {
+    const cancel: Interface["cancel"] = Effect.fn("SessionRunState.cancel")(function* (sessionID, request, children = []) {
       const data = yield* InstanceState.get(state)
       const existing = data.runners.get(sessionID)
-      const jobs = (yield* background.list()).filter(job => job.id !== closingJobID)
-      if (!existing) {
-        // 无 runner 时仍需取消可能残留的 background jobs
-        yield* Effect.all([cancelBackgroundJobs(background, sessionID, jobs), status.set(sessionID, { type: "idle" })], {
-          concurrency: "unbounded",
-          discard: true,
-        })
-        return
+      const actions = new Set([
+        cancelBackgroundJobs(sessionID, yield* background.running),
+        ...children,
+        existing?.cancel ?? status.set(sessionID, { type: "idle" }),
+      ])
+      if (request?.stop) {
+        actions.delete(request.stop)
+        yield* request.stop
+        if (!request.whole) return
       }
-      // 先固定本次jobs再并行取消，不能在runner发布idle后扫描新命令的作业。
-      yield* Effect.all([cancelBackgroundJobs(background, sessionID, jobs), existing.cancel], {
-        concurrency: "unbounded",
-        discard: true,
-      })
+      yield* Effect.all(actions, { concurrency: "unbounded", discard: true })
     })
 
-    const ensureRunning = Effect.fn("SessionRunState.ensureRunning")(function* (
+    const ensureRunning: Interface["ensureRunning"] = Effect.fn("SessionRunState.ensureRunning")(function* (
       sessionID: SessionID,
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
       work: Effect.Effect<SessionV1.WithParts>,
+      reply?: Reply,
     ) {
       const instance = yield* InstanceState.context
       const workspace = yield* InstanceState.workspaceID
@@ -177,7 +183,9 @@ const layer = Layer.effect(
       return yield* current.ensureRunning(tracked.pipe(
         Effect.provideService(InstanceRef, instance),
         Effect.provideService(WorkspaceRef, workspace),
-      ))
+      ), reply && {
+        owner: reply, wait: Effect.andThen(current.idle, () => ensureRunning(sessionID, onInterrupt, work, reply)),
+      })
     })
 
     // #482：compaction/cleanup 的独占执行入口——复用 shell runner 的并发控制，
@@ -232,21 +240,31 @@ const layer = Layer.effect(
         .pipe(Effect.catchTag("RunnerBusy", () => Effect.fail(busyError(sessionID))))
     })
 
+    const reply = Effect.fnUntraced(function* (id: SessionID, owners?: readonly SessionID[]) {
+      const entry: Reply = { id, owners: owners ?? [], cancel: Effect.void }
+      if (owners) {
+        entry.cancel = Fiber.interrupt(yield* Effect.fiber)
+        yield* background.track(entry)
+      }
+      const current = runners.get(id)
+      if (current?.busy) yield* current.idle
+      return entry
+    })
+
     // 暴露身份快照供上层收窄查询，取消与终态处理仍沿原有 runner/作业 owner 执行。
-    return Service.of({ assertNotBusy, assertNotReverting, beginRevert, endRevert, active, cancel, ensureRunning, startExclusive, startShell })
+    return Service.of({ assertNotBusy, assertNotReverting, beginRevert, endRevert, active, reply, cancel, ensureRunning, startExclusive, startShell })
   }),
 )
 
 const cancelBackgroundJobs = Effect.fn("SessionRunState.cancelBackgroundJobs")(function* (
-  background: BackgroundJob.Interface,
   sessionID: SessionID,
-  jobs: ReadonlyArray<BackgroundJob.Info>,
+  jobs: Running,
 ) {
   const pending = new Set<string>([sessionID])
   const cancelled = new Set<string>()
-  const matches = (job: BackgroundJob.Info) => {
-    if (job.status !== "running") return false
+  const matches = (job: (typeof jobs)[number]) => {
     if (cancelled.has(job.id)) return false
+    if (job.owners.length) return job.id === sessionID || job.owners.includes(sessionID)
     if (pending.has(job.id)) return true
     if (typeof job.metadata?.sessionId === "string" && pending.has(job.metadata.sessionId)) return true
     return typeof job.metadata?.parentSessionId === "string" && pending.has(job.metadata.parentSessionId)
@@ -256,12 +274,11 @@ const cancelBackgroundJobs = Effect.fn("SessionRunState.cancelBackgroundJobs")(f
     yield* Effect.forEach(
       batch,
       (job) =>
-        background.cancel(job.id).pipe(
+        job.cancel.pipe(
           Effect.tap(() =>
             Effect.sync(() => {
               cancelled.add(job.id)
               pending.add(job.id)
-              if (typeof job.metadata?.sessionId === "string") pending.add(job.metadata.sessionId)
             }),
           ),
         ),

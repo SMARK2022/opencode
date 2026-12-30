@@ -558,7 +558,7 @@ describe("context usage", () => {
     const previous = flags.map((key) => process.env[key])
     try {
       // 覆盖无开关、实验伞、专用关闭与单独开启；全部调用生产 resolver，不在测试中复制条件。
-      for (const [umbrella, dedicated, enabled] of [[undefined, undefined, false], ["true", undefined, true], ["true", "false", false], ["false", "yes", true]] as const) {
+      for (const [umbrella, dedicated, enabled] of [[undefined, undefined, true], ["true", undefined, true], ["true", "false", false], ["false", "yes", true]] as const) {
         for (const [key, value] of [[flags[0], umbrella], [flags[1], dedicated]] as const) {
           if (value === undefined) delete process.env[key]
           else process.env[key] = value

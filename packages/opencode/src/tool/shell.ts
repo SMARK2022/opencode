@@ -1,5 +1,12 @@
-import { Cause, Clock, Effect, Schema, Stream } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Schema, Scope, Stream } from "effect"
+import { Identifier } from "@opencode-ai/core/id/id"
+import { AppProcess } from "@opencode-ai/core/process"
+import { sanitizeVisibleText } from "@opencode-ai/core/util/terminal-text"
+import { escapeHtml } from "@/util/html"
+import { BackgroundJob } from "@/background/job"
+import { BackgroundResult } from "@/background/result"
 import os from "os"
+import { Session } from "@/session/session"
 import { createWriteStream } from "node:fs"
 import * as Tool from "./tool"
 import { ToolProgress } from "./progress"
@@ -26,7 +33,7 @@ import { Truncate } from "./truncate"
 import { Plugin } from "@/plugin"
 import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
-import { ShellPrompt, type Parameters } from "./shell/prompt"
+import { ShellPrompt } from "./shell/prompt"
 import { BashArity } from "@/permission/arity"
 import { PermissionPrecheck } from "@/permission/precheck"
 import { createAutoTextDecoder, type TextEncodingMode } from "@/util/text-decoding"
@@ -406,6 +413,9 @@ export const ShellTool = Tool.define(
     const trunc = yield* Truncate.Service
     const plugin = yield* Plugin.Service
     const flags = yield* RuntimeFlags.Service
+    const jobs = yield* BackgroundJob.Service
+    const sessions = yield* Session.Service
+    const scope = yield* Scope.Scope
     const defaultTimeoutMs = flags.bashDefaultTimeoutMs ?? 2 * 60 * 1000
 
     const cygpath = Effect.fn("ShellTool.cygpath")(function* (shell: string, text: string) {
@@ -521,6 +531,7 @@ export const ShellTool = Tool.define(
         cwd: string
         env: NodeJS.ProcessEnv
         timeout: number
+        ready?: Deferred.Deferred<{ pid: number; fullOutputPath?: string }>
         compressOutput: boolean
       // #128：输出文本编码策略
       encoding: TextEncodingMode
@@ -595,6 +606,7 @@ export const ShellTool = Tool.define(
       const code: number | null = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Effect.addFinalizer(closeSink)
+          if (input.ready) yield* archive("", true)
           // #126：按字节喂给自动解码器，避免 UTF-16 被 decodeText 当 UTF-8 破坏
           // #126：按字节喂解码器，解决 PowerShell/重定向 UTF-16 输出
           // #128：按 input.encoding 锁定或自动探测
@@ -655,6 +667,7 @@ export const ShellTool = Tool.define(
               const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env)).pipe(
                 Effect.tapCause(() => Effect.logError({ service: "tool.shell", message: "spawn failed", sessionID: ctx.sessionID, callID: ctx.callID })),
               )
+              if (input.ready) yield* Deferred.succeed(input.ready, { pid: Number(handle.pid), fullOutputPath: file || undefined })
               const output = Stream.runForEach(handle.all, (bytes) => onChunk(decoder.write(bytes))).pipe(
                 Effect.ensuring(Effect.suspend(() => onChunk(decoder.end()))),
               )
@@ -670,7 +683,7 @@ export const ShellTool = Tool.define(
             return Effect.sync(() => ctx.abort.removeEventListener("abort", handler))
           })
 
-          const timeout = Effect.sleep(
+          const timeout = input.timeout === 0 ? Effect.never : Effect.sleep(
             `${Math.max(0, input.timeout + 100 - (clock.currentTimeMillisUnsafe() - started))} millis`,
           )
 
@@ -719,8 +732,9 @@ export const ShellTool = Tool.define(
       const diagnostic = hiddenDiag.snapshot()
       // 诊断采样遗漏也必须能恢复，不能因压缩禁用而省掉原始日志。
       // CLIXML解码可能净增长；呈现变化仍须生成并广告未经改写的原文。
-      const transformed = compressed.text !== raw
-      if (!file && (transformed || end.cut || compressed.stats.applied || compressed.stats.secretsRedacted > 0 || diagnostic.discardedChars > 0)) {
+      const sampled = compressed.text !== raw || compressed.stats.applied ||
+        compressed.stats.secretsRedacted > 0 || diagnostic.discardedChars > 0
+      if (!file && (sampled || end.cut)) {
         yield* archive(raw, false)
       }
       yield* Effect.when(Effect.logWarning("shell output archive unavailable", { callID: ctx.callID }), Effect.sync(() => archiveFailed))
@@ -760,7 +774,7 @@ export const ShellTool = Tool.define(
       }
 
       // 呈现变化与单独脱敏都广告原文路径，不能把收益布尔值当作恢复条件。
-      if (file && !cut && (transformed || compressed.stats.applied || compressed.stats.secretsRedacted > 0 || diagnostic.discardedChars > 0)) {
+      if (file && !cut && sampled) {
         output = `...output compacted or diagnostic frames sampled...\n\nFull output saved to: ${file}\n\n` + output
       }
 
@@ -796,7 +810,7 @@ export const ShellTool = Tool.define(
         code !== null && code !== 0 ||
         /error TS\d|SyntaxError|FAIL|Error:|✗/i.test(output)
       )
-      const outputPath = (transformed || cut || compressed.stats.applied || compressed.stats.secretsRedacted > 0 || diagnostic.discardedChars > 0) && file ? file : undefined
+      const outputPath = (sampled || cut) && file ? file : undefined
 
       return {
         title: input.command,
@@ -824,6 +838,77 @@ export const ShellTool = Tool.define(
         } },
       }
     })
+
+    const background = Effect.fnUntraced(function* (input: Parameters<typeof run>[0], ctx: Tool.PromptContext) {
+      const shellID = Identifier.create("sh", "ascending")
+      const ready = yield* Deferred.make<{ pid: number; fullOutputPath?: string }>()
+      return yield* Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
+        const ops = ctx.extra.promptOps
+        const owners = BackgroundResult.owners(ctx.sessionID, ops.task)
+        const inject = (state: Exclude<BackgroundJob.Status, "running">, text = "Cancelled") =>
+          BackgroundResult.deliver(sessions, ops, owners, {
+            type: "text",
+            synthetic: true,
+            text: BackgroundResult.render(
+              `kind="shell" id="${shellID}" state="${state}" command="${escapeHtml(input.command)}"`,
+              text,
+            ),
+            metadata: { source: "shell", shellID, state },
+          })
+        const report = yield* BackgroundResult.report(scope, ops.task, owners, inject)
+        yield* jobs.start({
+          id: shellID,
+          type: "shell",
+          title: input.command,
+          report,
+          metadata: { sessionId: ctx.sessionID, parentSessionId: owners[1], background: true },
+          // 工具所属的模型步骤正常结束也会 abort；交接后只有作业 scope 持有进程。
+          run: Effect.scoped(Effect.gen(function* () {
+            const result = yield* run({ ...input, ready }, {
+              ...ctx,
+              abort: yield* Effect.abortSignal,
+              metadata: () => Effect.void,
+            })
+            return sanitizeVisibleText(result.output)
+          })).pipe(
+            Effect.onExit((exit) => Exit.isFailure(exit)
+              ? Deferred.failCause(ready, exit.cause)
+              : Deferred.die(ready, new Error(exit.value))),
+            Effect.interruptible,
+          ),
+        })
+        const started = yield* restore(Effect.raceFirst(
+          Deferred.await(ready),
+          AppProcess.waitForAbort(ctx.abort).pipe(Effect.catch(() => Effect.interrupt)),
+        )).pipe(Effect.onInterrupt(() => jobs.cancel(shellID)))
+        yield* BackgroundResult.notify(jobs, shellID, report)
+        const output = [
+          `Command moved to the background (shell ID: ${shellID}).`,
+          `PID: ${started.pid}`,
+          ...(started.fullOutputPath ? [`Output is streaming to: ${started.fullOutputPath}`] : []),
+          "You will be notified automatically when the command finishes.",
+        ].join("\n")
+        const metadata = {
+          ...started, shellID, background: true, output, exit: null, truncated: false,
+          outputPath: started.fullOutputPath,
+        }
+        yield* ctx.metadata({ title: input.command, metadata })
+        return {
+          title: input.command,
+          output,
+          metadata,
+          program: { value: {
+            ...started, shellID, path: started.fullOutputPath,
+            content: output, exit: null, truncated: false, timedOut: false,
+          } },
+        }
+      }))
+    })
+
+    type Completed = Effect.Success<ReturnType<typeof run>>["metadata"]
+    type Metadata = Pick<Completed, "output" | "exit" | "truncated" | "outputPath"> & Partial<Completed> & {
+      shellID?: string; fullOutputPath?: string; pid?: number; background?: boolean
+    }
 
     return () =>
       Effect.gen(function* () {
@@ -859,22 +944,22 @@ export const ShellTool = Tool.define(
             truncated: Schema.Boolean,
             timedOut: Schema.Boolean,
             path: Schema.optionalKey(Schema.String),
+            shellID: Schema.optionalKey(Schema.String),
+            pid: Schema.optionalKey(Schema.Number),
+            fullOutputPath: Schema.optionalKey(Schema.String),
           }),
           // #557：shell 命令副作用不透明，只能使用短窗口 Patch best-effort 归因。
           worktree: "ambient",
-          execute: (params: Parameters, ctx: Tool.Context) =>
-            Effect.gen(function* () {
+          execute: (params: ShellPrompt.Parameters, ctx: Tool.PromptContext) =>
+            Effect.gen(function* (): Effect.fn.Return<Tool.ExecuteResult<Metadata>> {
               const instanceCtx = yield* InstanceState.context
               const cwd = params.workdir
                 ? yield* resolvePath(params.workdir, instanceCtx.directory, shell)
                 : instanceCtx.directory
-              if (params.timeout !== undefined && params.timeout < 0) {
-                throw new Error(`Invalid timeout value: ${params.timeout}. Timeout must be a positive number.`)
-              }
-              const timeout = params.timeout ?? defaultTimeoutMs
+              const timeout = params.timeout ?? (params.background ? 0 : defaultTimeoutMs)
               const ps = Shell.ps(shell)
               // 全局 false 优先于单次 true；精确排版可由单次 false 独立关闭。
-              const compressOutput = (cfg.tool_output?.bash_compression ?? true) && (params.compress_output ?? true)
+              const compressOutput = compressionEnabled && (params.compress_output ?? true)
               yield* Effect.scoped(
                 Effect.gen(function* () {
                   const tree = yield* Effect.acquireRelease(parse(params.command, ps ? "powershell" : name === "cmd" ? "cmd" : "bash"), (tree) =>
@@ -893,7 +978,7 @@ export const ShellTool = Tool.define(
 
               // #128：读取 shell_encoding 配置
               const encoding = shellOutputEncoding(cfg)
-              return yield* run(
+              return yield* (params.background ? background : run)(
                 {
                   shell,
                   command: params.command,
