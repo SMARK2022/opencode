@@ -12,7 +12,7 @@ import { SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
 import { testEffect } from "../lib/effect"
 import { ProviderV2 } from "@opencode-ai/core/provider"
-import { AuthenticationReason, ContentPolicyReason, HttpContext, HttpRequestDetails, HttpResponseDetails, InvalidRequestReason, LLMError, LLMEvent, ProviderInternalReason, RateLimitReason } from "@opencode-ai/llm"
+import { AuthenticationReason, ContentPolicyReason, HttpContext, HttpRequestDetails, HttpResponseDetails, InvalidRequestReason, LLMError, LLMEvent, ProviderInternalReason, RateLimitReason, TransportReason } from "@opencode-ai/llm"
 
 const providerID = ProviderV2.ID.make("test")
 const retryProvider = "test"
@@ -73,14 +73,13 @@ describe("session.retry.delay", () => {
     expect(d).toBeGreaterThanOrEqual(19000)
     expect(d).toBeLessThanOrEqual(20000)
   })
-  test("uses retry-after values up to the 30-minute cap", () => {
+  test("uses retry-after values up to the 10-minute cap", () => {
     const error = apiError({ "retry-after": "50" })
     expect(SessionRetry.delay(1, error)).toBe(50000)
     const longError = apiError({ "retry-after-ms": "700000" })
-    expect(SessionRetry.delay(1, longError)).toBe(700000)
-    // 超过 30 分钟的值被 cap
+    expect(SessionRetry.delay(1, longError)).toBe(600000)
     const veryLongError = apiError({ "retry-after-ms": "999999999999" })
-    expect(SessionRetry.delay(1, veryLongError)).toBe(1_800_000)
+    expect(SessionRetry.delay(1, veryLongError)).toBe(600_000)
   })
 
   test("ignores invalid retry hints", () => {
@@ -117,8 +116,7 @@ describe("session.retry.delay", () => {
     expect(SessionRetry.delay(1, error, 0)).toBe(expected)
   })
 
-  test.each([[0, 0], [250, 250], [3_600_000, 1_800_000]])("preserves native millisecond hint %s without headers", (retryAfterMs, expected) => {
-    // 没有原始提示头时仍保留原生时长，较长值沿同一个三十分钟上限。
+  test.each([[0, 0], [250, 250], [3_600_000, 600_000]])("preserves native millisecond hint %s without headers", (retryAfterMs, expected) => {
     const error = new LLMError({ module: "retry-test", method: "stream",
       reason: new RateLimitReason({ message: "rate limited", retryAfterMs }) })
     expect(SessionRetry.delay(1, error, 0)).toBe(expected)
@@ -127,20 +125,50 @@ describe("session.retry.delay", () => {
   test("keeps unbounded attempt delays finite with zero jitter", () => {
     // 无限次数不等于无限指数：避免 Infinity * 0 让定时器变成 NaN。
     expect(SessionRetry.delay(10_000, apiError(), 0)).toBe(30_000)
-    expect(SessionRetry.delay(10_000, apiError({}), 0)).toBe(1_800_000)
+    expect(SessionRetry.delay(10_000, apiError({}), 0)).toBe(600_000)
   })
 
-  test("uses retry-after values even when exceeding 10 minutes with headers", () => {
+  test("caps retry-after values exceeding 10 minutes with headers", () => {
     const error = apiError({ "retry-after": "50" })
     expect(SessionRetry.delay(1, error)).toBe(50000)
 
     const longError = apiError({ "retry-after-ms": "700000" })
-    expect(SessionRetry.delay(1, longError)).toBe(700000)
+    expect(SessionRetry.delay(1, longError)).toBe(600000)
   })
 
   test("caps oversized header delays to the runtime timer limit", () => {
     const error = apiError({ "retry-after-ms": "999999999999" })
     expect(SessionRetry.delay(1, error)).toBe(SessionRetry.RETRY_MAX_DELAY)
+  })
+
+  test.each([
+    ...[408, 499, 502, 504, 524].map(statusCode => ({ statusCode, message: "Request failed" })),
+    { message: "SSE read timed out" },
+    { message: "socket hang up" },
+    { message: "network error" },
+    { message: "Request failed", metadata: { code: "ETIMEDOUT" } },
+    { statusCode: 503, message: "busy", responseBody: "request time out" },
+  ])("caps network waits at one minute: %j", (data) => {
+    const headers: Record<string, string>[] = [
+      {}, { "retry-after-ms": "3600000" }, { "retry-after": "3600" },
+      { "retry-after": new Date(Date.now() + 3_600_000).toUTCString() },
+    ]
+    for (const responseHeaders of headers) {
+      const error = new SessionV1.APIError({ ...data, isRetryable: true, responseHeaders })
+      expect(SessionRetry.delay(12, error, 0)).toBe(60_000)
+    }
+  })
+
+  test("caps native transport and network hints at one minute", () => {
+    for (const reason of [
+      new TransportReason({ message: "HTTP transport failed", http: new HttpContext({
+        request: new HttpRequestDetails({ method: "POST", url: "https://fixture.invalid", headers: {} }),
+        response: new HttpResponseDetails({ status: 200, headers: { "retry-after": "3600" } }),
+      }) }),
+      new RateLimitReason({ message: "connection reset", retryAfterMs: 3_600_000 }),
+    ]) {
+      expect(SessionRetry.delay(12, new LLMError({ module: "test", method: "stream", reason }), 0)).toBe(60_000)
+    }
   })
 
   it.instance("policy updates retry status and increments attempts", () =>

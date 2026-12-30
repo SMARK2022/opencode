@@ -55,11 +55,7 @@ export const RETRY_INITIAL_DELAY = 2000
 export const RETRY_BACKOFF_FACTOR = 2
 export const RETRY_JITTER_FACTOR = 0.25
 export const RETRY_MAX_DELAY_NO_HEADERS = 30_000 // 30 seconds
-// [local-smark] 将有 header 时的 retry 上限从 32 位整数极值（~24.8 天）改为 30 分钟。
-// 原值允许 provider 的 retry-after header 指定天级等待，导致 session 假死；
-// 30 分钟覆盖 transient 429/503 以及 quota reset（通常分钟到小时级）场景，
-// 超过 30 分钟的 retry-after 被截断，避免 session 长时间假死。
-export const RETRY_MAX_DELAY = 1_800_000 // 30 minutes
+export const RETRY_MAX_DELAY = 600_000
 // 保留原次数合同；安全整数上限在实际会话中不可达，等效持续恢复。
 export const RETRY_MAX_RETRIES = Number.MAX_SAFE_INTEGER
 
@@ -73,11 +69,24 @@ const RETRYABLE_MESSAGE_PATTERNS = [
   /\btry again (?:later|in\b)|\b(?:currently|temporarily) at capacity\b/i,
 ]
 
-function cap(ms: number) {
-  return Math.min(ms, RETRY_MAX_DELAY)
+function maxDelay(error?: SessionV1.APIError | LLMError): number {
+  if (!error) return RETRY_MAX_DELAY
+  if (error instanceof LLMError) {
+    if (error.reason._tag === "Transport") return 60_000
+    return maxDelay(apiError(error))
+  }
+  const data = error.data
+  const transport =
+    [408, 499, 502, 504, 524].includes(data.statusCode ?? 0) ||
+    [data.message, data.responseBody, data.metadata?.code].some((text) =>
+      text !== undefined &&
+      /timeout|timed out|time out|connection|network|socket|fetch failed|failed to fetch|terminated|econn|etimedout|eai_again|enotfound|getaddrinfo|reset before headers|upstream connect/i.test(text),
+    )
+  return transport ? 60_000 : RETRY_MAX_DELAY
 }
 
 export function delay(attempt: number, error?: SessionV1.APIError | LLMError, random = Math.random()): number {
+  const cap = (ms: number) => Math.min(ms, maxDelay(error))
   if (error instanceof LLMError) {
     const projected = apiError(error)
     const headers = projected.data.responseHeaders
@@ -85,7 +94,7 @@ export function delay(attempt: number, error?: SessionV1.APIError | LLMError, ra
     if (error.retryAfterMs !== undefined && headers?.["retry-after-ms"] === undefined && headers?.["retry-after"] === undefined) {
       return cap(error.retryAfterMs)
     }
-    return delay(attempt, projected, random)
+    return cap(delay(attempt, projected, random))
   }
   if (error) {
     const headers = error.data.responseHeaders
