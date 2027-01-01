@@ -1,8 +1,10 @@
 import { SessionGoal } from "@opencode-ai/schema/session-goal"
+import { Schema } from "effect"
 import type { GoalSlashIntent } from "./parse-goal-slash"
 
 // 客户端预检和 reconcile 复用 Schema 的同一合同，不从持久化服务层导入或复制 wire 字段。
 export type GoalHttpGoal = SessionGoal.Goal
+export const isGoal = Schema.is(SessionGoal.Goal)
 
 export type GoalHttpSetInput = {
   objective?: string

@@ -3,7 +3,11 @@ import { LocationServiceMap } from "../location-service-map"
 import { LayerNode } from "./layer-node"
 import { makeGlobalNode } from "./app-node"
 
-export function build<A, E>(root: LayerNode.Node<A, E, any>, replacements: LayerNode.Replacements = []) {
+export function build<A, E>(
+  root: LayerNode.Node<A, E, any>,
+  replacements: LayerNode.Replacements = [],
+  wiring: "local" | "shared" = "local",
+) {
   let allReplacements = replacements
 
   // Only build the location service map if it's actually needed
@@ -13,7 +17,7 @@ export function build<A, E>(root: LayerNode.Node<A, E, any>, replacements: Layer
     allReplacements = replacements.concat([[LocationServiceMap.node, locationMapNode]])
   }
 
-  return LayerNode.compile(root, allReplacements)
+  return LayerNode.compile(root, allReplacements, wiring)
 }
 
 function hasReplacement(replacements: LayerNode.Replacements, node: LayerNode.Node<unknown, unknown, any>) {

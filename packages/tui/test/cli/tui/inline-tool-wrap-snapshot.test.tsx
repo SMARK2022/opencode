@@ -7,6 +7,7 @@ import { testRender, type JSX } from "@opentui/solid"
 import stripAnsi from "strip-ansi"
 import { SplitBorder } from "../../../src/ui/border"
 import { selectedForeground } from "../../../src/context/theme"
+import { messageHeight } from "../../../src/routes/session/layout"
 import { createTuiPluginApi } from "../../fixture/tui-plugin"
 import {
   formatCompletedSubagentDetail,
@@ -337,6 +338,7 @@ describe("TUI inline tool wrapping", () => {
     // 沿用 #212 的生产源码执行边界，编译真实组件，不另写点击或布局算法。
     const names = [
       "UserMessage",
+      "needsPreview",
       "isMouseButton",
       "useInteraction",
       "autoReviewColor",
@@ -403,6 +405,7 @@ describe("TUI inline tool wrapping", () => {
       Switch,
       InlineToolRow,
       alwaysSeparate,
+      messageHeight,
       SplitBorder,
       selectedForeground,
       MouseButton,
@@ -419,8 +422,8 @@ describe("TUI inline tool wrapping", () => {
       useRoute: () => ({ navigate }),
       use: () => ({
         sessionID: "ses_render", showTimestamps: () => false, width: 72,
-        messageView: () => undefined,
-        pinnedMessages: () => new Set<string>(),
+        layouts: new WeakMap(),
+        messageView: () => "auto",
         markMessageDirty: () => {},
         interaction: {
           get: (key: string) => interaction[key] ?? false,

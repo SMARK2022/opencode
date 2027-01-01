@@ -13,6 +13,8 @@ function enabledByExperimental(key: string) {
 }
 
 export const Flag = {
+  OPENCODE_PROCESS_ROLE:
+    process.env["OPENCODE_PROCESS_ROLE"],
   OTEL_EXPORTER_OTLP_ENDPOINT: process.env["OTEL_EXPORTER_OTLP_ENDPOINT"],
   OTEL_EXPORTER_OTLP_HEADERS: process.env["OTEL_EXPORTER_OTLP_HEADERS"],
 

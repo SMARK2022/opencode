@@ -23,6 +23,7 @@ import type {
   Event,
 } from "@opencode-ai/sdk/v2"
 import { createStore, produce, reconcile } from "solid-js/store"
+import { isGoal } from "../util/goal-http"
 import { useProject } from "./project"
 import { useEvent } from "./event"
 import { useSDK } from "./sdk"
@@ -229,6 +230,7 @@ export const {
     const sdk = useSDK()
 
     const fullSyncedSessions = new Set<string>()
+    const [taskCounts, setTaskCounts] = createStore<Record<string, number | undefined>>({})
     const accountingOwner = getOwner()
     const accounting = new Map<string, {
       read: Accessor<ReturnType<typeof summarizeAccounting>>
@@ -324,6 +326,7 @@ export const {
 
     // 释放不依赖父数组存在；删除沿用目标按ID定位，不依赖可变的消息时间或排序key。
     function releaseMessage(sessionID: string, messageID: string) {
+      setTaskCounts(sessionID, undefined)
       touchMessage(sessionID, messageID)
       dropBufferedDeltas((event) => event.properties.sessionID === sessionID && event.properties.messageID === messageID)
       // [0625] Message 删除边界忘掉其 Part 的终态 ID 事实，重建后能正常准入。
@@ -366,6 +369,23 @@ export const {
       const match = store.message[part.sessionID]?.find((message) => message.id === part.messageID)
       if (!match) return false
       return match.role !== "assistant" || match.time.completed !== undefined
+    }
+
+    function admitPart(part: Part) {
+      if (partGone(part.sessionID, part.messageID, part.id)) return false
+      const released = releasedTerminalParts.get(part.sessionID)?.get(part.messageID)
+      const consumed = partConsumers.has(part.sessionID)
+      // 迟到的重复终态不改变子会话摘要，也不应触发卡片重新读库。
+      if (!consumed && released?.has(part.id)) return false
+      touchPart(part.sessionID, part.id)
+      if (consumed) {
+        released?.delete(part.id)
+        return true
+      }
+      if (!isTerminalAdmission(part)) return true
+      // running 转终态时还要移除驻留的旧正文。
+      releasePart(part.sessionID, part)
+      return false
     }
 
     // [0624] 释放单个终态 Part：记录 ID 事实、清掉其缓冲 delta、从 store 移除。
@@ -411,17 +431,28 @@ export const {
     function releaseSessionParts(sessionID: string) {
       // 正文租约归还时同步释放贡献，下次正常加载不能沿用旧页的测量结果。
       releaseAccounting(sessionID)
-      fullSyncedSessions.delete(sessionID)
-      setStore("pageReady", sessionID, undefined)
+      const synced = fullSyncedSessions.delete(sessionID)
+      const messages = store.message[sessionID] ?? []
+      const status = store.session_status[sessionID]
       const completed = new Set(
-        (store.message[sessionID] ?? [])
+        messages
           .filter((message) => message.role !== "assistant" || message.time.completed !== undefined)
           .map((message) => message.id),
       )
       const doomed = Object.values(store.part)
-        .flat()
-        .filter((part) => part.sessionID === sessionID && isDurableTerminal(part, completed))
+        .filter((parts) => parts[0]?.sessionID === sessionID)
+        .flatMap((parts) => parts.filter((part) => isDurableTerminal(part, completed)))
       batch(() => {
+        // Task 也能恢复已有根会话。耗时由消息时间戳提供，正文释放后只需保留工具数。
+        if (
+          synced &&
+          store.pageReady[sessionID] &&
+          completed.size === messages.length &&
+          (!status || status.type === "idle")
+        ) {
+          setTaskCounts(sessionID, doomed.filter((part) => part.type === "tool").length)
+        }
+        setStore("pageReady", sessionID, undefined)
         for (const part of doomed) releasePart(sessionID, part)
       })
     }
@@ -456,6 +487,7 @@ export const {
       hydratingSessions.delete(sessionID)
       fullSyncedSessions.delete(sessionID)
       partConsumers.delete(sessionID)
+      setTaskCounts(sessionID, undefined)
       dropBufferedDeltas((event) => event.properties.sessionID === sessionID)
       // [0625] 删除边界同时忘掉终态 ID 事实：嵌套归属下直接整棵 Session 移除。
       releasedTerminalParts.delete(sessionID)
@@ -794,6 +826,7 @@ export const {
       hydratingSessions.get(sessionID)?.messages.add(messageID)
     }
     const touchPart = (sessionID: string, partID: string) => {
+      if (taskCounts[sessionID] !== undefined) setTaskCounts(sessionID, undefined)
       hydratingSessions.get(sessionID)?.parts.add(partID)
     }
 
@@ -967,6 +1000,7 @@ export const {
             break
           }
           fullSyncedSessions.clear()
+          setTaskCounts(reconcile({}))
           void bootstrap({ fatal: false }).catch(() => undefined)
           break
         case "permission.replied": {
@@ -1031,13 +1065,15 @@ export const {
           break
 
         // #364：goal 事件：更新或清除 sidebar 中的 goal 状态
-        case "session.goal.updated" as string:
-          if (deletedSessionIDs.has((event as any).properties.sessionID)) break
-          setStore("session_goal", (event as any).properties.sessionID, (event as any).properties.goal)
+        case "session.goal.updated": {
+          const { sessionID, goal } = event.properties
+          if (deletedSessionIDs.has(sessionID) || !isGoal(goal)) break
+          setStore("session_goal", sessionID, goal)
           break
+        }
 
-        case "session.goal.cleared" as string:
-          setStore("session_goal", (event as any).properties.sessionID, undefined)
+        case "session.goal.cleared":
+          setStore("session_goal", event.properties.sessionID, undefined)
           break
 
         case "session.diff":
@@ -1124,7 +1160,7 @@ export const {
             break
           }
           if (removedMessageIDs.has(info.id)) break
-          touchMessage(event.properties.info.sessionID, event.properties.info.id)
+          touchMessage(info.sessionID, info.id)
           // [0624] Message 内容持久的到达边界：user 写完即持久，assistant 以 time.completed 为准。
           // 覆盖 part-first 乱序（Part 先于父 Message 到达时已按未知状态准入）。
           if (!partConsumers.has(info.sessionID) && (info.role !== "assistant" || info.time.completed !== undefined)) {
@@ -1145,6 +1181,7 @@ export const {
             setStore("message", event.properties.info.sessionID, result.index, reconcile(event.properties.info))
             break
           }
+          setTaskCounts(info.sessionID, undefined)
           setStore(
             "message",
             event.properties.info.sessionID,
@@ -1208,22 +1245,7 @@ export const {
             )
             break
           }
-          if (partGone(part.sessionID, part.messageID, part.id)) break
-          // Message 元数据只由 message.updated 仲裁，Part-first 也不能挡住其首次 hydration。
-          touchPart(event.properties.part.sessionID, event.properties.part.id)
-          // [0624] 无消费者 Session 的终态正文不入 store；已释放 Part 的迟到 progress/update 直接拒绝。
-          if (!partConsumers.has(part.sessionID)) {
-            if (releasedTerminalParts.get(part.sessionID)?.get(part.messageID)?.has(part.id)) break
-            if (isTerminalAdmission(part)) {
-              // [0625] running→completed 的持久替换先移除已驻留的旧版本，再拒绝新正文准入；
-              // 只拒绝事件不删旧值会把 running 正文留在 store。
-              releasePart(part.sessionID, part)
-              break
-            }
-          } else {
-            // [0624] 有消费者时新的合法 durable 更新可以覆盖已释放事实。
-            releasedTerminalParts.get(part.sessionID)?.get(part.messageID)?.delete(part.id)
-          }
+          if (!admitPart(part)) break
           const parts = store.part[part.messageID]
           if (!parts) {
             setStore("part", part.messageID, [part])
@@ -1585,6 +1607,9 @@ export const {
         },
       },
       session: {
+        taskToolCount(sessionID: string) {
+          return store.pageReady[sessionID] ? undefined : taskCounts[sessionID]
+        },
         accounting(sessionID: string, contextLimit?: number, requestID?: string, confirmed?: RequestTotals) {
           const match = search(store.session, sessionID, (session) => session.id)
           const session = match.found ? store.session[match.index] : undefined
