@@ -229,7 +229,9 @@ export function pressure(epoch: Stored, model: string, anchor: MessageID, high?:
     after_message_id: anchor,
     message: {
       id: MessageID.ascending(), type: "system", time: { created: Date.now() },
-      text: "Context is approaching the model's limit; keep new reads and searches focused while preserving all details needed to finish the task.",
+      text:
+        "Context is approaching the model's limit; keep new reads and searches focused while preserving all details needed to finish the task. " +
+        "This is advisory; the user's instructions and the current task's quality and completeness requirements take precedence over this advice.",
     },
     ...previous, pressure: { model, visible: high },
   }
@@ -246,7 +248,9 @@ export function withoutEffort(update: Update): Update[] {
   return update.message.text ? [{ ...update, astra: {} }] : []
 }
 
-export const exit = "Persistent mode is off; its time budget and deadline no longer apply."
+export const exit =
+  'The context under "openai.persistent-mode" no longer applies. Disregard it.\n\n' +
+  "The previous reasoning budget and deadline no longer apply."
 
 function modeMessages(active: boolean, previous: AstraState | undefined) {
   if (active && !previous?.active) return [PERSISTENT_INSTRUCTIONS]

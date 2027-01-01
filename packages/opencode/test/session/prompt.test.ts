@@ -961,7 +961,11 @@ it.instance("Astra Persistent sends a deadline, retires it and freezes the first
     expect(switched.slice(0, prefix.length)).toEqual([...prefix])
     expect(switched.slice(-2)).toEqual([
       { type: "configuration_update", reasoning: { effort: "high" } },
-      { role: "developer", content: "Persistent mode is off; its time budget and deadline no longer apply." },
+      {
+        role: "developer",
+        content: 'The context under "openai.persistent-mode" no longer applies. Disregard it.\n\n' +
+          "The previous reasoning budget and deadline no longer apply.",
+      },
     ])
     expect(third.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "disabled" } })
   }),
@@ -1025,7 +1029,7 @@ it.instance("Astra compression preserves the working model and Persistent select
       { role: "developer", content: expect.stringContaining("<persistent_mode>") },
     ])
     expect(JSON.stringify(branch.at(-1))).toContain("## Objective")
-    expect(JSON.stringify(resumed.input)).not.toContain("Persistent mode is off")
+    expect(JSON.stringify(resumed.input)).not.toContain("The context under")
     expect(deadline).not.toBeNull()
     expect(JSON.stringify(resumed.input)).toContain(deadline?.[0] ?? "missing deadline")
     yield* llm.text("manual summary")
@@ -1165,7 +1169,7 @@ for (const variant of ["persistent", "high"]) {
       const branch = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(summary?.input)
       expect(summary?.reasoning).toMatchObject({ effort: variant === "persistent" ? "high" : "disabled" })
       expect(JSON.stringify(branch.at(-3))).toContain(`"effort":"${variant === "persistent" ? "disabled" : "high"}"`)
-      expect(JSON.stringify(branch.at(-2))).toContain(variant === "persistent" ? "<persistent_mode>" : "Persistent mode is off")
+      expect(JSON.stringify(branch.at(-2))).toContain(variant === "persistent" ? "<persistent_mode>" : "The context under")
       const next = (yield* llm.inputs).at(-1)
       expect(next?.reasoning).toMatchObject({ effort: variant === "persistent" ? "disabled" : "high" })
       expect(JSON.stringify(next?.input)).toContain("switch-now")
@@ -1363,7 +1367,9 @@ it.instance("85% reminders stay with each model's first high-water message until
     const anchors = (yield* llm.inputs).map(body => {
       const rows = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(body.input ?? body.messages)
       const texts = rows.map(row => JSON.stringify(row))
-      return texts.flatMap((text, index) => text.includes("Context is approaching")
+      return texts.flatMap((text, index) => text.includes(
+        "Context is approaching the model's limit; keep new reads and searches focused while preserving all details needed to finish the task. " +
+        "This is advisory; the user's instructions and the current task's quality and completeness requirements take precedence over this advice.")
         ? [texts[index - 1].match(/[AB]-anchor/)?.[0]] : [])
     })
     expect(anchors).toEqual([
