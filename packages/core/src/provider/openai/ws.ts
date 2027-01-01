@@ -12,7 +12,7 @@ const parseEvent = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Recor
 const SUCCESS: readonly unknown[] = Object.freeze(["response.completed", "response.done"])
 const TERMINAL: readonly unknown[] = Object.freeze([...SUCCESS, "response.failed", "response.incomplete", "error"])
 // 额度通知和请求创建回执早于模型输出，不能让它们提前确认增量请求。
-const DELIVERY = /^(?:error$|response\.(?!created$|queued$|in_progress$))/
+const DELIVERY = /^(?:error$|response\.(?!created$|queued$|in_progress$|metadata$))/
 
 export const PROTOCOL_HEADER = "responses_websockets=2026-02-06"
 export const MESSAGE_TOO_BIG_CLOSE_CODE = 1009

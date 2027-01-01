@@ -221,6 +221,39 @@ describe("plugin.openai.ws-pool", () => {
     fetch.close()
   })
 
+  test("replays the full input when response.metadata precedes previous_response_not_found", async () => {
+    const requests: unknown[] = []
+    await using server = await createWebSocketServer((socket) => {
+      socket.onmessage = ({ data }) => {
+        if (typeof data !== "string") throw new Error("Expected a text frame")
+        requests.push(JSON.parse(data))
+        if (requests.length === 2) {
+          socket.send(JSON.stringify({ type: "response.metadata", headers: { "x-request-id": "req_2" } }))
+          socket.send(JSON.stringify({ type: "error", status: 400, error: { code: "previous_response_not_found" } }))
+          return
+        }
+        socket.send(JSON.stringify({ type: "response.completed", response: { id: `resp_${requests.length}` } }))
+      }
+    })
+    const fetch = OpenAIWebSocketPool.createWebSocketFetch()
+    const first = { role: "user", content: "first" }
+    const next = { role: "user", content: "next" }
+    const send = (input: (typeof first)[]) =>
+      fetch(server.url, { ...streamRequest(), body: JSON.stringify({ stream: true, input }) }).then((res) => res.text())
+
+    try {
+      await send([first])
+      expect(await send([first, next])).toContain("resp_3")
+      expect(requests).toEqual([
+        { type: "response.create", input: [first] },
+        { type: "response.create", input: [next], previous_response_id: "resp_1" },
+        { type: "response.create", input: [first, next] },
+      ])
+    } finally {
+      fetch.close()
+    }
+  })
+
   test("rotates a socket that exceeds max connection age", async () => {
     let connections = 0
     await using server = await createWebSocketServer((socket) => {
